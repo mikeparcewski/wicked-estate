@@ -112,7 +112,7 @@ pub struct PathResult {
 ///
 /// Public so the CLI's RetrievalTool bridge resolves a `traverse` operand under exactly this
 /// rule — one name-vs-id visibility policy for `path` and every bridged command, not a copy
-/// per surface (CLAUDE.md §11).
+/// per surface (AGENTS.md §11).
 ///
 /// An exact `SymbolId` wins first (W8.5 review): an id is the most specific form, and a name
 /// that happens to spell another node's id must not redirect the query to a different symbol.

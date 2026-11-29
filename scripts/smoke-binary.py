@@ -12,7 +12,7 @@ Against the binaries in <unpacked-archive-dir> it checks:
      reports nodes and `calls` edges — bundled SQLite, the grammars and path handling on this OS;
   3. `blast-radius` of a known symbol returns its known dependent;
   4. `wicked-estate-mcp` answers `initialize` then `tools/list` over stdin with exactly the tool
-     count CLAUDE.md states ("N tools across 3 domains") — the one constant this reads.
+     count AGENTS.md states ("N tools across 3 domains") — the one constant this reads.
   5. neither binary carries the recorded-SQL codegraph hook (`--features codegraph-fixture`, test
      builds only, estate#595): its `CODEGRAPH-FIXTURE:` marker is not in the file.
 
@@ -63,10 +63,10 @@ def fail(step: str, detail: str) -> None:
 
 
 def expected_tool_count() -> int:
-    text = (REPO / "CLAUDE.md").read_text(encoding="utf-8")
+    text = (REPO / "AGENTS.md").read_text(encoding="utf-8")
     m = re.search(r"(\d+) tools across 3 domains", text)
     if not m:
-        fail("setup", "CLAUDE.md states no 'N tools across 3 domains' count")
+        fail("setup", "AGENTS.md states no 'N tools across 3 domains' count")
     return int(m.group(1))
 
 
@@ -192,7 +192,7 @@ def main() -> None:
     tools = listed.get("result", {}).get("tools", [])
     want = expected_tool_count()
     if len(tools) != want:
-        fail("mcp", f"tools/list returned {len(tools)} tools, CLAUDE.md says {want}: "
+        fail("mcp", f"tools/list returned {len(tools)} tools, AGENTS.md says {want}: "
                     f"{sorted(t.get('name') for t in tools)}")
     print(f"ok  mcp: initialize ({result['protocolVersion']}) + tools/list = {len(tools)} tools, exit 0")
 

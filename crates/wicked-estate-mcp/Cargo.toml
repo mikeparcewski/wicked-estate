@@ -19,7 +19,7 @@ name = "wicked-estate-mcp"
 path = "src/main.rs"
 
 # Optional semantic embedders — OFF by default so the standard build + the CI `gate` job stay
-# offline and ML-dep-free (CLAUDE.md §9). They forward to the real optional deps: the binary picks
+# offline and ML-dep-free (AGENTS.md §9). They forward to the real optional deps: the binary picks
 # its runtime embedder via `wicked_estate::default_embedder()` (FastEmbed → model2vec → hash) and
 # also constructs `wicked_estate_retrieve::SemanticSearch`, so both crates must carry the flag.
 # Declaring them here ALSO makes `#[cfg(feature = "…")]` in tests/conformance_schemas.rs an EXPECTED

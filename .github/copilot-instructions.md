@@ -1,15 +1,17 @@
 # GitHub Copilot instructions
 
-**Single source of truth for build guardrails is [`../CLAUDE.md`](../CLAUDE.md).** Read it before
-working in this repo. It carries the Voice, the §1–§12 Working Style, the Universal Don'ts, the
-locked decisions, the "don't rebuild the spine" table, and the commands/gates — all of which apply
-to **every AI tool** (Claude Code, Gemini, Codex, Cursor, Copilot, Amp, …), not just Claude.
+The repo rules are in [`AGENTS.md`](../AGENTS.md); the shared working agreement is
+[wicked-pact](https://github.com/mikeparcewski/wicked-pact/blob/main/agreement/PACT.md). This file
+holds only what a code review should flag in this repo:
 
-This file adds **no rules of its own** — same contract, same gates for every tool. Divergence
-defeats the purpose. Treat `CLAUDE.md` as authoritative.
-
-Fast orientation: greenfield Rust code-graph parser built fleet-parallel behind a fixed trait spine
-(`crates/wicked-estate-core/src/traits.rs`). Hard invariants in `docs/ENGINE-CONTRACT.md`. Key
-build discipline that bites if ignored: **per-crate builds only** (`cargo build -p <crate>`, never
-`--workspace` from a fanned-out agent — §12), confidence + provenance on every `Edge`, stable
-symbol IDs (never content-hash), bounded `traverse` only.
+- An `Edge` built without `{confidence, provenance, resolved_by}`, or a heuristic edge presented as
+  a fact (`AGENTS.md`, "Universal Don'ts").
+- A node keyed by content hash or line number instead of a stable symbol id (ADR-002).
+- A `traverse` without `max_depth` + `max_nodes`, or one statement per node instead of a
+  `WITH RECURSIVE` / real traversal.
+- Per-language logic written in Rust (`match lang { ... }`) where a `.scm` query file, TSG rule or
+  config row would do ("Rules as DATA").
+- A new `#[allow(...)]` or `#[ignore]`, or a skipped or deleted test.
+- A migration that leaves the old path in place (`AGENTS.md` §8), or a new crate/module with no
+  consumer and no conformance or bench test (§5).
+- A type the spine already has (`AGENTS.md`, "Don't rebuild — reuse the spine") rebuilt elsewhere.

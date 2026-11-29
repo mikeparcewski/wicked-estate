@@ -16,7 +16,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # ── The non-negotiable gate (CLAUDE.md §9): 0 warnings · clippy · all tests
+  # ── The non-negotiable gate (AGENTS.md §9): 0 warnings · clippy · all tests
   #    (incl. GraphStore conformance + bench-type tests) · fmt. Runs on the DEFAULT
   #    feature set, so it pulls no ML deps and needs no network. ─────────────────
   gate:
@@ -284,7 +284,7 @@ jobs:
         run: cargo clippy -p wicked-estate --features postgres --all-targets -- -D warnings
 
   # ── The compile guard above proves PostgresStore BUILDS; it does not prove it BEHAVES
-  #    (#84). CLAUDE.md §9 makes the GraphStore conformance kit the thing every store MUST
+  #    (#84). AGENTS.md §9 makes the GraphStore conformance kit the thing every store MUST
   #    pass, and Postgres is a supported backend — so it needs the SAME suite run against a
   #    real server, not just a compile. `postgres_conformance.rs` was already written and
   #    skips gracefully when TEST_POSTGRES_URL is unset; nothing ran it. This lane

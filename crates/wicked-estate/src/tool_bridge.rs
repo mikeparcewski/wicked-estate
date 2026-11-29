@@ -32,7 +32,7 @@ use wicked_estate_core::RetrievalTool;
 use wicked_estate_core::observability::KeyValue;
 
 /// How a flag's value is coerced into the request JSON. A type exists only once a bridged
-/// command uses it (CLAUDE.md §5) — add `Bool` with its first consumer.
+/// command uses it (AGENTS.md §5) — add `Bool` with its first consumer.
 #[derive(Debug, Clone, Copy)]
 pub enum FlagType {
     /// Non-negative integer → JSON number.

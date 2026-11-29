@@ -1,11 +1,11 @@
 # Testing Taxonomy — wicked_estate
 
 This document defines the five test categories for the engine, what each guards,
-where the tests live, how to run them, and the gate link from CLAUDE.md §9.
+where the tests live, how to run them, and the gate link from AGENTS.md §9.
 
 ---
 
-## Gate rule (CLAUDE.md §9)
+## Gate rule (AGENTS.md §9)
 
 Every change must leave these commands green before it can be considered done:
 
@@ -114,7 +114,7 @@ deterministic reproduction.
 
 | ID | Invariant | File | Rule |
 |----|-----------|------|------|
-| P1 | `Edge::new(src, tgt, kind, tier, resolver)` yields `confidence ∈ (0.0, 1.0]`, finite, and non-empty `resolved_by`, for every `ResolutionTier` variant. | `wicked-estate-core` | CLAUDE.md: "never emit an Edge without confidence+provenance" |
+| P1 | `Edge::new(src, tgt, kind, tier, resolver)` yields `confidence ∈ (0.0, 1.0]`, finite, and non-empty `resolved_by`, for every `ResolutionTier` variant. | `wicked-estate-core` | AGENTS.md: "never emit an Edge without confidence+provenance" |
 | P1b | `Confidence::new(raw)` clamps any finite f32 into `[0.0, 1.0]`. | `wicked-estate-core` | Encodes the `Confidence` contract |
 | P2 | `SymbolId(s).as_str() == s` and `Display` equals `s`. (`Symbol` has `Display` but no `FromStr`; a full `Symbol::parse` round-trip is not applicable — `SymbolId` is the canonical storage key, per ADR-002.) | `wicked-estate-core` | ADR-002 stable identity |
 | P3 | Serde round-trip for `AttributeValue` (all 6 variants), `SpanData`, `Metric` (Sum + Gauge), and `LogRecord`: `from_str(&to_string(x)) == x`. | `wicked-estate-core` | OTel data-model fidelity |
@@ -140,7 +140,7 @@ To reproduce a specific failing case, set `PROPTEST_CASES` or use the
 
 **What it guards:** the agent-eval benchmark from Wave 1.6 must not regress.
 Ceilings are defined in `docs/benchmark-methodology.md`. A regression is a
-failure — there is no "we'll fix it later" path; see CLAUDE.md §9.
+failure — there is no "we'll fix it later" path; see AGENTS.md §9.
 
 Two axes:
 - **Footprint** — peak resident memory during a full index of the frozen corpus.
@@ -157,7 +157,7 @@ cargo bench -p wicked-estate-bench
 
 The ceiling file is `docs/benchmarks/ceilings.toml` (tracked in version control).
 Any PR that causes the harness to print `REGRESSION` is a NO-GO — not a CONDITIONAL,
-not "merge and fix forward". See CLAUDE.md §7 ("The verdict is the verdict").
+not "merge and fix forward". See the wicked-pact agreement's "Never" list: a verdict does not change with who asks or how urgent it is.
 
 ---
 

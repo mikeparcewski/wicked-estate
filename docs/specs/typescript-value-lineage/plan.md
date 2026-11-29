@@ -2,7 +2,7 @@
 
 - **Spec:** [`spec.md`](spec.md)
 - **Status:** Done
-- **Repository anchors:** [`CLAUDE.md`](../../../CLAUDE.md), [`docs/ENGINE-CONTRACT.md`](../../ENGINE-CONTRACT.md), [`crates/wicked-estate-extract/src/treesitter.rs`](../../../crates/wicked-estate-extract/src/treesitter.rs), [`crates/wicked-estate-resolve/src/lib.rs`](../../../crates/wicked-estate-resolve/src/lib.rs), [`crates/wicked-estate-retrieve/src/lib.rs`](../../../crates/wicked-estate-retrieve/src/lib.rs); analogous query-driven framework edges and their tests in `treesitter.rs`; end-to-end resolver and lineage precedents in `crates/wicked-estate/tests/resolver_precision_index.rs` and the `Lineage` unit tests. Deviation: value-flow traversal reverses the stored dependent edge direction to present producer-to-consumer lineage.
+- **Repository anchors:** [`AGENTS.md`](../../../AGENTS.md), [`docs/ENGINE-CONTRACT.md`](../../ENGINE-CONTRACT.md), [`crates/wicked-estate-extract/src/treesitter.rs`](../../../crates/wicked-estate-extract/src/treesitter.rs), [`crates/wicked-estate-resolve/src/lib.rs`](../../../crates/wicked-estate-resolve/src/lib.rs), [`crates/wicked-estate-retrieve/src/lib.rs`](../../../crates/wicked-estate-retrieve/src/lib.rs); analogous query-driven framework edges and their tests in `treesitter.rs`; end-to-end resolver and lineage precedents in `crates/wicked-estate/tests/resolver_precision_index.rs` and the `Lineage` unit tests. Deviation: value-flow traversal reverses the stored dependent edge direction to present producer-to-consumer lineage.
 
 ## Approach
 
@@ -12,7 +12,7 @@ Extend the generic Tree-sitter capture convention with value-definition and flow
 
 - [`docs/ENGINE-CONTRACT.md`](../../ENGINE-CONTRACT.md) owns edge direction, two-phase resolution, confidence tiers, and bounded traversal.
 - [`docs/adr/ADR-002-stable-symbol-identity.md`](../../adr/ADR-002-stable-symbol-identity.md) forbids content-, byte-, and line-based identity.
-- `CLAUDE.md` requires query/config data rather than per-language Rust dispatch, reuse of `Other(String)`, and full workspace gates.
+- `AGENTS.md` requires query/config data rather than per-language Rust dispatch, reuse of `Other(String)`, and full workspace gates.
 - No dependency, database schema, Angular storage behavior, or precise-tier integration is added.
 
 ## Construction tests
