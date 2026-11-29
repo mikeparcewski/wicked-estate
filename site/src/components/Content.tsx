@@ -12,9 +12,11 @@ import type { CSSProperties, ReactNode, KeyboardEvent as ReactKeyboardEvent } fr
      everything an agent can call → local by default → (SameGarden, index.astro)
      → get started.
 
-   ACCURACY (estate 0.32.0), each grounded in the repo:
+   ACCURACY (estate 0.38.1), each grounded in the repo:
    - MCP tools: 12 graph tools always listed + SemanticSearch when embeddings are
-     wired; 7 memory + 4 proposal tools; 10 knowledge tools = 33
+     wired; 9 memory + 4 proposal tools; 11 knowledge tools = 36 (v0.38.1 dispatch arms;
+     0.35.9 added memory.retire, memory.unretire and knowledge.forget). 115 languages = the
+     [[language]] rows of languages.toml on v0.38.1 (Oracle APEXlang, 0.35.0).
      (crates/wicked-estate-mcp/src/lib.rs, src/tools/*.rs; README "MCP").
    - Knowledge plane (CHANGELOG 0.32.0): knowledge.replace_source writes a live
      source's structure, never its rows; recall and neighbors return only items
@@ -498,8 +500,8 @@ function Hero(props: Parameters<typeof Playground>[0]) {
           <li className="facts-store"><i className="sw sw--memory" aria-hidden />Memory</li>
           <li className="facts-store"><i className="sw sw--knowledge" aria-hidden />Knowledge</li>
           <li className="facts-fact">Local CLI + MCP server</li>
-          <li className="facts-fact">33 standard MCP tools</li>
-          <li className="facts-fact">114 languages</li>
+          <li className="facts-fact">36 standard MCP tools</li>
+          <li className="facts-fact">115 languages</li>
           <li className="facts-go"><a href="#get-started">Get started <span aria-hidden>↓</span></a></li>
         </ul>
       </div>
@@ -510,18 +512,20 @@ function Hero(props: Parameters<typeof Playground>[0]) {
 
 // ── 2 · Three stores, one record (the benefits, on the stores they come from) ─
 const STORES: { id: Store; name: string; kind: string; holds: string; from: string; ask: string[] }[] = [
-  { id: 'graph', name: 'Code graph', kind: 'structured', holds: 'Symbols, calls, imports, and the edges grep never sees.', from: 'Indexing your repos, in 114 languages.', ask: ['BlastRadius', 'Path', 'ContextBundle'] },
+  { id: 'graph', name: 'Code graph', kind: 'structured', holds: 'Symbols, calls, imports, and the edges grep never sees.', from: 'Indexing your repos, in 115 languages.', ask: ['BlastRadius', 'Path', 'ContextBundle'] },
   { id: 'memory', name: 'Memory', kind: 'scoped', holds: 'What happened, and what you told it.', from: 'Agents and people capture it; reflection distills it.', ask: ['memory.recall', 'memory.capture'] },
   { id: 'knowledge', name: 'Knowledge', kind: 'read, then cited', holds: 'What your docs and wiki say, linked to the code.', from: 'Your documents, and the structure of connected data sources (never rows); hybrid recall.', ask: ['knowledge.recall', 'knowledge.ingest'] },
 ]
 const BENEFITS: { h: string; p: string }[] = [
-  { h: 'Know what breaks before you change it.', p: 'A code graph over 114 languages (depth varies by language), with the event and command links grep never sees.' },
+  { h: 'Know what breaks before you change it.', p: 'A code graph over 115 languages (depth varies by language), with the event and command links grep never sees.' },
   { h: 'Memory you can read, kept apart from knowledge.', p: 'What happened and what you told it, separate from what it learned from your code and docs. Memories about how you work can apply across projects; project memories stay with their project.' },
 ]
+// What's new in 0.38: 0.33.0 to 0.38.1, from CHANGELOG.md on the v0.38.1 tag (0.34.0 cross-repo links; 0.35.4 binary
+// documents and 0.36.0 `convert`; 0.38.0 the rules formats).
 const NEWS: { b: string; rest: string }[] = [
-  { b: 'Connected data sources become knowledge:', rest: ' their tables, columns and keys, never their rows.' },
-  { b: 'Recall shows only what the caller may see:', rest: ' knowledge from a data source or repo is checked before ranking.' },
-  { b: 'Typed links across docs, data, code and issue trackers,', rest: ' walked with knowledge.neighbors.' },
+  { b: 'Links across repositories:', rest: ' wicked-estate link joins the packages one repo uses from another, and blast radius shows where an answer crosses into another repo.' },
+  { b: 'Documents in office formats:', rest: ' PDF, Word, PowerPoint, Excel, OpenDocument, RTF and EPUB are indexed as Markdown, and wicked-estate convert returns one as Markdown.' },
+  { b: 'More rules engines in the rules graph:', rest: ' CLIPS/Jess, IBM ODM, Drools decision tables, Camunda DMN, Progress Corticon, Salesforce Flow, AWS Config and Azure Policy.' },
 ]
 
 function StorePreview({ id }: { id: Store }) {
@@ -643,7 +647,7 @@ function Stores() {
             </div>
           </div>
           <div className="news">
-            <h3 id="news-h">What’s new in 0.32</h3>
+            <h3 id="news-h">What’s new in 0.38</h3>
             <ul aria-labelledby="news-h" data-news>
               {NEWS.map(n => <li key={n.b}><b>{n.b}</b>{n.rest}</li>)}
             </ul>
@@ -835,7 +839,7 @@ const TOOLSETS: ToolSet[] = [
       { name: 'rules.recall', does: 'Which of your rules apply here, cited' },
     ] },
   ] },
-  { id: 'memory', name: 'Memory', note: '7 tools + 4 for proposals', mcp: true, groups: [
+  { id: 'memory', name: 'Memory', note: '9 tools + 4 for proposals', mcp: true, groups: [
     { label: 'Use', rows: [
       { name: 'memory.capture', does: 'Save a memory under a scope' },
       { name: 'memory.recall', does: 'The memories that fit a token budget' },
@@ -847,6 +851,10 @@ const TOOLSETS: ToolSet[] = [
       { name: 'memory.coverage', does: 'Counts by tier and kind' },
       { name: 'memory.erase', does: 'Delete everything under a scope' },
     ] },
+    { label: 'Retire, then restore', rows: [
+      { name: 'memory.retire', does: 'Hide one memory from recall, kept for undo' },
+      { name: 'memory.unretire', does: 'Restore a retired memory, same id' },
+    ] },
     { label: 'Propose, then approve', rows: [
       { name: 'proposal.submit', does: 'An agent proposes a memory or a rule' },
       { name: 'proposal.list', does: 'What waits for a person' },
@@ -854,7 +862,7 @@ const TOOLSETS: ToolSet[] = [
       { name: 'proposal.reject', does: 'A person declines it' },
     ] },
   ] },
-  { id: 'knowledge', name: 'Knowledge', note: '10 tools', mcp: true, groups: [
+  { id: 'knowledge', name: 'Knowledge', note: '11 tools', mcp: true, groups: [
     { label: 'Add', rows: [
       { name: 'knowledge.ingest', does: 'A document, split into searchable chunks' },
       { name: 'knowledge.write', does: 'One doc, section, chunk or concept' },
@@ -865,6 +873,7 @@ const TOOLSETS: ToolSet[] = [
       { name: 'knowledge.recall', does: 'Keyword + vector search, fused' },
       { name: 'knowledge.recall_about_code', does: 'Docs linked to given code' },
       { name: 'knowledge.coverage', does: 'Counts by class' },
+      { name: 'knowledge.forget', does: 'Delete a doc, a source or a scope' },
     ] },
     { label: 'Live sources', rows: [
       { name: 'knowledge.replace_source', does: 'A data source’s structure, never its rows' },
@@ -997,7 +1006,7 @@ function Toolface({ onSee }: { onSee: (q: string, tab?: Store) => void }) {
   return (
     <Section id="toolface" solid>
       <Head n="03" label="What agents can call" follow title="Everything an agent can call."
-        sub="A catalog of 33 standard MCP tools in three groups, plus semantic search when enabled, and a CLI over the same record." />
+        sub="A catalog of 36 standard MCP tools in three groups, plus semantic search when enabled, and a CLI over the same record." />
       <div className="tools" data-set={f ? 'search' : set}>
         <div className="tools-bar">
           <div className="tools-tabs" role="tablist" aria-label="Tool groups" onKeyDown={e => arrowNav(e, '.tools-tab')}>
@@ -1017,7 +1026,7 @@ function Toolface({ onSee }: { onSee: (q: string, tab?: Store) => void }) {
         </div>
         <p className="tools-note" aria-live="polite">
           {f ? (hits.length ? `${hits.length} ${hits.length === 1 ? 'tool matches' : 'tools match'} “${filter.trim()}”` : `No tool matches “${filter.trim()}”.`) : current.note}
-          {!f && set === 'graph' && <span className="tools-note-x"> · SemanticSearch is the “+1”, not one of the 33</span>}
+          {!f && set === 'graph' && <span className="tools-note-x"> · SemanticSearch is the “+1”, not one of the 36</span>}
         </p>
         {/* a phone shows one group (or one page of matches) at a time, stepped here, so the box never grows */}
         <div className="tl-step" role="group" aria-label={f ? 'Pages of matches' : 'Tool groups in this set'} data-few={f && hits.length <= PAGE ? 'true' : undefined}>
@@ -1057,7 +1066,7 @@ function Toolface({ onSee }: { onSee: (q: string, tab?: Store) => void }) {
               <p className="td-path">{shown.t.mcp ? 'MCP tool' : 'CLI command'} · {shown.t.name} · {shown.g.label}</p>
               <p className="td-name"><code>{breakable(shown.r.name)}</code>{shown.r.optional && <span className="tl-opt">when enabled</span>}</p>
               <p className="td-does">{shown.r.does}.</p>
-              {shown.r.optional && <p className="td-x">Listed only when embeddings are wired, so it is the “+1” and not one of the 33.</p>}
+              {shown.r.optional && <p className="td-x">Listed only when embeddings are wired, so it is the “+1” and not one of the 36.</p>}
               {see ? (
                 <div className="td-see">
                   {/* the scripted answer's first lines, so the pane shows what "see it answer" plays */}

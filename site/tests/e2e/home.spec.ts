@@ -308,8 +308,9 @@ test('the copy names only what estate ships and returns', async ({ page }) => {
   });
   expect(g).toEqual({ seg: true, starts: true, ends: true, dashed: true });
   await expect(page.locator('#provenance .pv-svg--h .q-node-t')).toContainText(['price.ts', 'checkout.ts', 'applyDiscount', 'order.paid', 'receipt.ts', 'ledger.ts']);
-  // What's new lists the release's three items (0.32: the knowledge plane)
-  await expect(page.locator('#news-h')).toHaveText('What’s new in 0.32');
+  // What's new lists three items of 0.33-0.38 (cross-repo links, office documents, rules formats)
+  await expect(page.locator('#news-h')).toHaveText('What’s new in 0.38');
   await expect(page.locator('#stores .news li')).toHaveCount(3);
-  await expect(page.locator('#stores .news')).toContainText('never their rows');
+  await expect(page.locator('#stores .news')).toContainText('wicked-estate link');
+  await expect(page.locator('#stores .news')).toContainText('wicked-estate convert');
 });
