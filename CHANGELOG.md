@@ -2,6 +2,33 @@
 
 ## [Unreleased]
 
+## [0.38.1] — 2026-11-29
+
+Patch release on the train-20 cut 7baa2ec5, carrying 1 PR since 0.38.0: #693.
+
+### Fixed
+
+- XML rules siblings with identical content (for example, two Salesforce Flow conditions on one secret field, which
+  redaction masks to the same bytes since 0.38.0) stay separate nodes with their own `Evaluates` edges, instead of
+  merging into one. The first keeps its id `…~<digest>`; the second and later take `…~<digest>.<n>`, in document order
+  among those identical siblings only (#692, #693).
+
+### Upgrade note
+
+- No action needed. The first `index` of each repository under 0.38.1 re-extracts every file, because a change of the
+  binary's version forces a full re-extraction (`indexed_version`), so a node 0.38.0 merged splits then.
+
+### Behavior change
+
+- Two byte-identical conditions in the source are now two nodes instead of one: after redaction, a duplicate cannot be
+  told from a masked pair.
+
+### Known limits
+
+- An element whose own name spells out another element's suffixed key (a label `Age~<digest>`) keeps that key, and the
+  sibling moves to the next suffix. Only the file's own author can write such a name; before this release the two
+  merged into one node.
+
 ## [0.38.0] — 2026-11-28
 
 Release on the train-19 cut 8addcc73, carrying 9 PRs since 0.37.1: #677, #681, #683, #684, #688, #687, #691, #689, #690. Minor, not patch: the XML rules formats are in the default build (#681), and stores move to redaction epoch 2 (#690). The entries were written from each PR's changelog entry (from the PR description where it had none).
