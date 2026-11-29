@@ -1,6 +1,6 @@
 # Relative-specifier resolution conventions, keyed by the IMPORTER's language (`Node.language`).
 #
-# The resolver algorithm is language-blind (CLAUDE.md "Rules as DATA"): every per-language
+# The resolver algorithm is language-blind (AGENTS.md "Rules as DATA"): every per-language
 # difference in how a relative import specifier maps to an on-disk file is a row here.
 # Ext/probe orders are transcribed from the documented TypeScript resolution order
 # (TS handbook "Module Resolution"; `--moduleResolution node16/nodenext`: a `./x.js` specifier

@@ -5292,7 +5292,7 @@ enum CaptureRole<'a> {
     EventEmitTopic,
     /// `@flow.<semantics>.<evidence>.<construct>` — anchor for a semantic value-flow match,
     /// carrying its own classification. The three segments are parsed generically, so a query
-    /// file introduces a construct without any Rust change (CLAUDE.md "Rules as DATA").
+    /// file introduces a construct without any Rust change (AGENTS.md "Rules as DATA").
     FlowConstruct { class: FlowClass<'a> },
     /// `@flow.consumer.<kind>` — the value receiving data at this syntax site.
     FlowConsumer { kind: FlowEndpointKind },
@@ -12911,7 +12911,7 @@ public class PlainListener {
 
     /// A query file declares a flow fact's classification; Rust parses the three segments and
     /// knows nothing about what any construct MEANS. Adding a construct must cost zero core
-    /// change (CLAUDE.md "Rules as DATA").
+    /// change (AGENTS.md "Rules as DATA").
     #[test]
     fn flow_construct_classification_comes_from_the_capture_name() {
         for (capture, semantics, evidence, construct) in [

@@ -76,7 +76,7 @@ edge_kind      = "evaluates"
 /// Extracts a rules-model graph from Salesforce Flow metadata XML (`.flow-meta.xml` / `.flow`).
 ///
 /// Delegates entirely to [`XmlRulesExtractor`] with an embedded TOML config. No per-element
-/// Rust logic — rules as data (CLAUDE.md).
+/// Rust logic — rules as data (AGENTS.md).
 pub struct SalesforceFlowExtractor(XmlRulesExtractor);
 
 impl SalesforceFlowExtractor {

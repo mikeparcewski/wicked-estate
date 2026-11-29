@@ -1059,7 +1059,7 @@ impl RetrievalTool for Path {
         // return at the end of this function, where the same keys are built from
         // `PathResult`'s own earned values. Round 1 fixed `depth: 0` emitting an unearned
         // proven absence; round 2 found the same class one branch over, which is what moving
-        // the pre-resolution branches behind one constructor prevents (CLAUDE.md §11).
+        // the pre-resolution branches behind one constructor prevents (AGENTS.md §11).
         // Every Path reply carries the same key set (#358 adds the miss keys): an unusable
         // operand did not resolve either, but it is not a name miss — no `query`, no
         // suggestions; the diagnostic says what was wrong with the input.
@@ -2182,7 +2182,7 @@ fn flow_hop_row(edge: &wicked_estate_core::Edge) -> Value {
 // R4 char-budget cap (shared by the graph-summary tools)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Hard ceiling on a tool's serialized `content` (R4, CLAUDE.md runtime contract: output < 25K
+/// Hard ceiling on a tool's serialized `content` (R4, AGENTS.md runtime contract: output < 25K
 /// chars). The graph-summary tools (`RankHotspots`, `Communities`) can return one row per node on a
 /// wide graph, so they cap the row count to keep the payload under this budget and emit a loud
 /// truncation diagnostic when the cap bites — an agent must never silently reason over a cut body.
@@ -5119,7 +5119,7 @@ mod tests {
     }
 
     /// The clamp report is a property of every clamping tool, not of TraverseGraph alone
-    /// (CLAUDE.md §11). SemanticSearch needs an embedder + vector store, so it is covered by
+    /// (AGENTS.md §11). SemanticSearch needs an embedder + vector store, so it is covered by
     /// the same one-line `clamp_note` call rather than this table.
     #[test]
     fn sibling_tools_report_clamps_above_their_ceilings() {

@@ -4,7 +4,7 @@
 //! Modern frameworks connect code through mechanisms that `Calls`/`Imports` miss:
 //! dependency injection, event pub/sub, route bindings, lifecycle hooks. We model these
 //! as `EdgeKind::Other("<tag>")` rather than minting new enum variants, keeping the core
-//! schema stable (a new framework relationship is *data*, not a core change — see CLAUDE.md
+//! schema stable (a new framework relationship is *data*, not a core change — see AGENTS.md
 //! "Rules as DATA"). This module is the single source of truth for the tag strings so
 //! extractors emit and consumers match against the **same** constants instead of stringly-typed
 //! literals scattered across crates.

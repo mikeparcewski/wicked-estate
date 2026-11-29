@@ -2,7 +2,7 @@
 //!
 //! **Coverage commitment:** parity with the language set (73 today) **plus the ability
 //! to add more without surgery**. Languages are *data* (`languages.toml`), not code — adding one
-//! is a manifest row + a `<name>.scm` query file, no core change (rules-as-data; see `CLAUDE.md`).
+//! is a manifest row + a `<name>.scm` query file, no core change (rules-as-data; see `AGENTS.md`).
 //!
 //! Each language declares its extraction `tier` + `caps`, so the capability matrix is **generated
 //! from data**, not hand-maintained — the thing the matrix wanted but never built.

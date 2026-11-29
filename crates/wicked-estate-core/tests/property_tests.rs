@@ -4,7 +4,7 @@
 //!
 //! P1 — [`Edge::new`] always yields `confidence` in `(0.0, 1.0]`, finite, and
 //!      non-empty `provenance` / `resolved_by` (encodes the
-//!      "never emit an edge without confidence+provenance" rule, CLAUDE.md §8).
+//!      "never emit an edge without confidence+provenance" rule, AGENTS.md "Universal Don'ts").
 //!
 //! P2 — [`SymbolId`] preserves its inner string: `SymbolId(s).as_str() == s`.
 //!      (`Symbol` has `Display` but no `FromStr`; a full `Symbol` round-trip is
@@ -318,7 +318,7 @@ fn arb_log_record() -> impl Strategy<Value = LogRecord> {
 //   • a non-empty resolved_by string
 //   • a non-Default provenance (every tier maps to a non-Synthesizer provenance)
 //
-// This encodes CLAUDE.md's "never emit an Edge without confidence+provenance" rule.
+// This encodes AGENTS.md's "never emit an Edge without confidence+provenance" rule.
 
 proptest! {
     #[test]

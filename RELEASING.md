@@ -129,7 +129,7 @@ A `v*` tag also produces prebuilt binaries (wicked-estate#360). `publish.yml` ca
   `scripts/smoke-binary.py` against the extracted copy before uploading. The smoke test checks four things: `--version` is exact; `index` +
   `stats --json` on `scripts/smoke-fixture` (Rust, TypeScript, Python, and VBScript from a
   vendored C grammar) gives nodes and `calls` edges; `blast-radius` finds the known dependent;
-  and `wicked-estate-mcp` answers `initialize` + `tools/list` with the tool count `CLAUDE.md`
+  and `wicked-estate-mcp` answers `initialize` + `tools/list` with the tool count `AGENTS.md`
   states. A leg that fails uploads nothing.
 - **The Linux archives** are smoke-tested again inside clean `rockylinux:8`, `rockylinux:9` and
   `debian:12` containers with no Rust toolchain (the `clean-linux` job).
