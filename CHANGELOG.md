@@ -15,8 +15,8 @@ Patch release on the train-20 cut 7baa2ec5, carrying 1 PR since 0.38.0: #693.
 
 ### Upgrade note
 
-- A store indexed by 0.38.0 keeps the merged node for an unchanged file: 0.38.1 does not bump the redaction epoch, so
-  it does not re-extract every file. The node splits when the file changes, or at once with `wicked-estate index --force`.
+- No action needed. The first `index` of each repository under 0.38.1 re-extracts every file, because a change of the
+  binary's version forces a full re-extraction (`indexed_version`), so a node 0.38.0 merged splits then.
 
 ### Behavior change
 
