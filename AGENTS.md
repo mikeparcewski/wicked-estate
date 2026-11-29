@@ -61,7 +61,9 @@ plans to `docs/recon/<topic>.md`), (3) independent validation (a validator with 
 context). Do not idle-wait. Anti-pattern: sequential do → analyze → do → analyze.
 
 ### §7 — Every "done" needs a "still not done"
-The agreement's "Done" section applies.
+The agreement's "Done" section applies. Stricter here: every done claim also names its
+**falsifier** (the result that would prove it wrong), and a status report ends with the **next
+falsifiable claim**.
 
 ### §8 — Retire as you go
 Every migration deletes what it replaces in the **same change**. Delete the method/flag/file —
