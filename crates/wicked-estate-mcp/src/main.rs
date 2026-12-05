@@ -729,9 +729,12 @@ async fn serve() -> Result<()> {
             .to_string();
         let t_tool = std::time::Instant::now();
         let ctx_clone = ctx.clone();
+        // wicked-garden#1652: an export is refused if an index ran before or during it.
+        let export_before = (call_tool.as_deref() == Some("ExportScope"))
+            .then(|| wicked_estate_mcp::graph_generation(&sync_store));
 
         // Use block_in_place so we can call synchronous domain engines on the current thread.
-        let resp = tokio::task::block_in_place(|| {
+        let mut resp = tokio::task::block_in_place(|| {
             let semantic_ref = semantic
                 .as_ref()
                 .map(|s| s.as_ref() as &dyn wicked_estate_core::RetrievalTool);
@@ -749,6 +752,11 @@ async fn serve() -> Result<()> {
                 &status,
             )
         });
+        if let Some(before) = &export_before {
+            let after = wicked_estate_mcp::graph_generation(&sync_store);
+            wicked_estate_mcp::refuse_export_across_index(&mut resp, before, &after);
+        }
+
         emit_tool_duration(
             std::sync::Arc::clone(&otel_sink),
             otel_resource.clone(),
@@ -813,7 +821,6 @@ async fn serve() -> Result<()> {
             continue;
         }
         log_miss(&mut sync_store, &resp);
-        let mut resp = resp;
         if let Some(tool) = &call_tool {
             wicked_estate_mcp::annotate_tool_response(&mut resp, tool, &mut freshness);
         }
