@@ -197,8 +197,8 @@ fn commits_are_seen_without_restart_and_the_placeholder_never_leaks() {
 }
 
 /// wicked-garden#1652 (R-B): an `ExportScope` read while the graph's index is running (or was
-/// interrupted) is refused through the real request loop, not served under a clean revision with
-/// the rows the index had not written yet.
+/// interrupted), or from a graph that kept an unreadable file's older rows, is refused through the
+/// real request loop, not served under a clean revision.
 #[test]
 fn an_export_scope_during_an_index_is_refused() {
     use wicked_estate_store::GraphStoreMutExt;
@@ -236,6 +236,22 @@ fn an_export_scope_during_an_index_is_refused() {
     SqliteStore::open(root.join("graph.db"))
         .unwrap()
         .meta_set_key("indexing", "");
+    // A finished index that kept an unreadable file's older rows is not one commit's graph either.
+    SqliteStore::open(root.join("graph.db"))
+        .unwrap()
+        .meta_set_key("unreadable_files", "src/other.rs\tread failed");
+    let resp = mcp.request(
+        "tools/call",
+        json!({ "name": "ExportScope", "arguments": args.clone() }),
+    );
+    let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("ExportScope refused: the last index could not read src/other.rs"),
+        "{resp}"
+    );
+    SqliteStore::open(root.join("graph.db"))
+        .unwrap()
+        .meta_set_key("unreadable_files", "");
     let (c, _) = mcp.tool("ExportScope", args);
     assert_eq!(c["revision"]["commit"], json!(head), "{c}");
     mcp.finish();

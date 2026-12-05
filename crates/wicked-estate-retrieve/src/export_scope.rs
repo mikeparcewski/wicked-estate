@@ -33,13 +33,12 @@
 //! carries (in `file`), and a graph re-indexed at another commit while the scope was read (the
 //! revision is read before and after).
 //!
-//! Not checked here: this layer cannot see the indexing marker. The MCP server's request loop
-//! reads it and the graph version before and after the call and refuses an export read while or
-//! across an index (`wicked_estate_mcp::refuse_export_across_index`). An index that kept an
-//! unreadable file's older rows is stated on every reply as an `UNREADABLE:` diagnostic, and a
-//! caller that needs a complete graph refuses it. The reads share no snapshot, so a write that
-//! keeps the same commit and the graph version (an overlay or evidence ingest) while the scope is
-//! read is not detected.
+//! Not checked here: this layer cannot see the index's markers. The MCP server's request loop reads
+//! them and the graph version before and after the call and refuses an export read while or across
+//! an index, or from a graph that kept an unreadable file's older rows
+//! (`wicked_estate_mcp::refuse_export_across_index`). The reads share no snapshot, so a write that
+//! keeps the commit and the graph version (an overlay or evidence ingest) while the scope is read
+//! is not detected.
 
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};

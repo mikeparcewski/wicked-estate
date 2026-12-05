@@ -386,6 +386,31 @@ pub fn indexing_roots(store: &dyn GraphStoreMutExt) -> Vec<String> {
         .collect()
 }
 
+/// The files the last index could not read, `(path, reason)`, whose older extractor output the
+/// graph kept (every label's record in a multi-repo graph).
+pub fn unreadable_files(store: &dyn GraphStoreMutExt) -> Vec<(String, String)> {
+    let repos = repo_scope::registry(store);
+    let keys = if repos.is_empty() {
+        vec![repo_scope::meta_key(None, "unreadable_files")]
+    } else {
+        repos
+            .iter()
+            .map(|repo| repo_scope::meta_key(Some(&repo.label), "unreadable_files"))
+            .collect()
+    };
+    keys.iter()
+        .flat_map(|key| {
+            store
+                .meta_get_key(key)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| line.split_once('\t'))
+                .map(|(path, reason)| (path.to_string(), reason.to_string()))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 /// `git -C <root> <args>` → stdout, `None` on any failure. `GIT_OPTIONAL_LOCKS=0`: a probe
 /// must never take `index.lock` (an opportunistic `git status` index refresh would race the
 /// user's own git commands).
@@ -1052,23 +1077,10 @@ impl FreshnessProbe {
                 diags.extend(lines);
                 object.insert("link".to_string(), links);
             }
-            let repos = repo_scope::registry(store);
-            let keys = if repos.is_empty() {
-                vec![repo_scope::meta_key(None, "unreadable_files")]
-            } else {
-                repos
-                    .iter()
-                    .map(|repo| repo_scope::meta_key(Some(&repo.label), "unreadable_files"))
-                    .collect()
-            };
-            for key in keys {
-                for line in store.meta_get_key(&key).unwrap_or_default().lines() {
-                    if let Some((path, reason)) = line.split_once('\t') {
-                        diags.push(format!(
-                            "UNREADABLE: {path}: {reason} (old extractor output kept; retried each run)"
-                        ));
-                    }
-                }
+            for (path, reason) in unreadable_files(store) {
+                diags.push(format!(
+                    "UNREADABLE: {path}: {reason} (old extractor output kept; retried each run)"
+                ));
             }
         }
 
