@@ -2,9 +2,20 @@
 
 ## [Unreleased]
 
+## [0.39.0] — 2026-12-05
+
+Minor release on the train-27 cut 28b52298, carrying 1 PR since 0.38.1: #699 (plus the docs-only #696 and #697). Minor, not
+patch: #699 adds an MCP tool, `ExportScope` (36 tools to 37).
+
 ### Added
 
 - `ExportScope`, a read tool that returns the complete graph scope of one symbol name, or a refusal, never a partial answer (wicked-garden#1652). The scope is every node named `name`, the `import` nodes matching `import_like` (SQLite `LIKE`) with everything their files contain, and the `edge_kinds` walk from the named nodes in `file` within `depth`. Nodes and edges come as full records: every edge of a seed in both directions, and each leg node's edges in its leg's direction short of the horizon. The reply carries the commit the graph was indexed at. `head` is required: a graph indexed at another commit, from a dirty tree or with no recorded commit is refused. A depth outside 1 to 16, a malformed optional argument or a scope over 2000 nodes or 20000 edges is refused, not cut. The reply is not response-cached, since a cached reply would skip the revision check. Replies page under the R4 budget with fingerprinted cursors; a single row wider than the budget comes whole on its own page with a diagnostic, and a request whose echoed fields are wider than the budget makes every page exceed it. The server reads the export (revision, nodes, edges) and the index markers in one SQLite read snapshot (`SqliteStore::read_snapshot`, used by `export_in_snapshot`), so an index or any other write another process commits meanwhile is wholly in or wholly out of it, and refuses an export of a graph whose index is running (or was interrupted) or that kept an unreadable file's older rows. Garden's patch flow builds its db from it on a container seat, where the graph is only reachable through crew's broker. The MCP server now lists 37 tools.
+
+### Upgrade note
+
+- No action needed. The first `index` of each repository under 0.39.0 re-extracts every file, because a change of the
+  binary's version forces a full re-extraction (`indexed_version`). A caller of `ExportScope` must name the commit its
+  tree is at (`head`); a graph indexed before that commit is refused as stale until it is re-indexed.
 
 ## [0.38.1] — 2026-11-29
 
