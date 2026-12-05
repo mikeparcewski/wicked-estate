@@ -1214,6 +1214,53 @@ pub fn name_miss_query(resp: &Value) -> Option<String> {
 /// non-tool response, an `isError` result, or a domain (memory/knowledge/proposal) tool is left
 /// untouched. Call it on every emitted graph-tool response — a cache hit included — and never
 /// on the copy that is cached.
+/// What an `ExportScope` reply is checked against (wicked-garden#1652): the graph version and the
+/// labels whose index is running or was interrupted.
+pub type GraphGeneration = (Option<String>, Vec<String>);
+
+/// Read before and after an `ExportScope` call by the request loop.
+pub fn graph_generation(store: &dyn wicked_estate_store::GraphStoreMutExt) -> GraphGeneration {
+    (
+        store.meta_get_key("graph_version"),
+        wicked_estate::freshness::indexing_roots(store),
+    )
+}
+
+/// An `ExportScope` answer read while an index ran, or across one, can mix generations or miss
+/// rows the index had not written yet, under a clean revision. The tool cannot see the indexing
+/// marker (`GraphRead` has no meta), and the freshness note is measured after the call, when the
+/// index may have finished; so the loop reads both before and after, and refuses here.
+pub fn refuse_export_across_index(
+    resp: &mut Value,
+    before: &GraphGeneration,
+    after: &GraphGeneration,
+) {
+    if resp.pointer("/result/isError").and_then(Value::as_bool) != Some(false) {
+        return;
+    }
+    let indexing: std::collections::BTreeSet<&str> = before
+        .1
+        .iter()
+        .chain(&after.1)
+        .map(String::as_str)
+        .collect();
+    let why = if !indexing.is_empty() {
+        format!(
+            "{} is being indexed (or an index was interrupted), so the graph is not complete; ask \
+             again once the index completes",
+            indexing.into_iter().collect::<Vec<_>>().join(", ")
+        )
+    } else if before.0 != after.0 {
+        "the graph was re-indexed while the scope was read; ask again".to_string()
+    } else {
+        return;
+    };
+    resp["result"] = json!({
+        "content": [{ "type": "text", "text": format!("ExportScope refused: {why}") }],
+        "isError": true
+    });
+}
+
 pub fn annotate_tool_response(
     resp: &mut Value,
     tool_name: &str,
@@ -3930,6 +3977,54 @@ mod tests {
             !resp["result"]["isError"].as_bool().unwrap_or(true),
             "without --readonly memory.capture must reach the engine and succeed; got {resp}"
         );
+    }
+
+    #[test]
+    fn an_export_read_while_or_across_an_index_is_refused() {
+        let served =
+            || json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [], "isError": false}});
+        let clean: GraphGeneration = (Some("7".into()), vec![]);
+        let mut same = served();
+        refuse_export_across_index(&mut same, &clean, &clean);
+        assert_eq!(same, served(), "no index: served as is");
+        for (before, after, why) in [
+            (
+                clean.clone(),
+                (Some("8".into()), vec![]),
+                "re-indexed while the scope was read",
+            ),
+            (
+                (Some("7".into()), vec!["graph".into()]),
+                clean.clone(),
+                "graph is being indexed",
+            ),
+            (
+                clean.clone(),
+                (Some("7".into()), vec!["a".into()]),
+                "a is being indexed",
+            ),
+        ] {
+            let mut resp = served();
+            refuse_export_across_index(&mut resp, &before, &after);
+            assert_eq!(resp["result"]["isError"], json!(true), "{resp}");
+            let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(
+                text.starts_with("ExportScope refused: ") && text.contains(why),
+                "{text}"
+            );
+        }
+        // An error stays the error it was.
+        let mut err =
+            json!({"result": {"content": [{"type": "text", "text": "x"}], "isError": true}});
+        refuse_export_across_index(&mut err, &clean, &(Some("8".into()), vec![]));
+        assert_eq!(err["result"]["content"][0]["text"], json!("x"));
+        // The marker the indexer sets at the start and clears on success is what is read.
+        let mut store = wicked_estate_store::SqliteStore::in_memory().unwrap();
+        use wicked_estate_store::GraphStoreMutExt;
+        store.meta_set_key("indexing", "2");
+        assert_eq!(graph_generation(&store).1, vec!["graph".to_string()]);
+        store.meta_set_key("indexing", "");
+        assert!(graph_generation(&store).1.is_empty());
     }
 
     #[test]

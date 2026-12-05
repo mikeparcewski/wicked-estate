@@ -363,7 +363,7 @@ fn filesystem_spelling(abs: &std::path::Path) -> Option<PathBuf> {
 }
 
 /// Existing run markers remain non-empty while indexing or after an interrupted run.
-fn indexing_roots(store: &dyn GraphStoreMutExt) -> Vec<String> {
+pub fn indexing_roots(store: &dyn GraphStoreMutExt) -> Vec<String> {
     let repos = repo_scope::registry(store);
     if repos.is_empty() {
         return if store
