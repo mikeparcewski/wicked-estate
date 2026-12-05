@@ -21,8 +21,9 @@
 //!   way (callers up, callees down, never turning around) and filters afterwards sees the rows it
 //!   would see on the whole graph.
 //! * **pages**: one reply stays under the R4 budget, except a page holding one row wider than the
-//!   budget, which carries that row whole (with a diagnostic); `next_cursor` names the rest of the
-//!   SAME answer (crate::paging), so the answer is complete when the cursor runs out.
+//!   budget, which carries that row whole (with a diagnostic), and every page of a request whose
+//!   echoed fields are themselves wider than it; `next_cursor` names the rest of the SAME answer
+//!   (crate::paging), so the answer is complete when the cursor runs out.
 //! * **revision**: the commit the graph was indexed at. The caller names the commit its own tree is
 //!   at (`head`); a graph indexed at any other commit, from a dirty tree, or with no commit is refused.
 //!
@@ -30,15 +31,14 @@
 //! argument (an empty `file`, a non-string `file` or `import_like`, an `import_like` holding NUL, a
 //! `depth` that is not an integer in 1..=[`EXPORT_DEPTH_CEILING`]: refused, not clamped), a stale or
 //! dirty graph, more than [`EXPORT_MAX_NODES`] nodes or [`EXPORT_MAX_EDGES`] edges, a name no node
-//! carries (in `file`), and a graph re-indexed at another commit while the scope was read (the
-//! revision is read before and after).
+//! carries (in `file`).
 //!
-//! Not checked here: this layer cannot see the index's markers. The MCP server's request loop reads
-//! them and the graph version before and after the call and refuses an export read while or across
-//! an index, or from a graph that kept an unreadable file's older rows
-//! (`wicked_estate_mcp::refuse_export_across_index`). The reads share no snapshot, so a write that
-//! keeps the commit and the graph version (an overlay or evidence ingest) while the scope is read
-//! is not detected.
+//! Not done here: this layer reads through `GraphRead`, which has no transaction and no index
+//! markers. The MCP server runs the export and reads those markers in ONE read snapshot
+//! (`wicked_estate_mcp::export_in_snapshot`), so the revision, the rows and the markers are one
+//! state of the database, and it refuses an export of a graph whose index is running (or was
+//! interrupted) or that kept an unreadable file's older rows. A caller that invokes this tool
+//! directly on a store gets neither.
 
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -174,8 +174,6 @@ impl RetrievalTool for ExportScope {
         };
 
         // Staleness: the graph must be indexed at exactly the caller's commit, from a clean tree.
-        // Read again after the export: an index at another commit that landed while it ran is
-        // refused, not mixed in.
         let commit = indexed_commit(store, head)?;
 
         let mut nodes: BTreeMap<String, Node> = BTreeMap::new();
@@ -329,8 +327,6 @@ impl RetrievalTool for ExportScope {
             )));
         }
         edges.sort_by_key(|e| e.dedup_key());
-        // Refuses a graph re-indexed at another commit (or dirty) while the scope was read.
-        indexed_commit(store, head)?;
 
         let nodes_json = nodes.values().map(row_json).collect::<Result<Vec<_>>>()?;
         let edges_json = edges.iter().map(row_json).collect::<Result<Vec<_>>>()?;

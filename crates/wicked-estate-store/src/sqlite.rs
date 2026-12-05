@@ -1825,6 +1825,24 @@ impl SqliteStore {
         })
     }
 
+    /// Run `f` on one read snapshot: every statement it makes sees the database as it was at its
+    /// first read, whatever another connection commits meanwhile (wicked-garden#1652: a scope
+    /// export and the index markers it is checked against). Inside a caller's own transaction `f`
+    /// simply runs in it. A snapshot that cannot be closed is rolled back and reported, so no
+    /// later call is left reading it.
+    pub fn read_snapshot<R>(&self, f: impl FnOnce(&Self) -> R) -> Result<R> {
+        if !self.conn.is_autocommit() {
+            return Ok(f(self));
+        }
+        self.conn.execute_batch("BEGIN DEFERRED").map_err(st)?;
+        let r = f(self);
+        if let Err(e) = self.conn.execute_batch("COMMIT") {
+            self.conn.execute_batch("ROLLBACK").map_err(st)?;
+            return Err(st(e));
+        }
+        Ok(r)
+    }
+
     /// Enable or disable edge-history archival (default: `false`).
     ///
     /// Persists the flag to `meta` so it survives across open/close cycles on on-disk stores.
@@ -9019,6 +9037,28 @@ mod tests {
                 .unwrap(),
             store.support_generation(&owner).unwrap(),
         )
+    }
+
+    /// wicked-garden#1652: one snapshot for a whole export, whatever another connection commits.
+    #[test]
+    fn read_snapshot_does_not_see_a_write_committed_inside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot-1652.db");
+        let mut writer = SqliteStore::open(&path).unwrap();
+        writer.meta_set("probe", "before").unwrap();
+        let reader = SqliteStore::open_readonly(&path).unwrap();
+        let (first, second) = reader
+            .read_snapshot(|s| {
+                let first = s.meta_get("probe").unwrap();
+                writer.meta_set("probe", "after").unwrap();
+                (first, s.meta_get("probe").unwrap())
+            })
+            .unwrap();
+        assert_eq!(
+            (first.as_deref(), second.as_deref()),
+            (Some("before"), Some("before"))
+        );
+        assert_eq!(reader.meta_get("probe").unwrap().as_deref(), Some("after"));
     }
 
     /// begin_batch stays usable on read-only handles after the IMMEDIATE change (#532).

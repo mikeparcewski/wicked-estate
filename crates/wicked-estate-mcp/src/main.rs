@@ -729,9 +729,7 @@ async fn serve() -> Result<()> {
             .to_string();
         let t_tool = std::time::Instant::now();
         let ctx_clone = ctx.clone();
-        // wicked-garden#1652: an export is refused if an index ran before or during it.
-        let export_before = (call_tool.as_deref() == Some("ExportScope"))
-            .then(|| wicked_estate_mcp::graph_generation(&sync_store));
+        let export_scope = call_tool.as_deref() == Some("ExportScope");
 
         // Use block_in_place so we can call synchronous domain engines on the current thread.
         let mut resp = tokio::task::block_in_place(|| {
@@ -742,21 +740,23 @@ async fn serve() -> Result<()> {
                 memory: m as &mut dyn MemoryApi<Error = anyhow::Error>,
                 knowledge: k as &mut dyn KnowledgeApi,
             });
-            handle_request_unified_status(
-                &sync_store,
-                &req,
-                &ctx_clone,
-                domains.as_mut(),
-                semantic_ref,
-                read_only,
-                &status,
-            )
+            let mut call = |s: &SqliteStore| {
+                handle_request_unified_status(
+                    s,
+                    &req,
+                    &ctx_clone,
+                    domains.as_mut(),
+                    semantic_ref,
+                    read_only,
+                    &status,
+                )
+            };
+            if !export_scope {
+                return call(&sync_store);
+            }
+            // wicked-garden#1652: the export and the markers it is checked against, in ONE snapshot.
+            wicked_estate_mcp::export_in_snapshot(&sync_store, &req["id"], call)
         });
-        if let Some(before) = &export_before {
-            let after = wicked_estate_mcp::graph_generation(&sync_store);
-            wicked_estate_mcp::refuse_export_across_index(&mut resp, before, &after);
-        }
-
         emit_tool_duration(
             std::sync::Arc::clone(&otel_sink),
             otel_resource.clone(),

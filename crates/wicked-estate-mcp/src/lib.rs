@@ -1208,71 +1208,49 @@ pub fn name_miss_query(resp: &Value) -> Option<String> {
     content.get("query")?.as_str().map(str::to_string)
 }
 
-/// (#351) State freshness on one `tools/call` response, in place: the first content block (the
-/// tool's JSON `content`) gains the `freshness` block and per-row `"stale"` marks, and the
-/// diagnostics block has the retrieval placeholder replaced by the real `STALENESS:` lines. A
-/// non-tool response, an `isError` result, or a domain (memory/knowledge/proposal) tool is left
-/// untouched. Call it on every emitted graph-tool response — a cache hit included — and never
-/// on the copy that is cached.
-/// What an `ExportScope` reply is checked against (wicked-garden#1652), read before and after the
-/// call by the request loop.
+/// The index markers an `ExportScope` reply is checked against (wicked-garden#1652), read in the
+/// export's own snapshot ([`export_in_snapshot`]), so they describe exactly the graph it read.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct GraphGeneration {
-    /// `graph_version`: an index bumps it before its first write.
-    pub version: Option<String>,
+pub struct GraphMarkers {
     /// Labels whose index is running or was interrupted.
     pub indexing: Vec<String>,
     /// Files whose older extractor output the last index kept, `(path, reason)`.
     pub unreadable: Vec<(String, String)>,
 }
 
-pub fn graph_generation(store: &dyn wicked_estate_store::GraphStoreMutExt) -> GraphGeneration {
-    GraphGeneration {
-        version: store.meta_get_key("graph_version"),
+pub fn graph_markers(store: &dyn wicked_estate_store::GraphStoreMutExt) -> GraphMarkers {
+    GraphMarkers {
         indexing: wicked_estate::freshness::indexing_roots(store),
         unreadable: wicked_estate::freshness::unreadable_files(store),
     }
 }
 
 /// An `ExportScope` answer is complete only when the graph it read was one finished index of every
-/// file. The tool cannot see the index's markers (`GraphRead` has no meta), and the freshness
-/// notes are measured after the call, when another index may have changed them; so the loop reads
-/// them before and after the call and refuses here: an index running (or interrupted) at either
-/// point, a file whose older rows the graph kept, or a graph version that moved.
-pub fn refuse_export_across_index(
-    resp: &mut Value,
-    before: &GraphGeneration,
-    after: &GraphGeneration,
-) {
+/// file. The tool cannot see the index's markers (`GraphRead` has no meta), and the freshness notes
+/// are measured after the call, when another index may have changed them; so
+/// [`export_in_snapshot`] reads the markers in the export's own snapshot and refuses here: an index
+/// running (or interrupted), or a file whose older rows the graph kept.
+pub fn refuse_incomplete_export(resp: &mut Value, markers: &GraphMarkers) {
     if resp.pointer("/result/isError").and_then(Value::as_bool) != Some(false) {
         return;
     }
-    let indexing: std::collections::BTreeSet<&str> = before
-        .indexing
-        .iter()
-        .chain(&after.indexing)
-        .map(String::as_str)
-        .collect();
-    let unreadable: std::collections::BTreeSet<String> = before
-        .unreadable
-        .iter()
-        .chain(&after.unreadable)
-        .map(|(path, reason)| format!("{path} ({reason})"))
-        .collect();
-    let why = if !indexing.is_empty() {
+    let why = if !markers.indexing.is_empty() {
         format!(
             "{} is being indexed (or an index was interrupted), so the graph is not complete; ask \
              again once the index completes",
-            indexing.into_iter().collect::<Vec<_>>().join(", ")
+            markers.indexing.join(", ")
         )
-    } else if !unreadable.is_empty() {
+    } else if !markers.unreadable.is_empty() {
+        let files: Vec<String> = markers
+            .unreadable
+            .iter()
+            .map(|(path, reason)| format!("{path} ({reason})"))
+            .collect();
         format!(
             "the last index could not read {} and kept its older rows, so the graph is not one \
              commit's; make the file readable and re-index",
-            unreadable.into_iter().collect::<Vec<_>>().join(", ")
+            files.join(", ")
         )
-    } else if before.version != after.version {
-        "the graph was re-indexed while the scope was read; ask again".to_string()
     } else {
         return;
     };
@@ -1282,6 +1260,40 @@ pub fn refuse_export_across_index(
     });
 }
 
+/// Serve one `ExportScope` call (`call`, the request `id`) from ONE read snapshot of `store`
+/// (wicked-garden#1652). The export's reads (the revision, every node and edge row) and the index
+/// markers it is checked against all see the database as it was at the snapshot's first read, so
+/// an index, overlay or evidence write another process commits meanwhile is wholly in or wholly
+/// out of the answer. No snapshot, no answer.
+pub fn export_in_snapshot(
+    store: &wicked_estate_store::SqliteStore,
+    id: &Value,
+    call: impl FnOnce(&wicked_estate_store::SqliteStore) -> Value,
+) -> Value {
+    store
+        .read_snapshot(|s| {
+            let mut resp = call(s);
+            refuse_incomplete_export(&mut resp, &graph_markers(s));
+            resp
+        })
+        .unwrap_or_else(|e| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [{ "type": "text", "text": format!("ExportScope refused: no read snapshot ({e})") }],
+                    "isError": true
+                }
+            })
+        })
+}
+
+/// (#351) State freshness on one `tools/call` response, in place: the first content block (the
+/// tool's JSON `content`) gains the `freshness` block and per-row `"stale"` marks, and the
+/// diagnostics block has the retrieval placeholder replaced by the real `STALENESS:` lines. A
+/// non-tool response, an `isError` result, or a domain (memory/knowledge/proposal) tool is left
+/// untouched. Call it on every emitted graph-tool response — a cache hit included — and never
+/// on the copy that is cached.
 pub fn annotate_tool_response(
     resp: &mut Value,
     tool_name: &str,
@@ -4001,46 +4013,26 @@ mod tests {
     }
 
     #[test]
-    fn an_export_read_while_or_across_an_index_is_refused() {
+    fn an_export_read_while_an_index_runs_or_with_kept_rows_is_refused() {
         let served =
             || json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [], "isError": false}});
-        let gen_at = |version: &str| GraphGeneration {
-            version: Some(version.to_string()),
+        let mut same = served();
+        refuse_incomplete_export(&mut same, &GraphMarkers::default());
+        assert_eq!(same, served(), "a finished index: served as is");
+        let indexing = GraphMarkers {
+            indexing: vec!["a".to_string()],
             ..Default::default()
         };
-        let clean = gen_at("7");
-        let mut same = served();
-        refuse_export_across_index(&mut same, &clean, &clean);
-        assert_eq!(same, served(), "no index: served as is");
-        let indexing = |label: &str| GraphGeneration {
-            indexing: vec![label.to_string()],
-            ..gen_at("7")
-        };
-        let kept = GraphGeneration {
+        let kept = GraphMarkers {
             unreadable: vec![("src/a.py".to_string(), "read failed".to_string())],
-            ..gen_at("7")
+            ..Default::default()
         };
-        for (before, after, why) in [
-            (
-                clean.clone(),
-                gen_at("8"),
-                "re-indexed while the scope was read",
-            ),
-            (indexing("graph"), clean.clone(), "graph is being indexed"),
-            (clean.clone(), indexing("a"), "a is being indexed"),
-            (
-                kept.clone(),
-                clean.clone(),
-                "could not read src/a.py (read failed)",
-            ),
-            (
-                clean.clone(),
-                kept.clone(),
-                "could not read src/a.py (read failed)",
-            ),
+        for (markers, why) in [
+            (&indexing, "a is being indexed"),
+            (&kept, "could not read src/a.py (read failed)"),
         ] {
             let mut resp = served();
-            refuse_export_across_index(&mut resp, &before, &after);
+            refuse_incomplete_export(&mut resp, markers);
             assert_eq!(resp["result"]["isError"], json!(true), "{resp}");
             let text = resp["result"]["content"][0]["text"].as_str().unwrap();
             assert!(
@@ -4051,20 +4043,19 @@ mod tests {
         // An error stays the error it was.
         let mut err =
             json!({"result": {"content": [{"type": "text", "text": "x"}], "isError": true}});
-        refuse_export_across_index(&mut err, &clean, &gen_at("8"));
+        refuse_incomplete_export(&mut err, &indexing);
         assert_eq!(err["result"]["content"][0]["text"], json!("x"));
         // The markers the indexer writes are what is read.
         let mut store = wicked_estate_store::SqliteStore::in_memory().unwrap();
         use wicked_estate_store::GraphStoreMutExt;
         store.meta_set_key("indexing", "2");
         store.meta_set_key("unreadable_files", "src/a.py\tread failed");
-        let read = graph_generation(&store);
+        let read = graph_markers(&store);
         assert_eq!(read.indexing, vec!["graph".to_string()]);
         assert_eq!(read.unreadable, kept.unreadable);
         store.meta_set_key("indexing", "");
         store.meta_set_key("unreadable_files", "");
-        let read = graph_generation(&store);
-        assert!(read.indexing.is_empty() && read.unreadable.is_empty());
+        assert_eq!(graph_markers(&store), GraphMarkers::default());
     }
 
     #[test]
