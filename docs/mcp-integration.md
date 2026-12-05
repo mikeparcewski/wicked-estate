@@ -27,9 +27,9 @@ The server is invoked the same way everywhere:
 Use an **absolute** DB path — clients launch the server with an unpredictable working directory.
 (Alternatively set `WICKED_ESTATE_DB` in the server's `env`; `--db` takes precedence.)
 
-It exposes **36 tools across 3 domains** plus `SemanticSearch` when embeddings are present:
+It exposes **37 tools across 3 domains** plus `SemanticSearch` when embeddings are present:
 
-**Estate (12 tools):** `SearchEntity`, `RetrieveEntity`, `TraverseGraph`, `Path`, `BlastRadius`, `FetchContent`, `ContextBundle`, `RulesInventory`, `rules.recall`, `RankHotspots`, `Communities`, `Lineage`
+**Estate (13 tools):** `SearchEntity`, `RetrieveEntity`, `TraverseGraph`, `ExportScope`, `Path`, `BlastRadius`, `FetchContent`, `ContextBundle`, `RulesInventory`, `rules.recall`, `RankHotspots`, `Communities`, `Lineage`
 
 `RankHotspots` (PageRank) and `Communities` (Louvain) count `Calls` and `Imports` edges only.
 `References` edges, including everything `scip` ingests, are not counted, so a symbol that is only

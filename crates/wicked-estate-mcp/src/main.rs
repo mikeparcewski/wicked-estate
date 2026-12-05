@@ -729,9 +729,10 @@ async fn serve() -> Result<()> {
             .to_string();
         let t_tool = std::time::Instant::now();
         let ctx_clone = ctx.clone();
+        let export_scope = call_tool.as_deref() == Some("ExportScope");
 
         // Use block_in_place so we can call synchronous domain engines on the current thread.
-        let resp = tokio::task::block_in_place(|| {
+        let mut resp = tokio::task::block_in_place(|| {
             let semantic_ref = semantic
                 .as_ref()
                 .map(|s| s.as_ref() as &dyn wicked_estate_core::RetrievalTool);
@@ -739,15 +740,22 @@ async fn serve() -> Result<()> {
                 memory: m as &mut dyn MemoryApi<Error = anyhow::Error>,
                 knowledge: k as &mut dyn KnowledgeApi,
             });
-            handle_request_unified_status(
-                &sync_store,
-                &req,
-                &ctx_clone,
-                domains.as_mut(),
-                semantic_ref,
-                read_only,
-                &status,
-            )
+            let mut call = |s: &SqliteStore| {
+                handle_request_unified_status(
+                    s,
+                    &req,
+                    &ctx_clone,
+                    domains.as_mut(),
+                    semantic_ref,
+                    read_only,
+                    &status,
+                )
+            };
+            if !export_scope {
+                return call(&sync_store);
+            }
+            // wicked-garden#1652: the export and the markers it is checked against, in ONE snapshot.
+            wicked_estate_mcp::export_in_snapshot(&sync_store, &req["id"], call)
         });
         emit_tool_duration(
             std::sync::Arc::clone(&otel_sink),
@@ -813,7 +821,6 @@ async fn serve() -> Result<()> {
             continue;
         }
         log_miss(&mut sync_store, &resp);
-        let mut resp = resp;
         if let Some(tool) = &call_tool {
             wicked_estate_mcp::annotate_tool_response(&mut resp, tool, &mut freshness);
         }

@@ -34,8 +34,9 @@ use wicked_estate_core::{GraphRead, RetrievalTool};
 use wicked_estate_knowledge::KnowledgeApi;
 use wicked_estate_memory_core::MemoryApi;
 use wicked_estate_retrieve::{
-    BlastRadius, Communities, ContextBundle, FetchContent, Lineage, Path, RankHotspots,
-    RetrieveEntity, RulesInventory, RulesRecall, SearchEntity, SemanticSearch, TraverseGraph,
+    BlastRadius, Communities, ContextBundle, ExportScope, FetchContent, Lineage, Path,
+    RankHotspots, RetrieveEntity, RulesInventory, RulesRecall, SearchEntity, SemanticSearch,
+    TraverseGraph,
 };
 
 pub mod resources;
@@ -51,7 +52,7 @@ const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 // Tool registry
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// All always-on retrieval tools in declaration order — the **12 unconditional read tools** (the
+/// All always-on retrieval tools in declaration order — the **13 unconditional read tools** (the
 /// DoD-A4 floor, raised from 10 by arch-R2's `rules.recall` and from 11 by `Path`): the original 7 plus the promoted
 /// `RankHotspots`, `Communities`, and `Lineage` (each a real `RetrievalTool` over the read-only
 /// `&dyn GraphRead` surface; `Lineage` already existed in `wicked-estate-retrieve` but was absent
@@ -62,7 +63,7 @@ const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// be a zero-sized entry rebuilt per request. It is constructed once at startup via
 /// [`live_semantic_search`] and threaded into [`handle_request_with_semantic`], which merges it
 /// with this list (when the dim-guard passes) to form the live dispatch registry. So `tools/list`
-/// returns **12 or 13** tools: the 12 here unconditionally, +1 when semantic is available.
+/// returns **13 or 14** tools: the 13 here unconditionally, +1 when semantic is available.
 ///
 /// `Annotate` is intentionally **absent**: the v1 MCP surface is read-only (write is CLI-only,
 /// design §2.2/§2.3), so no mutating tool appears in `tools/list`. The same doctrine covers rules:
@@ -74,6 +75,7 @@ pub fn all_tools() -> Vec<Box<dyn RetrievalTool>> {
         Box::new(SearchEntity),
         Box::new(RetrieveEntity),
         Box::new(TraverseGraph),
+        Box::new(ExportScope),
         Box::new(Path),
         Box::new(BlastRadius),
         Box::new(FetchContent),
@@ -221,6 +223,59 @@ fn traverse_graph_schema() -> Value {
                 "description": "Node cap before truncation (default 200, max 1000).",
                 "default": 200,
                 "maximum": 1000
+            }
+        },
+        "additionalProperties": false
+    })
+}
+
+/// wicked-garden#1652: the complete, revision-checked scope of one name (complete or refused, paged).
+fn export_scope_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["name", "head"],
+        "properties": {
+            "name": {
+                "type": "string",
+                "description": "The exact symbol name whose scope is exported: every node with this name is a row, and seeds the walk unless `file` narrows the seeds."
+            },
+            "head": {
+                "type": "string",
+                "description": "The commit your working tree is at. A graph indexed at another commit, from a dirty tree, or with no recorded commit is refused."
+            },
+            "file": {
+                "type": "string",
+                "description": "Optional repo-relative file (non-empty when given): the walk starts only at the nodes named `name` in this file (for a file target, its path). Every node named `name` is still exported."
+            },
+            "import_like": {
+                "type": "string",
+                "description": "Optional SQL LIKE pattern (ASCII case-insensitive, % any run, _ any one character; no NUL): import nodes whose name matches are exported with the nodes their files contain (rows only, without their edges)."
+            },
+            "edge_kinds": {
+                "type": "array",
+                "items": {
+                    "anyOf": [
+                        { "type": "string" },
+                        {
+                            "type": "object",
+                            "properties": { "other": { "type": "string" } },
+                            "required": ["other"],
+                            "additionalProperties": false
+                        }
+                    ]
+                },
+                "description": "Edge kinds the walk follows (absent or empty = all kinds), spelled as for TraverseGraph. The exported edges, of any kind and as full records: every edge of a seed in both directions, the incoming edges of a caller-leg node and the outgoing edges of a callee-leg node short of `depth`. A node at the horizon is not expanded."
+            },
+            "depth": {
+                "type": "integer",
+                "description": "Walk depth in each direction (default 5, 1 to 16; any other value is refused, never clamped).",
+                "default": 5,
+                "minimum": 1,
+                "maximum": 16
+            },
+            "cursor": {
+                "type": "string",
+                "description": "A previous reply's `next_cursor`: returns the next page of the same answer. Keep calling while `next_cursor` is non-null; the answer is complete only when it is null."
             }
         },
         "additionalProperties": false
@@ -447,6 +502,7 @@ pub fn input_schema(name: &str) -> Option<Value> {
         "SearchEntity" => Some(search_entity_schema()),
         "RetrieveEntity" => Some(retrieve_entity_schema()),
         "TraverseGraph" => Some(traverse_graph_schema()),
+        "ExportScope" => Some(export_scope_schema()),
         "Path" => Some(path_schema()),
         "BlastRadius" => Some(blast_radius_schema()),
         "FetchContent" => Some(fetch_content_schema()),
@@ -1057,6 +1113,7 @@ pub fn handle_request_unified_status(
                     "SearchEntity"
                         | "RetrieveEntity"
                         | "TraverseGraph"
+                        | "ExportScope"
                         | "Path"
                         | "BlastRadius"
                         | "FetchContent"
@@ -1075,9 +1132,9 @@ pub fn handle_request_unified_status(
                 }
             }
             match tool {
-                "SearchEntity" | "RetrieveEntity" | "TraverseGraph" | "Path" | "BlastRadius"
-                | "FetchContent" | "ContextBundle" | "RulesInventory" | "rules.recall"
-                | "RankHotspots" | "Communities" | "Lineage" => {
+                "SearchEntity" | "RetrieveEntity" | "TraverseGraph" | "ExportScope" | "Path"
+                | "BlastRadius" | "FetchContent" | "ContextBundle" | "RulesInventory"
+                | "rules.recall" | "RankHotspots" | "Communities" | "Lineage" => {
                     handle_tools_call_ctx(&id, &params, store, ctx, None)
                 }
 
@@ -1151,6 +1208,86 @@ pub fn name_miss_query(resp: &Value) -> Option<String> {
     content.get("query")?.as_str().map(str::to_string)
 }
 
+/// The index markers an `ExportScope` reply is checked against (wicked-garden#1652), read in the
+/// export's own snapshot ([`export_in_snapshot`]), so they describe exactly the graph it read.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GraphMarkers {
+    /// Labels whose index is running or was interrupted.
+    pub indexing: Vec<String>,
+    /// Files whose older extractor output the last index kept, `(path, reason)`.
+    pub unreadable: Vec<(String, String)>,
+}
+
+pub fn graph_markers(store: &dyn wicked_estate_store::GraphStoreMutExt) -> GraphMarkers {
+    GraphMarkers {
+        indexing: wicked_estate::freshness::indexing_roots(store),
+        unreadable: wicked_estate::freshness::unreadable_files(store),
+    }
+}
+
+/// An `ExportScope` answer is complete only when the graph it read was one finished index of every
+/// file. The tool cannot see the index's markers (`GraphRead` has no meta), and the freshness notes
+/// are measured after the call, when another index may have changed them; so
+/// [`export_in_snapshot`] reads the markers in the export's own snapshot and refuses here: an index
+/// running (or interrupted), or a file whose older rows the graph kept.
+pub fn refuse_incomplete_export(resp: &mut Value, markers: &GraphMarkers) {
+    if resp.pointer("/result/isError").and_then(Value::as_bool) != Some(false) {
+        return;
+    }
+    let why = if !markers.indexing.is_empty() {
+        format!(
+            "{} is being indexed (or an index was interrupted), so the graph is not complete; ask \
+             again once the index completes",
+            markers.indexing.join(", ")
+        )
+    } else if !markers.unreadable.is_empty() {
+        let files: Vec<String> = markers
+            .unreadable
+            .iter()
+            .map(|(path, reason)| format!("{path} ({reason})"))
+            .collect();
+        format!(
+            "the last index could not read {} and kept its older rows, so the graph is not one \
+             commit's; make the file readable and re-index",
+            files.join(", ")
+        )
+    } else {
+        return;
+    };
+    resp["result"] = json!({
+        "content": [{ "type": "text", "text": format!("ExportScope refused: {why}") }],
+        "isError": true
+    });
+}
+
+/// Serve one `ExportScope` call (`call`, the request `id`) from ONE read snapshot of `store`
+/// (wicked-garden#1652). The export's reads (the revision, every node and edge row) and the index
+/// markers it is checked against all see the database as it was at the snapshot's first read, so
+/// an index, overlay or evidence write another process commits meanwhile is wholly in or wholly
+/// out of the answer. No snapshot, no answer.
+pub fn export_in_snapshot(
+    store: &wicked_estate_store::SqliteStore,
+    id: &Value,
+    call: impl FnOnce(&wicked_estate_store::SqliteStore) -> Value,
+) -> Value {
+    store
+        .read_snapshot(|s| {
+            let mut resp = call(s);
+            refuse_incomplete_export(&mut resp, &graph_markers(s));
+            resp
+        })
+        .unwrap_or_else(|e| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [{ "type": "text", "text": format!("ExportScope refused: no read snapshot ({e})") }],
+                    "isError": true
+                }
+            })
+        })
+}
+
 /// (#351) State freshness on one `tools/call` response, in place: the first content block (the
 /// tool's JSON `content`) gains the `freshness` block and per-row `"stale"` marks, and the
 /// diagnostics block has the retrieval placeholder replaced by the real `STALENESS:` lines. A
@@ -1216,6 +1353,10 @@ pub fn annotate_tool_response(
 /// reads (`knowledge.recall_about_code` touches knowledge + xedge + graph) are therefore uncached
 /// too. Measured cost of the exemption: a domain recall against local SQLite is ~1.7–2.5 ms
 /// end-to-end vs ~0.05 ms for a cache hit — the cache bought ~2 ms per repeated identical call.
+///
+/// `ExportScope` (wicked-garden#1652) is a graph read that is NOT cached: its answer is a revision
+/// check, and a cached reply skips that check. A put stamps the graph version current at insert
+/// time, so an export read before a re-index could be served afterwards as current.
 pub fn response_cacheable(tool: &str) -> bool {
     matches!(
         tool,
@@ -1793,16 +1934,16 @@ mod tests {
 
     // ── tools/list ────────────────────────────────────────────────────────────
 
-    /// DoD-A4: `tools/list` exposes the **12 unconditional read tools** as a floor (raised from
-    /// 10 by arch-R2's `rules.recall`), with `SemanticSearch` conditionally present (the
-    /// dim-guard), so the count is **12 or 13**.
+    /// DoD-A4: `tools/list` exposes the **13 unconditional read tools** as a floor (raised from
+    /// 10 by arch-R2's `rules.recall`, and to 13 by wicked-garden#1652's `ExportScope`), with
+    /// `SemanticSearch` conditionally present (the dim-guard), so the count is **13 or 14**.
     ///
     /// `handle_request` wires no semantic tool (`None`), so the dim-guard cannot pass and the bare
-    /// floor is exactly 12. The conditional 13th is covered by the dim-guard gate tests
+    /// floor is exactly 13. The conditional 14th is covered by the dim-guard gate tests
     /// (`semantic_advertised_*` / `semantic_not_advertised_*`) which drive
     /// `handle_request_with_semantic` with a live `Some(&tool)`.
     #[test]
-    fn tools_list_returns_twelve_unconditional_tools() {
+    fn tools_list_returns_thirteen_unconditional_tools() {
         let store = fixture();
         let req = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} });
         let resp = handle_request(&store, &req);
@@ -1812,8 +1953,8 @@ mod tests {
             .expect("tools must be array");
         assert_eq!(
             tools.len(),
-            12,
-            "the unconditional read-tool floor is exactly 12 (no semantic wired); got {}",
+            13,
+            "the unconditional read-tool floor is exactly 13 (no semantic wired); got {}",
             tools.len()
         );
         // Annotate must NOT be on the read-only MCP surface (design §2.3).
@@ -1824,14 +1965,14 @@ mod tests {
         );
     }
 
-    /// DoD-A4: when SemanticSearch IS wired and the dim-guard passes, the count rises to **13** —
-    /// the 12 unconditional + the conditional semantic tool. Falsifier for the floor being a hard
+    /// DoD-A4: when SemanticSearch IS wired and the dim-guard passes, the count rises to **14** —
+    /// the 13 unconditional + the conditional semantic tool. Falsifier for the floor being a hard
     /// ceiling.
     #[test]
-    fn tools_list_returns_thirteen_with_semantic_available() {
+    fn tools_list_returns_fourteen_with_semantic_available() {
         let store = fixture();
         let fake = FakeSemantic;
-        // Matching id + dim → dim-guard passes → SemanticSearch advertised as the 13th tool.
+        // Matching id + dim → dim-guard passes → SemanticSearch advertised as the 14th tool.
         let ctx = McpContext {
             embedder_runtime_id: Some("hash:v1".into()),
             embedder_runtime_dim: Some(64),
@@ -1846,8 +1987,8 @@ mod tests {
         let tools = resp["result"]["tools"].as_array().unwrap();
         assert_eq!(
             tools.len(),
-            13,
-            "12 unconditional + 1 conditional SemanticSearch = 13; got {}",
+            14,
+            "13 unconditional + 1 conditional SemanticSearch = 14; got {}",
             tools.len()
         );
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -1874,6 +2015,7 @@ mod tests {
             "SearchEntity",
             "RetrieveEntity",
             "TraverseGraph",
+            "ExportScope",
             "Path",
             "BlastRadius",
             "FetchContent",
@@ -3424,7 +3566,7 @@ mod tests {
 
     #[test]
     fn unified_tools_list_with_domains_returns_30_tools() {
-        // All domains: 12 estate + 9 memory + 11 knowledge + 4 proposal = 36 tools.
+        // All domains: 13 estate + 9 memory + 11 knowledge + 4 proposal = 37 tools.
         // (SemanticSearch absent: no matching dim-guard in default McpContext)
         let store = fixture();
         let req = json!({ "jsonrpc": "2.0", "id": 203, "method": "tools/list", "params": {} });
@@ -3447,8 +3589,8 @@ mod tests {
             .expect("tools must be array");
         assert_eq!(
             tools.len(),
-            36,
-            "12 estate + 9 memory + 11 knowledge + 4 proposal = 36; got {}",
+            37,
+            "13 estate + 9 memory + 11 knowledge + 4 proposal = 37; got {}",
             tools.len()
         );
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -3468,15 +3610,15 @@ mod tests {
     }
 
     #[test]
-    fn unified_tools_list_without_domains_returns_12_tools() {
+    fn unified_tools_list_without_domains_returns_13_tools() {
         let store = fixture();
         let req = json!({ "jsonrpc": "2.0", "id": 204, "method": "tools/list", "params": {} });
         let resp = handle_request_unified(&store, &req, &McpContext::default(), None, None);
         let tools = resp["result"]["tools"].as_array().unwrap();
         assert_eq!(
             tools.len(),
-            12,
-            "without domains: 12 estate tools only; got {}",
+            13,
+            "without domains: 13 estate tools only; got {}",
             tools.len()
         );
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -3550,10 +3692,11 @@ mod tests {
 
     /// One representative read/query tool from every surface that must survive `--readonly`.
     /// `proposal.submit` (a safe-write) and `proposal.list` (a pure read) survive too.
-    const READ_TOOLS_KEPT: [&str; 19] = [
+    const READ_TOOLS_KEPT: [&str; 20] = [
         "SearchEntity",
         "RetrieveEntity",
         "TraverseGraph",
+        "ExportScope",
         "Path",
         "BlastRadius",
         "FetchContent",
@@ -3699,12 +3842,12 @@ mod tests {
                 "--readonly tools/list must KEEP read tool {r}; got {ro_names:?}"
             );
         }
-        // 12 estate + (7-4 write) memory + (10-5 write) knowledge + (4-2 write) proposal
-        // = 12 + 3 + 5 + 2 = 22.
+        // 13 estate + (7-4 write) memory + (10-5 write) knowledge + (4-2 write) proposal
+        // = 13 + 3 + 5 + 2 = 23.
         assert_eq!(
             ro_names.len(),
-            22,
-            "read-only domain surface is 12 estate + 3 memory reads (recall/coverage/list) + 5 knowledge reads + 2 proposal (submit+list) = 22; got {}",
+            23,
+            "read-only domain surface is 13 estate + 3 memory reads (recall/coverage/list) + 5 knowledge reads + 2 proposal (submit+list) = 23; got {}",
             ro_names.len()
         );
 
@@ -3870,11 +4013,62 @@ mod tests {
     }
 
     #[test]
+    fn an_export_read_while_an_index_runs_or_with_kept_rows_is_refused() {
+        let served =
+            || json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [], "isError": false}});
+        let mut same = served();
+        refuse_incomplete_export(&mut same, &GraphMarkers::default());
+        assert_eq!(same, served(), "a finished index: served as is");
+        let indexing = GraphMarkers {
+            indexing: vec!["a".to_string()],
+            ..Default::default()
+        };
+        let kept = GraphMarkers {
+            unreadable: vec![("src/a.py".to_string(), "read failed".to_string())],
+            ..Default::default()
+        };
+        for (markers, why) in [
+            (&indexing, "a is being indexed"),
+            (&kept, "could not read src/a.py (read failed)"),
+        ] {
+            let mut resp = served();
+            refuse_incomplete_export(&mut resp, markers);
+            assert_eq!(resp["result"]["isError"], json!(true), "{resp}");
+            let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(
+                text.starts_with("ExportScope refused: ") && text.contains(why),
+                "{text}"
+            );
+        }
+        // An error stays the error it was.
+        let mut err =
+            json!({"result": {"content": [{"type": "text", "text": "x"}], "isError": true}});
+        refuse_incomplete_export(&mut err, &indexing);
+        assert_eq!(err["result"]["content"][0]["text"], json!("x"));
+        // The markers the indexer writes are what is read.
+        let mut store = wicked_estate_store::SqliteStore::in_memory().unwrap();
+        use wicked_estate_store::GraphStoreMutExt;
+        store.meta_set_key("indexing", "2");
+        store.meta_set_key("unreadable_files", "src/a.py\tread failed");
+        let read = graph_markers(&store);
+        assert_eq!(read.indexing, vec!["graph".to_string()]);
+        assert_eq!(read.unreadable, kept.unreadable);
+        store.meta_set_key("indexing", "");
+        store.meta_set_key("unreadable_files", "");
+        assert_eq!(graph_markers(&store), GraphMarkers::default());
+    }
+
+    #[test]
     fn response_cacheable_covers_exactly_the_graph_read_tools() {
         // #102: the response cache is versioned by the GRAPH store only, so cacheability must
         // track the graph-tool roster exactly. Every advertised estate tool (plus SemanticSearch,
         // which is dispatched from the same graph store) is cacheable...
         for t in all_tools() {
+            if t.name() == "ExportScope" {
+                // The one exemption: a revision-checked answer is never replayed (wicked-garden#1652).
+                assert!(!response_cacheable("ExportScope"));
+                continue;
+            }
             assert!(
                 response_cacheable(t.name()),
                 "graph read tool '{}' must be response-cacheable",

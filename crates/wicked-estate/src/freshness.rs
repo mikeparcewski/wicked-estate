@@ -363,7 +363,7 @@ fn filesystem_spelling(abs: &std::path::Path) -> Option<PathBuf> {
 }
 
 /// Existing run markers remain non-empty while indexing or after an interrupted run.
-fn indexing_roots(store: &dyn GraphStoreMutExt) -> Vec<String> {
+pub fn indexing_roots(store: &dyn GraphStoreMutExt) -> Vec<String> {
     let repos = repo_scope::registry(store);
     if repos.is_empty() {
         return if store
@@ -383,6 +383,31 @@ fn indexing_roots(store: &dyn GraphStoreMutExt) -> Vec<String> {
                 .is_some_and(|value| !value.is_empty())
         })
         .map(|repo| repo.label)
+        .collect()
+}
+
+/// The files the last index could not read, `(path, reason)`, whose older extractor output the
+/// graph kept (every label's record in a multi-repo graph).
+pub fn unreadable_files(store: &dyn GraphStoreMutExt) -> Vec<(String, String)> {
+    let repos = repo_scope::registry(store);
+    let keys = if repos.is_empty() {
+        vec![repo_scope::meta_key(None, "unreadable_files")]
+    } else {
+        repos
+            .iter()
+            .map(|repo| repo_scope::meta_key(Some(&repo.label), "unreadable_files"))
+            .collect()
+    };
+    keys.iter()
+        .flat_map(|key| {
+            store
+                .meta_get_key(key)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| line.split_once('\t'))
+                .map(|(path, reason)| (path.to_string(), reason.to_string()))
+                .collect::<Vec<_>>()
+        })
         .collect()
 }
 
@@ -1052,23 +1077,10 @@ impl FreshnessProbe {
                 diags.extend(lines);
                 object.insert("link".to_string(), links);
             }
-            let repos = repo_scope::registry(store);
-            let keys = if repos.is_empty() {
-                vec![repo_scope::meta_key(None, "unreadable_files")]
-            } else {
-                repos
-                    .iter()
-                    .map(|repo| repo_scope::meta_key(Some(&repo.label), "unreadable_files"))
-                    .collect()
-            };
-            for key in keys {
-                for line in store.meta_get_key(&key).unwrap_or_default().lines() {
-                    if let Some((path, reason)) = line.split_once('\t') {
-                        diags.push(format!(
-                            "UNREADABLE: {path}: {reason} (old extractor output kept; retried each run)"
-                        ));
-                    }
-                }
+            for (path, reason) in unreadable_files(store) {
+                diags.push(format!(
+                    "UNREADABLE: {path}: {reason} (old extractor output kept; retried each run)"
+                ));
             }
         }
 

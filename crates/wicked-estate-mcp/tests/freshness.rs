@@ -196,6 +196,67 @@ fn commits_are_seen_without_restart_and_the_placeholder_never_leaks() {
     mcp.finish();
 }
 
+/// wicked-garden#1652 (R-B): an `ExportScope` read while the graph's index is running (or was
+/// interrupted), or from a graph that kept an unreadable file's older rows, is refused through the
+/// real request loop, not served under a clean revision.
+#[test]
+fn an_export_scope_during_an_index_is_refused() {
+    use wicked_estate_store::GraphStoreMutExt;
+    let (_tmp, root) = repo("export");
+    let head = String::from_utf8(
+        Command::new("git")
+            .current_dir(&root)
+            .args(["rev-parse", "HEAD"])
+            .env("GIT_CEILING_DIRECTORIES", root.parent().unwrap())
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    let args = json!({ "name": "leaf", "head": head, "depth": 2 });
+    let mut mcp = McpChild::spawn(&root);
+    let (c, _) = mcp.tool("ExportScope", args.clone());
+    assert_eq!(c["revision"]["commit"], json!(head), "{c}");
+    // The marker an index sets before its first write (and clears only on success).
+    SqliteStore::open(root.join("graph.db"))
+        .unwrap()
+        .meta_set_key("indexing", "2");
+    let resp = mcp.request(
+        "tools/call",
+        json!({ "name": "ExportScope", "arguments": args.clone() }),
+    );
+    assert_eq!(resp["result"]["isError"], json!(true), "{resp}");
+    let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("ExportScope refused: graph is being indexed"),
+        "{text}"
+    );
+    SqliteStore::open(root.join("graph.db"))
+        .unwrap()
+        .meta_set_key("indexing", "");
+    // A finished index that kept an unreadable file's older rows is not one commit's graph either.
+    SqliteStore::open(root.join("graph.db"))
+        .unwrap()
+        .meta_set_key("unreadable_files", "src/other.rs\tread failed");
+    let resp = mcp.request(
+        "tools/call",
+        json!({ "name": "ExportScope", "arguments": args.clone() }),
+    );
+    let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("ExportScope refused: the last index could not read src/other.rs"),
+        "{resp}"
+    );
+    SqliteStore::open(root.join("graph.db"))
+        .unwrap()
+        .meta_set_key("unreadable_files", "");
+    let (c, _) = mcp.tool("ExportScope", args);
+    assert_eq!(c["revision"]["commit"], json!(head), "{c}");
+    mcp.finish();
+}
+
 /// #372 review: a re-index while the server runs must not leave an L1 entry from the OLD graph
 /// to be annotated against the NEW graph's digests and certified fresh (a WAL commit can leave
 /// the db file's mtime unchanged; the cache is keyed on the graph version too).
