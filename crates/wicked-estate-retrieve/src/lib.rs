@@ -7,6 +7,7 @@
 //! | `SearchEntity`     | Find symbols by exact / substring name                |
 //! | `RetrieveEntity`   | Full detail for a single symbol id                    |
 //! | `TraverseGraph`    | Bounded multi-hop walk from a start symbol            |
+//! | `ExportScope`      | Complete, revision-checked scope of one name (paged)  |
 //! | `BlastRadius`      | Transitive dependents (reverse-reachability on Calls) |
 //! | `Lineage`          | Transitive dependencies (what a symbol depends on)    |
 //! | `RankHotspots`     | Most central symbols by PageRank (W4.1)               |
@@ -49,8 +50,12 @@ use wicked_estate_core::{
 // W12 — one-shot context bundle tool (seed + ranked neighbours + budgeted stubs). Lives in its
 // own module; reuses `render_stub` / `render_context` below for budgeting (no reinvention).
 pub mod context_bundle;
+// wicked-garden#1652 — the complete, revision-checked scope of one name (garden's patch flow on a
+// container seat). Complete-or-refused, paged under R4.
+pub mod export_scope;
 pub mod paging;
 pub use context_bundle::ContextBundle;
+pub use export_scope::ExportScope;
 
 // arch-R2 — faceted conformance-rule recall over MCP (the wire twin of wicked-governance's
 // Rust-only `recall_rules`).
@@ -755,20 +760,20 @@ fn parse_direction(v: &Value) -> Direction {
 /// `null` key, or an empty array, is "no filter". Every other input either parses entry-for-entry
 /// or is refused naming the bad entry — no entry is ever dropped, so a non-empty request can never
 /// collapse to the empty list every store reads as "all kinds" (#361).
-fn parse_edge_kinds(v: &Value) -> std::result::Result<Vec<EdgeKind>, String> {
+fn parse_edge_kinds(tool: &str, v: &Value) -> std::result::Result<Vec<EdgeKind>, String> {
     let arr = match v.get("edge_kinds") {
         None | Some(Value::Null) => return Ok(vec![]),
         Some(Value::Array(arr)) => arr,
         Some(other) => {
             return Err(format!(
-                "TraverseGraph: edge_kinds must be an array of edge kinds, got {other}"
+                "{tool}: edge_kinds must be an array of edge kinds, got {other}"
             ));
         }
     };
     arr.iter()
         .map(|item| {
             EdgeKind::parse_user_value(item)
-                .map_err(|e| format!("TraverseGraph: edge_kinds entry {item} refused — {e}"))
+                .map_err(|e| format!("{tool}: edge_kinds entry {item} refused — {e}"))
         })
         .collect()
 }
@@ -855,7 +860,8 @@ impl RetrievalTool for TraverseGraph {
     }
 
     fn invoke(&self, store: &dyn GraphRead, request: &Value) -> Result<RetrievalResult> {
-        let edge_kinds = parse_edge_kinds(request).map_err(wicked_estate_core::Error::Invalid)?;
+        let edge_kinds = parse_edge_kinds("TraverseGraph", request)
+            .map_err(wicked_estate_core::Error::Invalid)?;
         // The effective filter, echoed in every reply (#361, as #211 did for Lineage): a tag that
         // matches no edge then reads as a labelled empty result, never as a silent widening.
         // `[]` = every kind. Stored spelling, the form `export` / `path --json` print.

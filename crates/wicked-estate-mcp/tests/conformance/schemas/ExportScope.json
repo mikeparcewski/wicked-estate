@@ -1,0 +1,64 @@
+{
+  "captured_from": "wicked-estate-mcp-0.38.1 (wicked-garden#1652: new tool)",
+  "description": "The complete graph scope of one symbol name, or a refusal, never a partial answer. Returns every node named `name`, the import nodes matching `import_like` (SQL LIKE) and the nodes their files contain, and the `edge_kinds` walk from the named nodes in `file` within `depth` in both directions, as full records (spans with end lines), with EVERY edge incident to the walked nodes and the commit the graph was indexed at. `head` (the commit your tree is at) is required: a graph indexed at another commit or from a dirty tree is refused, as is a scope over 2000 nodes or a depth over 16. Pages: pass `next_cursor` back as `cursor` until it is null.",
+  "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+      "cursor": {
+        "description": "A previous reply's `next_cursor`: returns the next page of the same answer. Keep calling while `next_cursor` is non-null; the answer is complete only when it is null.",
+        "type": "string"
+      },
+      "depth": {
+        "default": 5,
+        "description": "Walk depth in each direction (default 5, max 16; a deeper request is refused, never clamped).",
+        "maximum": 16,
+        "type": "integer"
+      },
+      "edge_kinds": {
+        "description": "Edge kinds the walk follows (absent or empty = all kinds), spelled as for TraverseGraph. The exported edges are EVERY edge, of any kind, incident to a walked node.",
+        "items": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "other": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "other"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "type": "array"
+      },
+      "file": {
+        "description": "Optional repo-relative file: the walk starts only at the nodes named `name` in this file (for a file target, its path). Every node named `name` is still exported.",
+        "type": "string"
+      },
+      "head": {
+        "description": "The commit your working tree is at. A graph indexed at another commit, from a dirty tree, or with no recorded commit is refused.",
+        "type": "string"
+      },
+      "import_like": {
+        "description": "Optional SQL LIKE pattern (ASCII case-insensitive, % any run, _ any one character): import nodes whose name matches are exported with the nodes their files contain.",
+        "type": "string"
+      },
+      "name": {
+        "description": "The exact symbol name whose scope is exported: every node with this name seeds the walk.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "name",
+      "head"
+    ],
+    "type": "object"
+  },
+  "name": "ExportScope"
+}

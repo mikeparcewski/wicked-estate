@@ -21,7 +21,7 @@ Produces two binaries:
 | Binary | Purpose |
 |--------|---------|
 | `target/release/wicked-estate` | CLI — index, query, blast-radius, path, lineage, traverse, rank, rules-inventory, rules-recall, source, stats, scip, semantic, watch, subscribe, compact, tfstate, drift, cross-graph, clusters, context, annotate, nodes, resolve, export, plugins list, … |
-| `target/release/wicked-estate-mcp` | MCP stdio server — 36 tools (12 estate + 9 memory + 11 knowledge + 4 proposal) for LLM agents |
+| `target/release/wicked-estate-mcp` | MCP stdio server — 37 tools (13 estate + 9 memory + 11 knowledge + 4 proposal) for LLM agents |
 
 Zero runtime deps. Single static binary on each target.
 
@@ -581,7 +581,7 @@ wicked-estate-mcp --db /path/to/graph.db
 # or: WICKED_ESTATE_DB=:memory: wicked-estate-mcp
 ```
 
-### The 36 tools (12 estate + 9 memory + 11 knowledge + 4 proposal)
+### The 37 tools (13 estate + 9 memory + 11 knowledge + 4 proposal)
 
 #### Estate tools
 
@@ -591,6 +591,7 @@ wicked-estate-mcp --db /path/to/graph.db
 | `RetrieveEntity` | Fetch full node details by stable symbol ID. Required: `symbol`. |
 | `Path` | The ordered hops from one symbol to another, each with edge kind and confidence. Required: `from`, `to` (symbol name or SymbolId). Optional: `depth` (default 8, min 1, max 16), `max_nodes` (default 1000, max 5000). `found:false` with `depth_bounded` or `node_bounded` set is a bounded search, not a proven absence: raise the bound before concluding; a proven absence also requires `unresolved_on_frontier:0`. |
 | `TraverseGraph` | Multi-hop graph traversal from a symbol. Required: `symbol`. Optional: `depth` (default 4, max 16), `direction` (`dependencies`/`dependents`/`both`), `edge_kinds`, `max_nodes` (default 200, max 1000). |
+| `ExportScope` | The complete scope of one name, or a refusal, never a partial answer: every node named `name`, the import nodes matching `import_like` (SQL LIKE) with the nodes their files contain, and the `edge_kinds` walk from the named nodes in `file` within `depth` (both directions), as full records, with every edge incident to the walked nodes. Required: `name`, `head` (the commit your tree is at; a graph indexed at another commit or from a dirty tree is refused). Optional: `file`, `import_like`, `edge_kinds`, `depth` (default 5, max 16, refused above), `cursor`. Refused over 2000 nodes or 20000 edges. Paged: keep calling with `cursor` while `next_cursor` is non-null. |
 | `BlastRadius` | Enumerate all transitive dependents of a symbol. Required: `symbol`. Optional: `depth` (default 8, max 24), `cursor` (a previous page's `next_cursor`). The answer is paged: keep calling with `cursor` while `next_cursor` is non-null. |
 | `FetchContent` | Retrieve the source text stored for a symbol. Required: `symbol`. |
 | `ContextBundle` | Return a scoped, ranked context bundle for a symbol — source + callers + dependencies. |

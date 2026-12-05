@@ -196,9 +196,9 @@ wicked-estate watch ./my-project --db graph.db
   A file a rules extractor cannot parse keeps its file node, with no rules. Excel/XLSX decision tables need the opt-in `excel-rules` feature and a sheet config through the library (`ExcelRulesExtractor`); `index` reads an `.xlsx` as a document. NodeKind::{Rule,RuleSet,Condition,Action,Fact} + EdgeKind::{Governs,Evaluates,Produces,InvokedBy}. `RulesInventory` MCP tool lists engines + calling code. `RulesBridgeResolver` connects code call sites to real RuleSet nodes.
 - **Hybrid + semantic retrieval** — graph + FTS5 core, embeddings an optional sidecar fused via RRF.
   Three embedder tiers: lexical (default) → model2vec (static, light) → fastembed (ONNX/BGE).
-- **MCP server** — exposes **36 tools across 3 domains** (estate, memory, knowledge) to agents over
+- **MCP server** — exposes **37 tools across 3 domains** (estate, memory, knowledge) to agents over
   JSON-RPC, following a strict runtime-behavior contract (cap output, report staleness, never
-  error-early, label confidence): 12 estate tools (SearchEntity, RetrieveEntity, TraverseGraph, Path,
+  error-early, label confidence): 13 estate tools (SearchEntity, RetrieveEntity, TraverseGraph, ExportScope, Path,
   BlastRadius, FetchContent, ContextBundle, RulesInventory, rules.recall, RankHotspots, Communities,
   Lineage), 9 memory tools (memory.capture/recall/reflect/erase/retire/unretire/learn/coverage/list) plus the
   memory-domain proposal queue's 4 tools (proposal.submit/list/approve/reject), and 11 knowledge
@@ -240,7 +240,7 @@ swappable impl behind a seam:
 
 ## MCP
 
-`wicked-estate-mcp` is a stdio MCP server (JSON-RPC 2.0) exposing **36 tools across 3 domains**:
+`wicked-estate-mcp` is a stdio MCP server (JSON-RPC 2.0) exposing **37 tools across 3 domains**:
 
 - **Estate** (12 tools): `SearchEntity`, `RetrieveEntity`, `TraverseGraph`, `Path`, `BlastRadius`, `FetchContent`, `ContextBundle`, `RulesInventory`, `rules.recall`, `RankHotspots`, `Communities`, `Lineage`
 - **Memory** (9 tools): `memory.capture`, `memory.recall`, `memory.reflect`, `memory.erase`, `memory.retire`, `memory.unretire`, `memory.learn`, `memory.coverage`, `memory.list`

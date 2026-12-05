@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `ExportScope`, a read tool that returns the complete graph scope of one symbol name, or a refusal, never a partial answer (wicked-garden#1652). The scope is every node named `name`, the `import` nodes matching `import_like` (SQLite `LIKE`) with everything their files contain, and the `edge_kinds` walk from the named nodes in `file` within `depth`. Nodes come as full records, with every edge of any kind incident to each node a reader expands, plus the commit the graph was indexed at. `head` is required: a graph indexed at another commit, from a dirty tree or with no recorded commit is refused, and so is a re-index that lands mid-read. A depth over 16 or a scope over 2000 nodes or 20000 edges is refused, not cut. Replies page under the R4 budget with fingerprinted cursors. Garden's patch flow builds its db from it on a container seat, where the graph is only reachable through crew's broker. The MCP server now lists 37 tools.
+
 ## [0.38.1] — 2026-11-29
 
 Patch release on the train-20 cut 7baa2ec5, carrying 1 PR since 0.38.0: #693.

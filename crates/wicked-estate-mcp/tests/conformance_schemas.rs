@@ -1,12 +1,12 @@
 //! Conformance tests: L2.1–L2.5 — v0.13.0+ tools/list vs frozen golden schemas.
 //!
 //! Covers:
-//! - L2.1: All 36 tool names from golden files are present in the live tools/list response.
+//! - L2.1: All 37 tool names from golden files are present in the live tools/list response.
 //! - L2.2: Estate tool required fields and property keys match their golden schemas.
 //! - L2.3: Memory tool required fields and property keys match their golden schemas.
 //! - L2.4: Knowledge tool required fields and property keys match their golden schemas.
 //! - L2.5: Proposal tool required fields and property keys match their golden schemas.
-//! - L2.4 (count): tools/list with all domains returns exactly 12 estate + 9 memory + 11 knowledge
+//! - L2.4 (count): tools/list with all domains returns exactly 13 estate + 9 memory + 11 knowledge
 //!   + 4 proposal.
 //!
 //! (Counts raised from 23/10 when arch-R2 added `rules.recall` as the 11th estate tool; the
@@ -16,7 +16,7 @@
 //! `Path` (issue #192) added the 12th estate tool → 30; DES-KNOWLEDGE-DATA-001 B3a added
 //! `knowledge.replace_source`, `knowledge.source_catalog` and `knowledge.neighbors` → 33, and
 //! `visible` on `knowledge.recall` / `knowledge.recall_about_code`; #376 adds
-//! `memory.retire` and `memory.unretire` → 35; #403 adds `knowledge.forget` → 36 tools.
+//! `memory.retire` and `memory.unretire` → 35; #403 adds `knowledge.forget` → 36 tools; wicked-garden#1652 adds `ExportScope` → 37.
 //! `BlastRadius` and `Lineage` gained the `cursor` property with #279 paging (0.28.0)
 //! — all re-frozen in the golden files.)
 //!
@@ -42,6 +42,7 @@ const ESTATE_TOOLS: &[&str] = &[
     "SearchEntity",
     "RetrieveEntity",
     "TraverseGraph",
+    "ExportScope",
     "Path",
     "BlastRadius",
     "FetchContent",
@@ -128,7 +129,7 @@ fn load_golden(name: &str) -> Value {
 /// Returns a map from tool name → the full tool Value (with `name`, `description`, `inputSchema`).
 ///
 /// Uses `McpContext::default()` — `embedder_meta_id` is `None` — so the dim-guard always fails
-/// and SemanticSearch is never advertised, giving the stable 36-tool set.
+/// and SemanticSearch is never advertised, giving the stable 37-tool set.
 fn tools_list_map_with_domains() -> HashMap<String, Value> {
     let dir = tempfile::tempdir().expect("create tempdir");
 
@@ -397,7 +398,7 @@ fn conf_proposal_tool_required_fields_match_goldens() {
 }
 
 /// L2.4 (count) — tools/list with all domain handles active must return exactly
-/// 12 estate tools, 9 memory tools, 11 knowledge tools, and 4 proposal tools.
+/// 13 estate tools, 9 memory tools, 11 knowledge tools, and 4 proposal tools.
 ///
 /// Gated out when `fastembed` or `model2vec` features are active because those features
 /// can enable SemanticSearch in the list, changing the total count.
@@ -430,8 +431,8 @@ fn conf_tool_count_12_estate_9_memory_11_knowledge_4_proposal() {
     };
 
     assert_eq!(
-        estate_count, 12,
-        "expected 12 estate tools, found {estate_count}\nall live tools: {all_live:?}"
+        estate_count, 13,
+        "expected 13 estate tools, found {estate_count}\nall live tools: {all_live:?}"
     );
     assert_eq!(
         memory_count, 9,
@@ -447,8 +448,8 @@ fn conf_tool_count_12_estate_9_memory_11_knowledge_4_proposal() {
     );
     assert_eq!(
         live.len(),
-        36,
-        "expected 36 tools (12 estate + 9 memory + 11 knowledge + 4 proposal), found {}\n\
+        37,
+        "expected 37 tools (13 estate + 9 memory + 11 knowledge + 4 proposal), found {}\n\
          all live tools: {all_live:?}",
         live.len()
     );
