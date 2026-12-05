@@ -13,19 +13,31 @@
 //!   every node sharing a file and a name with one of those (so per-file numbering of same-named
 //!   symbols matches the whole graph). Each is the full stored record (spans with end lines,
 //!   language, signature).
-//! * **edges**: EVERY edge, of any kind, incident to a walk seed (both directions), to a
-//!   dependents-leg node short of `depth` (incoming) and to a dependencies-leg node short of `depth`
-//!   (outgoing): a reader that reads all of a node's edges and filters afterwards sees the same rows
-//!   it would see on the whole graph.
-//! * **pages**: one reply stays under the R4 budget; `next_cursor` names the rest of the SAME answer
-//!   (crate::paging), so the answer is complete when the cursor runs out.
+//! * **edges**: every edge, of any kind, as the full stored record (provenance and resolver
+//!   included), incident to a walk seed (both directions), to a dependents-leg node short of `depth`
+//!   (incoming only) and to a dependencies-leg node short of `depth` (outgoing only). A node at the
+//!   horizon (`depth` hops) is not expanded, a leg node's edges in the other direction are not
+//!   exported, and the import files' members carry no edges. A reader that expands nodes the same
+//!   way (callers up, callees down, never turning around) and filters afterwards sees the rows it
+//!   would see on the whole graph.
+//! * **pages**: one reply stays under the R4 budget, except a page holding one row wider than the
+//!   budget, which carries that row whole (with a diagnostic); `next_cursor` names the rest of the
+//!   SAME answer (crate::paging), so the answer is complete when the cursor runs out.
 //! * **revision**: the commit the graph was indexed at. The caller names the commit its own tree is
 //!   at (`head`); a graph indexed at any other commit, from a dirty tree, or with no commit is refused.
 //!
-//! Refused (a tool error, never a partial answer): a missing `name` or `head`, a stale or dirty graph,
-//! `depth` above [`EXPORT_DEPTH_CEILING`] (refused, not clamped), more than [`EXPORT_MAX_NODES`] nodes or
-//! [`EXPORT_MAX_EDGES`] edges, a name no node carries (in `file`), and a graph re-indexed while the
-//! scope was read (the revision is read before and after).
+//! Refused (a tool error, never a partial answer): a missing `name` or `head`, a malformed optional
+//! argument (an empty `file`, a non-string `file` or `import_like`, an `import_like` holding NUL, a
+//! `depth` that is not an integer in 1..=[`EXPORT_DEPTH_CEILING`]: refused, not clamped), a stale or
+//! dirty graph, more than [`EXPORT_MAX_NODES`] nodes or [`EXPORT_MAX_EDGES`] edges, a name no node
+//! carries (in `file`), and a graph re-indexed at another commit while the scope was read (the
+//! revision is read before and after).
+//!
+//! Not checked here (the caller's part): this layer cannot see whether an index is still running
+//! or kept an unreadable file's older rows. The MCP server says so on every reply with an
+//! `INDEXING:` or `UNREADABLE:` diagnostic, and a caller that needs a complete graph refuses a
+//! reply carrying either. The reads share no snapshot, so a write that keeps the same commit
+//! (an overlay or evidence ingest) while the scope is read is not detected.
 
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -34,16 +46,12 @@ use wicked_estate_core::{
     RetrievalTool, SymbolId, SymbolQuery, TraversalSpec,
 };
 
-use crate::{
-    R4_CHAR_BUDGET, cap_rows_to_budget, opt_u64, paging, parse_edge_kinds, staleness_note,
-};
+use crate::{R4_CHAR_BUDGET, cap_rows_to_budget, paging, parse_edge_kinds, staleness_note};
 
 /// The most nodes one export carries; a larger scope is refused, never cut.
 pub const EXPORT_MAX_NODES: usize = 2_000;
 /// The most edges one export carries; more is refused, never cut.
 pub const EXPORT_MAX_EDGES: usize = 20_000;
-/// Room a page keeps for its non-array keys (`name`, `edge_kinds`, `revision`, `page`, the cursor).
-const EXPORT_ENVELOPE_OVERHEAD: usize = 1_400;
 /// The deepest walk accepted; a deeper request is refused, never clamped.
 pub const EXPORT_DEPTH_CEILING: u64 = 16;
 
@@ -58,6 +66,18 @@ fn required_str<'a>(request: &'a Value, key: &str, why: &str) -> Result<&'a str>
     match request.get(key).and_then(Value::as_str) {
         Some(s) if !s.is_empty() => Ok(s),
         _ => Err(refuse(format!("'{key}' is required ({why})"))),
+    }
+}
+
+/// An optional string argument: absent or null is `None`; a non-string or empty value is refused
+/// rather than read as absent (which would widen the scope the caller asked for).
+fn optional_str<'a>(request: &'a Value, key: &str) -> Result<Option<&'a str>> {
+    match request.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if !s.is_empty() => Ok(Some(s)),
+        Some(other) => Err(refuse(format!(
+            "'{key}' must be a non-empty string when given (got {other})"
+        ))),
     }
 }
 
@@ -92,14 +112,13 @@ pub(crate) fn sql_like(pattern: &str, text: &str) -> bool {
     reach[t.len()]
 }
 
-fn edge_json(e: &Edge) -> Value {
-    json!({
-        "source": e.source.as_str(),
-        "target": e.target.as_str(),
-        // The stored encoding ("calls" / {"other": "binds_to"}), so a reader decodes it as it
-        // decodes the store's own `edges.kind` column.
-        "kind": serde_json::to_value(&e.kind).unwrap_or(Value::Null),
-        "confidence": e.confidence.get(),
+/// A row as its full stored record (an edge's `kind` in the stored encoding, "calls" /
+/// {"other": "binds_to"}, with its provenance and resolver).
+fn row_json<T: serde::Serialize>(row: &T) -> Result<Value> {
+    serde_json::to_value(row).map_err(|e| {
+        refuse(format!(
+            "a row could not be serialized ({e}); nothing was exported"
+        ))
     })
 }
 
@@ -111,12 +130,16 @@ impl RetrievalTool for ExportScope {
     fn description(&self) -> &str {
         "The complete graph scope of one symbol name, or a refusal, never a partial answer. \
          Returns every node named `name`, the import nodes matching `import_like` (SQL LIKE) and \
-         the nodes their files contain, and the `edge_kinds` walk from the named nodes in `file` within \
-         `depth` in both directions, as full records (spans with end lines), with EVERY edge \
-         incident to the walked nodes and the commit the graph was indexed at. `head` (the commit \
-         your tree is at) is required: a graph indexed at another commit or from a dirty tree is \
-         refused, as is a scope over 2000 nodes or a depth over 16. Pages: pass \
-         `next_cursor` back as `cursor` until it is null."
+         the nodes their files contain, the `edge_kinds` walk within `depth` from the named nodes \
+         (only those in `file` when given), callers up and callees down, and every node sharing a \
+         file and a name with one of those, as full records (spans with end lines). Edges, of any \
+         kind and as full records: every edge of a named seed in both directions, plus the \
+         incoming edges of a caller-leg node and the outgoing edges of a callee-leg node short of \
+         `depth`; a node at the horizon is not expanded and the import files' members carry no \
+         edges. `head` (the commit your tree is at) is required: a graph indexed at another commit \
+         or from a dirty tree is refused, as is a scope over 2000 nodes or 20000 edges, or a depth \
+         outside 1..=16. A reply carrying an INDEXING: or UNREADABLE: diagnostic is not a complete \
+         graph; refuse it. Pages: pass `next_cursor` back as `cursor` until it is null."
     }
 
     fn invoke(&self, store: &dyn GraphRead, request: &Value) -> Result<RetrievalResult> {
@@ -127,25 +150,32 @@ impl RetrievalTool for ExportScope {
             "the commit your working tree is at; the scope is served only for the commit the graph \
              was indexed at",
         )?;
-        let import_like = request.get("import_like").and_then(Value::as_str);
+        let import_like = optional_str(request, "import_like")?;
+        // SQLite's LIKE stops at NUL; a pattern holding one would match differently here.
+        if import_like.is_some_and(|p| p.contains('\0')) {
+            return Err(refuse("'import_like' must not contain NUL".to_string()));
+        }
+        let file = optional_str(request, "file")?;
         let edge_kinds = parse_edge_kinds("ExportScope", request).map_err(Error::Invalid)?;
         // Echoed as sent (a relay that changed the request is caught by the caller's compare).
         let edge_kinds_echo = request.get("edge_kinds").cloned().unwrap_or(Value::Null);
-        let depth = opt_u64(request, "depth").unwrap_or(5);
-        if depth > EXPORT_DEPTH_CEILING {
-            return Err(refuse(format!(
-                "depth={depth} is above the ceiling ({EXPORT_DEPTH_CEILING}); a shallower walk \
-                 would not be the scope you asked for"
-            )));
-        }
+        let depth = match request.get("depth") {
+            None | Some(Value::Null) => 5,
+            Some(v) => match v.as_u64() {
+                Some(d) if (1..=EXPORT_DEPTH_CEILING).contains(&d) => d,
+                _ => {
+                    return Err(refuse(format!(
+                        "depth={v} is not an integer in 1..={EXPORT_DEPTH_CEILING}; another walk \
+                         would not be the scope you asked for"
+                    )));
+                }
+            },
+        };
 
         // Staleness: the graph must be indexed at exactly the caller's commit, from a clean tree.
-        // Read again after the export: an index that landed while it ran is refused, not mixed in.
+        // Read again after the export: an index at another commit that landed while it ran is
+        // refused, not mixed in.
         let commit = indexed_commit(store, head)?;
-        let file = request
-            .get("file")
-            .and_then(Value::as_str)
-            .filter(|f| !f.is_empty());
 
         let mut nodes: BTreeMap<String, Node> = BTreeMap::new();
         let named = store.find_symbols(&SymbolQuery {
@@ -212,8 +242,14 @@ impl RetrievalTool for ExportScope {
                     min_confidence: 0.0,
                 },
             )?;
-            if members.truncated {
+            if members.node_cap_reached {
                 return Err(too_many_err(name));
+            }
+            if members.truncated {
+                return Err(refuse(format!(
+                    "an imported file's `contains` tree is deeper than {EXPORT_DEPTH_CEILING}; it \
+                     is refused rather than cut"
+                )));
             }
             for n in members.nodes {
                 nodes.entry(n.symbol.0.clone()).or_insert(n);
@@ -292,31 +328,50 @@ impl RetrievalTool for ExportScope {
             )));
         }
         edges.sort_by_key(|e| e.dedup_key());
-        if indexed_commit(store, head)? != commit {
-            return Err(refuse(
-                "the graph was re-indexed while the scope was read; ask again".to_string(),
-            ));
-        }
+        // Refuses a graph re-indexed at another commit (or dirty) while the scope was read.
+        indexed_commit(store, head)?;
 
-        let nodes_json: Vec<Value> = nodes
-            .values()
-            .map(|n| serde_json::to_value(n).unwrap_or(Value::Null))
-            .collect();
-        let edges_json: Vec<Value> = edges.iter().map(edge_json).collect();
+        let nodes_json = nodes.values().map(row_json).collect::<Result<Vec<_>>>()?;
+        let edges_json = edges.iter().map(row_json).collect::<Result<Vec<_>>>()?;
 
         // R4 bounds one reply; the answer is complete through paging (crate::paging, #279). The
         // cursor is bound to this query and to every row, so a graph that changed between pages is
         // refused, never spliced. Nodes page first, then edges.
         let (total_nodes, total_edges) = (nodes_json.len(), edges_json.len());
-        let query = format!("{name}|{file:?}|{import_like:?}|{edge_kinds_echo}|{depth}|{head}");
+        let query = json!([name, file, import_like, edge_kinds_echo, depth, head]).to_string();
         let fp = paging::fingerprint(self.name(), &query, &[&nodes_json, &edges_json]);
         let starts = paging::start_offsets(self.name(), request, &[total_nodes, total_edges], fp)?;
         let (node_from, edge_from) = (starts[0], starts[1]);
-        let (mut page_nodes, _) =
-            cap_rows_to_budget(nodes_json[node_from..].to_vec(), EXPORT_ENVELOPE_OVERHEAD);
+        // Room for the non-array keys, measured on this reply's own skeleton with the widest page
+        // counters and cursor it can carry (the echoed request is unbounded, so never a constant).
+        let reply = |nodes: Value, edges: Value, page: Value, next: Option<String>| {
+            json!({
+                "name": name,
+                "file": file,
+                "import_like": import_like,
+                "edge_kinds": edge_kinds_echo,
+                "depth": depth,
+                "head": head,
+                "revision": { "commit": commit, "dirty": false },
+                "nodes": nodes,
+                "edges": edges,
+                "page": page,
+                "next_cursor": next,
+            })
+        };
+        let widest = |n: usize| json!({ "from": n, "count": n, "total": n });
+        let overhead = reply(
+            json!([]),
+            json!([]),
+            json!({ "nodes": widest(total_nodes), "edges": widest(total_edges) }),
+            Some(paging::encode(&[total_nodes, total_edges], fp)),
+        )
+        .to_string()
+        .len();
+        let (mut page_nodes, _) = cap_rows_to_budget(nodes_json[node_from..].to_vec(), overhead);
         let mut page_edges = Vec::new();
         if node_from + page_nodes.len() == total_nodes {
-            let used = EXPORT_ENVELOPE_OVERHEAD.saturating_add(
+            let used = overhead.saturating_add(
                 serde_json::to_string(&page_nodes).map_or(R4_CHAR_BUDGET, |s| s.len()),
             );
             page_edges = cap_rows_to_budget(edges_json[edge_from..].to_vec(), used).0;
@@ -347,22 +402,15 @@ impl RetrievalTool for ExportScope {
             ));
         }
         Ok(RetrievalResult {
-            content: json!({
-                "name": name,
-                "file": file,
-                "import_like": import_like,
-                "edge_kinds": edge_kinds_echo,
-                "depth": depth,
-                "head": head,
-                "revision": { "commit": commit, "dirty": false },
-                "nodes": page_nodes,
-                "edges": page_edges,
-                "page": {
+            content: reply(
+                Value::Array(page_nodes),
+                Value::Array(page_edges),
+                json!({
                     "nodes": { "from": node_from, "count": node_to - node_from, "total": total_nodes },
                     "edges": { "from": edge_from, "count": edge_to - edge_from, "total": total_edges },
-                },
-                "next_cursor": next_cursor,
-            }),
+                }),
+                next_cursor,
+            ),
             diagnostics,
         })
     }
@@ -450,7 +498,9 @@ mod tests {
 
     /// Two `Order`s (a Python class and a TS interface), a two-hop caller chain plus a third hop
     /// past the horizon, a non-walked `contains` edge into the class, an injected `binds_to`
-    /// relationship, and a Java-style dotted import whose file holds a class.
+    /// relationship, and a Java-style dotted import whose file holds a class. Down from the class:
+    /// a two-hop callee chain plus a third hop past the horizon, a non-walked `references` out of
+    /// the depth-1 callee and a call INTO that callee from outside the scope.
     fn fixture(commit: Option<&str>, dirty: bool) -> SqliteStore {
         let mut s = SqliteStore::in_memory().unwrap();
         s.begin_batch().unwrap();
@@ -531,6 +581,28 @@ mod tests {
                 40,
             ),
             node("b/make()", "make", NodeKind::Function, "src/b.py", 1),
+            node(
+                "app/helper()",
+                "helper",
+                NodeKind::Function,
+                "src/app.py",
+                50,
+            ),
+            node("app/deep()", "deep", NodeKind::Function, "src/app.py", 60),
+            node(
+                "app/deeper()",
+                "deeper",
+                NodeKind::Function,
+                "src/app.py",
+                70,
+            ),
+            node(
+                "x/outsider()",
+                "outsider",
+                NodeKind::Function,
+                "src/x.py",
+                1,
+            ),
         ])
         .unwrap();
         s.upsert_edges(&[
@@ -544,6 +616,11 @@ mod tests {
             edge("f:view", "view/OrderView#", EdgeKind::Contains),
             edge("view/OrderView#", "view/OrderView#Row#", EdgeKind::Contains),
             edge("ts/caller()", "util/Order#", EdgeKind::Calls),
+            edge("app/Order#", "app/helper()", EdgeKind::Calls),
+            edge("app/helper()", "app/deep()", EdgeKind::Calls),
+            edge("app/deep()", "app/deeper()", EdgeKind::Calls),
+            edge("app/helper()", "other/Unrelated#", EdgeKind::References),
+            edge("x/outsider()", "app/helper()", EdgeKind::Calls),
         ])
         .unwrap();
         s.set_repo_info(&RepoInfo {
@@ -608,15 +685,23 @@ mod tests {
             "view/OrderView#Row#",    // nested: the whole contains tree
             "f:view",
             "app/Audit#make()", // shares src/app.py and the name `make` with a walked node
+            "app/helper()",     // callee leg, depth 1
+            "app/deep()",       // callee leg, depth 2
         ] {
             assert!(
                 got.contains(&want.to_string()),
                 "{want} missing from {got:?}"
             );
         }
+        for past in ["app/toptop()", "app/deeper()"] {
+            assert!(
+                !got.contains(&past.to_string()),
+                "past the horizon: {got:?}"
+            );
+        }
         assert!(
-            !got.contains(&"app/toptop()".to_string()),
-            "past the horizon: {got:?}"
+            !got.contains(&"x/outsider()".to_string()),
+            "the callee leg never turns around: {got:?}"
         );
         assert!(
             !got.contains(&"b/make()".to_string()),
@@ -627,16 +712,25 @@ mod tests {
             !got.contains(&"ts/caller()".to_string()),
             "walked from a non-target: {got:?}"
         );
-        // Every edge of a node a reader expands, of any kind: the non-walked `contains` into the
-        // seed and `references` out of a depth-1 node are there, so a reader that filters after
-        // reading sees the rows it would see on the whole graph.
+        // The seed's edges both ways, of any kind: the non-walked `contains` into it is there.
         assert!(has_edge(&edges, "f:app", "app/Order#"), "{edges:?}");
         assert!(has_edge(&edges, "f:tmpl", "app/Order#"));
+        assert!(has_edge(&edges, "app/Order#", "app/helper()"));
+        // A caller-leg node short of the horizon: its incoming edges only.
         assert!(has_edge(&edges, "app/top()", "app/make()"));
-        // `top` sits AT the horizon: it is not expanded, so its own callers are not exported.
+        assert!(!has_edge(&edges, "app/make()", "other/Unrelated#"));
+        // A callee-leg node short of the horizon: its outgoing edges only, of any kind.
+        assert!(has_edge(&edges, "app/helper()", "app/deep()"));
+        assert!(has_edge(&edges, "app/helper()", "other/Unrelated#"));
+        assert!(!has_edge(&edges, "x/outsider()", "app/helper()"));
+        // `top` and `deep` sit AT the horizon: they are not expanded.
         assert!(!has_edge(&edges, "app/toptop()", "app/top()"));
+        assert!(!has_edge(&edges, "app/deep()", "app/deeper()"));
         let injected = edges.iter().find(|e| e["source"] == "f:tmpl").unwrap();
         assert_eq!(injected["kind"], json!({"other": "binds_to"}));
+        // Full stored records: an edge carries its provenance and resolver.
+        let full: Edge = serde_json::from_value(injected.clone()).unwrap();
+        assert_eq!(full.resolved_by, "test");
         let order = nodes.iter().find(|n| n["symbol"] == "app/Order#").unwrap();
         assert_eq!(order["location"]["span"]["end_line"], json!(6));
         assert_eq!(last["revision"], json!({"commit": HEAD, "dirty": false}));
@@ -683,8 +777,20 @@ mod tests {
     #[test]
     fn a_deep_walk_an_unknown_name_or_an_oversized_scope_is_refused_not_cut() {
         let store = fixture(Some(HEAD), false);
-        let deep = refusal(&store, ask(json!({"depth": 17})));
-        assert!(deep.contains("above the ceiling"), "{deep}");
+        for depth in [json!(17), json!(0), json!(-1), json!(2.5), json!("3")] {
+            let bad = refusal(&store, ask(json!({ "depth": depth })));
+            assert!(bad.contains("not an integer in 1..=16"), "{bad}");
+        }
+        for (key, value) in [
+            ("file", json!("")),
+            ("file", json!(3)),
+            ("import_like", json!(["%.Order"])),
+        ] {
+            let bad = refusal(&store, ask(json!({ (key): value })));
+            assert!(bad.contains("must be a non-empty string"), "{bad}");
+        }
+        let nul = refusal(&store, ask(json!({"import_like": "%.Order\u{0}x"})));
+        assert!(nul.contains("must not contain NUL"), "{nul}");
         let unknown = refusal(&store, ask(json!({"name": "Nope"})));
         assert!(unknown.contains("no node is named 'Nope'"), "{unknown}");
         let elsewhere = refusal(&store, ask(json!({"file": "src/nowhere.py"})));

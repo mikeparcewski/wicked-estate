@@ -404,7 +404,7 @@ fn conf_proposal_tool_required_fields_match_goldens() {
 /// can enable SemanticSearch in the list, changing the total count.
 #[test]
 #[cfg(not(any(feature = "fastembed", feature = "model2vec")))]
-fn conf_tool_count_12_estate_9_memory_11_knowledge_4_proposal() {
+fn conf_tool_count_13_estate_9_memory_11_knowledge_4_proposal() {
     let live = tools_list_map_with_domains();
 
     let estate_count = ESTATE_TOOLS

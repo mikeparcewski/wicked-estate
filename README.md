@@ -242,7 +242,7 @@ swappable impl behind a seam:
 
 `wicked-estate-mcp` is a stdio MCP server (JSON-RPC 2.0) exposing **37 tools across 3 domains**:
 
-- **Estate** (12 tools): `SearchEntity`, `RetrieveEntity`, `TraverseGraph`, `Path`, `BlastRadius`, `FetchContent`, `ContextBundle`, `RulesInventory`, `rules.recall`, `RankHotspots`, `Communities`, `Lineage`
+- **Estate** (13 tools): `SearchEntity`, `RetrieveEntity`, `TraverseGraph`, `ExportScope`, `Path`, `BlastRadius`, `FetchContent`, `ContextBundle`, `RulesInventory`, `rules.recall`, `RankHotspots`, `Communities`, `Lineage`
 - **Memory** (9 tools): `memory.capture`, `memory.recall`, `memory.reflect`, `memory.erase`, `memory.retire`, `memory.unretire`, `memory.learn`, `memory.coverage`, `memory.list`
 - **Knowledge** (11 tools): `knowledge.ingest`, `knowledge.forget`, `knowledge.write`, `knowledge.relate`, `knowledge.recall`, `knowledge.coverage`, `knowledge.relate_code`, `knowledge.recall_about_code`, `knowledge.replace_source`, `knowledge.source_catalog`, `knowledge.neighbors`
 - **Proposal queue** (4 tools, memory-domain): `proposal.submit`, `proposal.list`, `proposal.approve`, `proposal.reject`

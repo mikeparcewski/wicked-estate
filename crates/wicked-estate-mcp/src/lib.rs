@@ -237,7 +237,7 @@ fn export_scope_schema() -> Value {
         "properties": {
             "name": {
                 "type": "string",
-                "description": "The exact symbol name whose scope is exported: every node with this name seeds the walk."
+                "description": "The exact symbol name whose scope is exported: every node with this name is a row, and seeds the walk unless `file` narrows the seeds."
             },
             "head": {
                 "type": "string",
@@ -245,11 +245,11 @@ fn export_scope_schema() -> Value {
             },
             "file": {
                 "type": "string",
-                "description": "Optional repo-relative file: the walk starts only at the nodes named `name` in this file (for a file target, its path). Every node named `name` is still exported."
+                "description": "Optional repo-relative file (non-empty when given): the walk starts only at the nodes named `name` in this file (for a file target, its path). Every node named `name` is still exported."
             },
             "import_like": {
                 "type": "string",
-                "description": "Optional SQL LIKE pattern (ASCII case-insensitive, % any run, _ any one character): import nodes whose name matches are exported with the nodes their files contain."
+                "description": "Optional SQL LIKE pattern (ASCII case-insensitive, % any run, _ any one character; no NUL): import nodes whose name matches are exported with the nodes their files contain (rows only, without their edges)."
             },
             "edge_kinds": {
                 "type": "array",
@@ -264,12 +264,13 @@ fn export_scope_schema() -> Value {
                         }
                     ]
                 },
-                "description": "Edge kinds the walk follows (absent or empty = all kinds), spelled as for TraverseGraph. The exported edges are EVERY edge, of any kind, incident to a walked node."
+                "description": "Edge kinds the walk follows (absent or empty = all kinds), spelled as for TraverseGraph. The exported edges, of any kind and as full records: every edge of a seed in both directions, the incoming edges of a caller-leg node and the outgoing edges of a callee-leg node short of `depth`. A node at the horizon is not expanded."
             },
             "depth": {
                 "type": "integer",
-                "description": "Walk depth in each direction (default 5, max 16; a deeper request is refused, never clamped).",
+                "description": "Walk depth in each direction (default 5, 1 to 16; any other value is refused, never clamped).",
                 "default": 5,
+                "minimum": 1,
                 "maximum": 16
             },
             "cursor": {
@@ -1272,13 +1273,16 @@ pub fn annotate_tool_response(
 /// reads (`knowledge.recall_about_code` touches knowledge + xedge + graph) are therefore uncached
 /// too. Measured cost of the exemption: a domain recall against local SQLite is ~1.7–2.5 ms
 /// end-to-end vs ~0.05 ms for a cache hit — the cache bought ~2 ms per repeated identical call.
+///
+/// `ExportScope` (wicked-garden#1652) is a graph read that is NOT cached: its answer is a revision
+/// check, and a cached reply skips that check. A put stamps the graph version current at insert
+/// time, so an export read before a re-index could be served afterwards as current.
 pub fn response_cacheable(tool: &str) -> bool {
     matches!(
         tool,
         "SearchEntity"
             | "RetrieveEntity"
             | "TraverseGraph"
-            | "ExportScope"
             | "Path"
             | "BlastRadius"
             | "FetchContent"
@@ -1881,11 +1885,11 @@ mod tests {
         );
     }
 
-    /// DoD-A4: when SemanticSearch IS wired and the dim-guard passes, the count rises to **13** —
+    /// DoD-A4: when SemanticSearch IS wired and the dim-guard passes, the count rises to **14** —
     /// the 13 unconditional + the conditional semantic tool. Falsifier for the floor being a hard
     /// ceiling.
     #[test]
-    fn tools_list_returns_thirteen_with_semantic_available() {
+    fn tools_list_returns_fourteen_with_semantic_available() {
         let store = fixture();
         let fake = FakeSemantic;
         // Matching id + dim → dim-guard passes → SemanticSearch advertised as the 14th tool.
@@ -3934,6 +3938,11 @@ mod tests {
         // track the graph-tool roster exactly. Every advertised estate tool (plus SemanticSearch,
         // which is dispatched from the same graph store) is cacheable...
         for t in all_tools() {
+            if t.name() == "ExportScope" {
+                // The one exemption: a revision-checked answer is never replayed (wicked-garden#1652).
+                assert!(!response_cacheable("ExportScope"));
+                continue;
+            }
             assert!(
                 response_cacheable(t.name()),
                 "graph read tool '{}' must be response-cacheable",
