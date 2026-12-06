@@ -1,101 +1,406 @@
 // SPDX-License-Identifier: MIT
-//! #438: a re-index keeps the semantic fields of every symbol it emits again, and says so on
-//! stderr (`SEMANTICS-DROPPED`) for the ones it cannot keep — including a symbol lost when a whole
-//! annotated file is deleted (a deletion-only run).
+//! #438/#705: real CLI writes create the graph and semantics; reindex preserves
+//! surviving fields and reports complete recovery text for genuinely lost symbols.
 
 use std::fs;
-use std::path::Path;
+use std::path::PathBuf;
 use std::process::{Command, Output};
 
-fn run(cwd: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_wicked-estate"))
-        .current_dir(cwd)
-        .args(args)
-        .output()
-        .expect("spawn")
+use serde_json::Value;
+use wicked_estate_core::{GraphRead, NodeSemantics, SymbolId};
+use wicked_estate_store::{GraphStoreMutExt, SqliteStore};
+
+struct Fixture {
+    scratch: tempfile::TempDir,
+    input: PathBuf,
+    home: PathBuf,
+    db: PathBuf,
 }
 
-fn symbol_of(cwd: &Path, db: &str, name: &str) -> String {
-    let out = run(cwd, &["resolve", name, "--json", "--db", db]);
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("resolve json");
-    v[0].get("symbol_id")
-        .or_else(|| v[0].get("symbol"))
-        .and_then(|s| s.as_str())
-        .expect("symbol id")
-        .to_string()
-}
-
-fn annotate(cwd: &Path, db: &str, sym: &str) {
-    let out = run(
-        cwd,
-        &[
-            "semantics",
-            sym,
-            "--requirement",
-            "REQ-1",
-            "--validated",
-            "true",
-            "--validated-by",
-            "alice",
-            "--db",
+impl Fixture {
+    fn new(files: &[(&str, &str)]) -> Self {
+        let scratch = tempfile::tempdir().unwrap();
+        let input = scratch.path().join("input");
+        let home = scratch.path().join("home");
+        fs::create_dir(&input).unwrap();
+        for name in [
+            "tmp",
+            "config",
+            "cache",
+            "appdata",
+            "localappdata",
+            "claude",
+            "codex",
+            "wicked",
+        ] {
+            fs::create_dir_all(home.join(name)).unwrap();
+        }
+        for (name, text) in files {
+            fs::write(input.join(name), text).unwrap();
+        }
+        let db = scratch.path().join("graph.db");
+        Self {
+            scratch,
+            input,
+            home,
             db,
-        ],
+        }
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_wicked-estate"));
+        command.env_clear();
+        // Same isolation as brl_routing_cli: retain OS loader settings, but no
+        // credentials, store/runtime/plugin overrides or telemetry destinations.
+        for (key, value) in std::env::vars_os() {
+            if matches!(
+                key.to_string_lossy().to_ascii_uppercase().as_str(),
+                "SYSTEMROOT" | "WINDIR" | "COMSPEC" | "PATHEXT" | "SYSTEMDRIVE"
+            ) {
+                command.env(key, value);
+            }
+        }
+        if let Some(path) = std::env::var_os("PATH") {
+            command.env(
+                "PATH",
+                std::env::join_paths(std::env::split_paths(&path).filter(|p| p.is_absolute()))
+                    .expect("absolute PATH"),
+            );
+        }
+        let output = command
+            .current_dir(&self.input)
+            .args(args)
+            .arg("--db")
+            .arg(&self.db)
+            .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
+            .env("APPDATA", self.home.join("appdata"))
+            .env("LOCALAPPDATA", self.home.join("localappdata"))
+            .env("TMPDIR", self.home.join("tmp"))
+            .env("TMP", self.home.join("tmp"))
+            .env("TEMP", self.home.join("tmp"))
+            .env("XDG_CONFIG_HOME", self.home.join("config"))
+            .env("XDG_CACHE_HOME", self.home.join("cache"))
+            .env("CLAUDE_CONFIG_DIR", self.home.join("claude"))
+            .env("CODEX_HOME", self.home.join("codex"))
+            .env("WICKED_HOME", self.home.join("wicked"))
+            .env("GIT_CEILING_DIRECTORIES", self.scratch.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("NoDefaultCurrentDirectoryInExePath", "1")
+            .env(
+                "WICKED_ESTATE_EMIT_PROGRAM",
+                self.scratch.path().join("missing-bus-emitter"),
+            )
+            .env(
+                "WICKED_ESTATE_EMIT_DEADLETTER",
+                self.scratch.path().join("emit.ndjson"),
+            )
+            .output()
+            .expect("spawn wicked-estate");
+        assert!(
+            output.status.success(),
+            "{args:?}: status={}\nstdout={}\nstderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    }
+
+    fn index(&self, force: bool) -> String {
+        let args: &[&str] = if force {
+            &["index", ".", "--force"]
+        } else {
+            &["index", "."]
+        };
+        String::from_utf8(self.run(args).stderr).unwrap()
+    }
+
+    fn symbol_of(&self, name: &str) -> String {
+        let output = self.run(&["resolve", name, "--json"]);
+        let value: Value = serde_json::from_slice(&output.stdout).expect("resolve JSON");
+        let rows = value.as_array().expect("resolve array");
+        assert_eq!(
+            rows.len(),
+            1,
+            "one unambiguous fixture symbol named {name}: {value}"
+        );
+        rows[0]
+            .get("symbol_id")
+            .or_else(|| rows[0].get("symbol"))
+            .and_then(Value::as_str)
+            .expect("symbol id")
+            .to_string()
+    }
+
+    fn store(&self) -> SqliteStore {
+        SqliteStore::open_readonly(self.db.to_str().unwrap()).expect("reopen CLI-created store")
+    }
+
+    fn annotate(
+        &self,
+        symbol: &str,
+        requirement: Option<&str>,
+        description: Option<&str>,
+        actor: Option<&str>,
+    ) -> NodeSemantics {
+        let mut args = vec!["semantics", symbol];
+        if let Some(value) = requirement {
+            args.extend(["--requirement", value]);
+        }
+        if let Some(value) = description {
+            args.extend(["--description", value]);
+        }
+        if let Some(value) = actor {
+            args.extend(["--validated", "true", "--validated-by", value]);
+        }
+        self.run(&args);
+        let stored = self
+            .store()
+            .node_semantics(&SymbolId::from(symbol))
+            .unwrap()
+            .expect("CLI wrote semantic fields");
+        assert_eq!(stored.requirement.as_deref(), requirement);
+        assert_eq!(stored.description.as_deref(), description);
+        assert_eq!(stored.requirement_validated, actor.is_some());
+        assert_eq!(stored.requirement_validated_by.as_deref(), actor);
+        assert_eq!(stored.requirement_validated_at.is_some(), actor.is_some());
+        stored
+    }
+
+    fn assert_kept_and_removed(&self, keep: &str, before: &NodeSemantics, removed: &[&str]) {
+        let output = self.run(&["nodes", "--json"]);
+        let value: Value = serde_json::from_slice(&output.stdout).expect("nodes JSON");
+        let nodes = value.as_array().expect("nodes array");
+        assert_eq!(nodes.iter().filter(|n| n["symbol_id"] == keep).count(), 1);
+        for id in removed {
+            assert!(
+                !nodes.iter().any(|n| n["symbol_id"] == *id),
+                "removed node resurrected: {id}"
+            );
+        }
+        let store = self.store();
+        assert_eq!(
+            store
+                .node_semantics(&SymbolId::from(keep))
+                .unwrap()
+                .as_ref(),
+            Some(before),
+            "all five kept fields, including validator and original time, must survive"
+        );
+        for id in removed {
+            let id = SymbolId::from(*id);
+            assert!(store.get_node(&id).unwrap().is_none());
+            assert!(store.node_semantics(&id).unwrap().is_none());
+        }
+        assert!(
+            store
+                .meta_get_key("index.pending_semantics")
+                .is_none_or(|value| value.is_empty()),
+            "completed index must retire its pending recovery snapshot"
+        );
+    }
+
+    fn assert_no_repeat(&self) {
+        let diagnostics = self.index(false);
+        assert!(!diagnostics.contains("SEMANTICS-DROPPED:"), "{diagnostics}");
+        assert!(
+            !diagnostics
+                .lines()
+                .any(|line| line.starts_with("  symbol:")),
+            "{diagnostics}"
+        );
+    }
+}
+
+/// Expectations for field values are independently spelled escaped text, never
+/// produced by the production formatter. Simple fixture IDs need only quotation.
+fn assert_recovery(diagnostics: &str, file: &str, expected: &[(&str, &str, &str)]) {
+    let lines: Vec<_> = diagnostics.lines().collect();
+    let count_line = format!("SEMANTICS-DROPPED: {} symbol(s) in {file}", expected.len());
+    let counts: Vec<_> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.starts_with("SEMANTICS-DROPPED:"))
+        .collect();
+    assert_eq!(counts.len(), 1, "one unchanged count line: {diagnostics}");
+    assert_eq!(*counts[0].1, count_line);
+    let count_index = counts[0].0;
+    let details = lines
+        .iter()
+        .filter(|line| {
+            line.starts_with("  symbol:")
+                || line.starts_with("  requirement:")
+                || line.starts_with("  description:")
+        })
+        .count();
+    assert_eq!(
+        details,
+        expected.len() * 3,
+        "count-only output is insufficient; recover every id and both fields: {diagnostics}"
     );
-    assert!(out.status.success(), "{out:?}");
+    for (symbol, requirement_line, description_line) in expected {
+        assert!(
+            !symbol
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '"' | '\\')),
+            "fixture IDs deliberately need no escape transformation"
+        );
+        let symbol_line = format!("  symbol: \"{symbol}\"");
+        let positions: Vec<_> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| **line == symbol_line)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            positions.len(),
+            1,
+            "exactly one record for {symbol}: {diagnostics}"
+        );
+        let index = positions[0];
+        assert!(
+            index > count_index,
+            "details belong beneath the committed count"
+        );
+        assert_eq!(lines.get(index + 1), Some(requirement_line), "{symbol}");
+        assert_eq!(lines.get(index + 2), Some(description_line), "{symbol}");
+    }
 }
 
 #[test]
 fn reindex_reports_dropped_symbols_and_keeps_the_rest() {
-    let dir = tempfile::tempdir().unwrap();
-    let dir = dir.path();
-    let file = dir.join("a.rs");
-    fs::write(&file, "pub fn keep() {}\npub fn gone() {}\n").unwrap();
-    let db = dir.join("g.db");
-    let db = db.to_str().unwrap();
-    assert!(run(dir, &["index", ".", "--db", db]).status.success());
-
-    for name in ["keep", "gone"] {
-        annotate(dir, db, &symbol_of(dir, db, name));
-    }
-    let keep = symbol_of(dir, db, "keep");
-
-    fs::write(&file, "pub fn keep() {}\n").unwrap();
-    let out = run(dir, &["index", ".", "--db", db]);
-    assert!(out.status.success());
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        err.lines()
-            .any(|l| l == "SEMANTICS-DROPPED: 1 symbol(s) in a.rs"),
-        "stderr: {err}"
+    let fixture = Fixture::new(&[("a.rs", "pub fn keep() {}\npub fn gone() {}\n")]);
+    fixture.index(false);
+    let keep = fixture.symbol_of("keep");
+    let gone = fixture.symbol_of("gone");
+    let before = fixture.annotate(
+        &keep,
+        Some("REQ-KEEP"),
+        Some("Kept Rust control"),
+        Some("alice"),
     );
+    let requirement = "REQ-LOAN-1\n条件\t\"quoted\"";
+    let description = format!(
+        "Loan approval — café\nsecond line\tC:\\rules \"quoted\" {}END-705",
+        "detail ".repeat(48)
+    );
+    fixture.annotate(&gone, Some(requirement), Some(&description), None);
 
-    let shown = run(dir, &["semantics", &keep, "--db", db]);
-    let text = String::from_utf8_lossy(&shown.stdout);
-    assert!(text.contains("REQ-1") && text.contains("alice"), "{text}");
+    fs::write(fixture.input.join("a.rs"), "pub fn keep() {}\n").unwrap();
+    let diagnostics = fixture.index(true);
+    // Establish durable deletion, kept-field preservation and cleanup BEFORE the
+    // expected RED assertion about missing recovery detail on the old engine.
+    fixture.assert_kept_and_removed(&keep, &before, &[&gone]);
+    fixture.assert_no_repeat();
+    let expected_description = format!(
+        "  description: \"Loan approval — café\\nsecond line\\tC:\\\\rules \\\"quoted\\\" {}END-705\"",
+        "detail ".repeat(48)
+    );
+    assert_recovery(
+        &diagnostics,
+        "a.rs",
+        &[(
+            &gone,
+            "  requirement: \"REQ-LOAN-1\\n条件\\t\\\"quoted\\\"\"",
+            &expected_description,
+        )],
+    );
 }
 
-/// Deleting a whole annotated file is a deletion-only run (nothing else changed): it must still
-/// remove the file inside the write batch and report every annotated symbol it drops. On the
-/// pre-fix code a deletion-only run returned early and printed nothing.
+/// The existing deletion-only regression stays distinct: a.rs remains byte-for-
+/// byte unchanged while the entire annotated b.rs disappears.
 #[test]
 fn deleting_an_annotated_file_reports_dropped_symbols() {
-    let dir = tempfile::tempdir().unwrap();
-    let dir = dir.path();
-    fs::write(dir.join("a.rs"), "pub fn keep() {}\n").unwrap();
-    fs::write(dir.join("b.rs"), "pub fn doomed() {}\n").unwrap();
-    let db = dir.join("g.db");
-    let db = db.to_str().unwrap();
-    assert!(run(dir, &["index", ".", "--db", db]).status.success());
-    annotate(dir, db, &symbol_of(dir, db, "doomed"));
+    let fixture = Fixture::new(&[
+        ("a.rs", "pub fn keep() {}\n"),
+        ("b.rs", "pub fn doomed() {}\n"),
+    ]);
+    fixture.index(false);
+    let keep = fixture.symbol_of("keep");
+    let doomed = fixture.symbol_of("doomed");
+    let before = fixture.annotate(
+        &keep,
+        Some("REQ-KEPT-FILE"),
+        Some("Unchanged file control"),
+        Some("alice"),
+    );
+    fixture.annotate(
+        &doomed,
+        Some("REQ-FILE"),
+        Some("Deleted file description"),
+        None,
+    );
 
-    // Delete b.rs only; a.rs is byte-for-byte unchanged → a deletion-only re-index.
-    fs::remove_file(dir.join("b.rs")).unwrap();
-    let out = run(dir, &["index", ".", "--db", db]);
-    assert!(out.status.success(), "{out:?}");
-    let err = String::from_utf8_lossy(&out.stderr);
+    fs::remove_file(fixture.input.join("b.rs")).unwrap();
+    let diagnostics = fixture.index(false);
+    fixture.assert_kept_and_removed(&keep, &before, &[&doomed]);
+    fixture.assert_no_repeat();
+    assert_recovery(
+        &diagnostics,
+        "b.rs",
+        &[(
+            &doomed,
+            "  requirement: \"REQ-FILE\"",
+            "  description: \"Deleted file description\"",
+        )],
+    );
+}
+
+#[test]
+fn typescript_drops_recover_optional_fields_and_exclude_unannotated_symbols() {
+    let fixture = Fixture::new(&[(
+        "b.ts",
+        "export function keep() {}\nexport function requirementOnly() {}\nexport function descriptionOnly() {}\nexport function unannotated() {}\n",
+    )]);
+    fixture.index(false);
+    let keep = fixture.symbol_of("keep");
+    let requirement_only = fixture.symbol_of("requirementOnly");
+    let description_only = fixture.symbol_of("descriptionOnly");
+    let unannotated = fixture.symbol_of("unannotated");
+    let before = fixture.annotate(
+        &keep,
+        Some("REQ-TS-KEEP"),
+        Some("Kept TypeScript control"),
+        Some("alice"),
+    );
+    fixture.annotate(&requirement_only, Some("REQ-TS-ONLY"), None, None);
+    fixture.annotate(
+        &description_only,
+        None,
+        Some("説明 only\nsecond line\t\"quoted\""),
+        None,
+    );
     assert!(
-        err.lines()
-            .any(|l| l == "SEMANTICS-DROPPED: 1 symbol(s) in b.rs"),
-        "stderr: {err}"
+        fixture
+            .store()
+            .node_semantics(&SymbolId::from(unannotated.as_str()))
+            .unwrap()
+            .is_none()
+    );
+
+    fs::write(fixture.input.join("b.ts"), "export function keep() {}\n").unwrap();
+    let diagnostics = fixture.index(false);
+    fixture.assert_kept_and_removed(
+        &keep,
+        &before,
+        &[&requirement_only, &description_only, &unannotated],
+    );
+    fixture.assert_no_repeat();
+    assert_recovery(
+        &diagnostics,
+        "b.ts",
+        &[
+            (
+                &requirement_only,
+                "  requirement: \"REQ-TS-ONLY\"",
+                "  description: (none)",
+            ),
+            (
+                &description_only,
+                "  requirement: (none)",
+                "  description: \"説明 only\\nsecond line\\t\\\"quoted\\\"\"",
+            ),
+        ],
     );
 }
