@@ -413,4 +413,84 @@ mod tests {
             "{age:?}"
         );
     }
+
+    /// estate#685: a crafted model, two tables sharing one 30 KB id (so neither keeps it and both
+    /// fall back to a name-bearing key) and many id-less inputs under the first, used to copy the
+    /// 30 KB key into every input's id, its edge and the edge pass's dedupe set (83 KB of model,
+    /// about 0.8 GB while indexing). Every id is now bounded, and the elements stay distinct.
+    #[test]
+    fn a_long_shared_key_is_not_copied_into_every_descendants_id_685() {
+        const N: usize = 200;
+        let long = "a".repeat(30_000);
+        let inputs: String = (0..N)
+            .map(|i| format!("<input label=\"in{i}\"/>"))
+            .collect();
+        let text = model(&format!(
+            "<decision id=\"D\" name=\"dec\"><decisionTable id=\"{long}\">{inputs}\
+             </decisionTable><decisionTable id=\"{long}\"/></decision>"
+        ));
+        let got = CamundaDmnExtractor::new()
+            .extract(&SourceFile {
+                path: "loans.dmn".to_string(),
+                language: Language::new("xml-rules:camunda-dmn"),
+                text,
+            })
+            .expect("extraction must succeed");
+        // "<scheme> synthetic loans.dmn::" + a bounded key: 256 bytes plus the suffixes.
+        const BOUND: usize = 400;
+        let longest = got.nodes.iter().map(|n| n.symbol.0.len()).max().unwrap();
+        assert!(longest <= BOUND, "longest node id {longest} bytes");
+        let edge_bytes: usize = got
+            .local_edges
+            .iter()
+            .map(|e| e.source.0.len() + e.target.0.len())
+            .sum();
+        assert!(
+            edge_bytes <= got.local_edges.len() * 2 * BOUND,
+            "edges hold {edge_bytes} id bytes"
+        );
+        let inputs: Vec<&str> = got
+            .nodes
+            .iter()
+            .filter(|n| n.name.starts_with("in"))
+            .map(|n| n.symbol.0.as_str())
+            .collect();
+        assert_eq!(inputs.len(), N);
+        let distinct: std::collections::HashSet<&str> = inputs.iter().copied().collect();
+        assert_eq!(distinct.len(), N, "bounded ids stay distinct");
+        assert!(
+            inputs.iter().all(|id| id.contains("decisionTable:aaaa")),
+            "a bounded id still reads: {}",
+            inputs[0]
+        );
+    }
+
+    /// estate#685: a key at the bound keeps its spelling, so real models keep every id; one byte
+    /// over is cut to its first 64 bytes and a digest of the whole key.
+    #[test]
+    fn keys_at_the_bound_keep_their_spelling_685() {
+        let id_for = |table: &str| {
+            let got = ids(&model(&format!(
+                "<decision id=\"D\" name=\"dec\"><decisionTable id=\"{table}\">\
+                 <input label=\"Age\"/></decisionTable></decision>"
+            )));
+            named(&got, "Age")[0].to_string()
+        };
+        // The input's key is "decisionTable#<table>/input:Age": 14 + table + 10 bytes.
+        let at = "t".repeat(256 - 24);
+        let id = id_for(&at);
+        assert!(
+            id.ends_with(&format!("decisionTable#{at}/input:Age:")),
+            "{id}"
+        );
+        let over = "t".repeat(256 - 23);
+        let id = id_for(&over);
+        let key = id
+            .split("loans.dmn::")
+            .nth(1)
+            .expect("the key follows the file");
+        assert_eq!(key.len(), 64 + 1 + 16 + 1, "{id}");
+        assert!(key.starts_with("decisionTable#ttt"), "{id}");
+        assert_eq!(id_for(&over), id, "the bounded id is stable");
+    }
 }
