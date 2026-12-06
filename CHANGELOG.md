@@ -4,6 +4,11 @@
 
 ### Fixed
 
+- When re-indexing removes annotated symbols, print each dropped symbol id and its complete
+  requirement and description below the existing `SEMANTICS-DROPPED` count. Fields use quoted, escaped
+  text for whitespace, quotes and backslashes; absent fields say `(none)`, so the text can be recovered without
+  recreating removed nodes. Surviving symbols retain their validation fields and original time (#705).
+
 - Index IBM ODM BAL `.brl` files with the existing BAL extractor when Blaze finds no rules, instead
   of silently recording only an empty Blaze rule set. Preserve recognized Blaze files, ignore
   BAL headers inside comments and strings, and report `RULES-PARSE` if neither format yields a rule.

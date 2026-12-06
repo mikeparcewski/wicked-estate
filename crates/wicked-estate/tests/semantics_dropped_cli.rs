@@ -215,17 +215,20 @@ impl Fixture {
 
 /// Expectations for field values are independently spelled escaped text, never
 /// produced by the production formatter. Simple fixture IDs need only quotation.
-fn assert_recovery(diagnostics: &str, file: &str, expected: &[(&str, &str, &str)]) {
+type RecoveryRecord<'a> = (&'a str, &'a str, &'a str);
+
+fn assert_recovery(diagnostics: &str, expected_files: &[(&str, &[RecoveryRecord<'_>])]) {
     let lines: Vec<_> = diagnostics.lines().collect();
-    let count_line = format!("SEMANTICS-DROPPED: {} symbol(s) in {file}", expected.len());
     let counts: Vec<_> = lines
         .iter()
         .enumerate()
         .filter(|(_, line)| line.starts_with("SEMANTICS-DROPPED:"))
         .collect();
-    assert_eq!(counts.len(), 1, "one unchanged count line: {diagnostics}");
-    assert_eq!(*counts[0].1, count_line);
-    let count_index = counts[0].0;
+    assert_eq!(
+        counts.len(),
+        expected_files.len(),
+        "one unchanged count line per dropped file: {diagnostics}"
+    );
     let details = lines
         .iter()
         .filter(|line| {
@@ -236,35 +239,49 @@ fn assert_recovery(diagnostics: &str, file: &str, expected: &[(&str, &str, &str)
         .count();
     assert_eq!(
         details,
-        expected.len() * 3,
+        expected_files
+            .iter()
+            .map(|(_, records)| records.len() * 3)
+            .sum::<usize>(),
         "count-only output is insufficient; recover every id and both fields: {diagnostics}"
     );
-    for (symbol, requirement_line, description_line) in expected {
-        assert!(
-            !symbol
-                .chars()
-                .any(|c| c.is_control() || matches!(c, '"' | '\\')),
-            "fixture IDs deliberately need no escape transformation"
-        );
-        let symbol_line = format!("  symbol: \"{symbol}\"");
-        let positions: Vec<_> = lines
+    for &(file, records) in expected_files {
+        let count_line = format!("SEMANTICS-DROPPED: {} symbol(s) in {file}", records.len());
+        let count_positions: Vec<_> = lines
             .iter()
             .enumerate()
-            .filter(|(_, line)| **line == symbol_line)
+            .filter(|(_, line)| **line == count_line)
             .map(|(i, _)| i)
             .collect();
         assert_eq!(
-            positions.len(),
+            count_positions.len(),
             1,
-            "exactly one record for {symbol}: {diagnostics}"
+            "exactly one committed count for {file}: {diagnostics}"
         );
-        let index = positions[0];
-        assert!(
-            index > count_index,
-            "details belong beneath the committed count"
-        );
-        assert_eq!(lines.get(index + 1), Some(requirement_line), "{symbol}");
-        assert_eq!(lines.get(index + 2), Some(description_line), "{symbol}");
+        let mut ordered = records.to_vec();
+        ordered.sort_unstable_by_key(|record| record.0);
+        for (rank, (symbol, requirement_line, description_line)) in ordered.iter().enumerate() {
+            assert!(
+                !symbol
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '"' | '\\')),
+                "fixture IDs deliberately need no escape transformation"
+            );
+            let symbol_line = format!("  symbol: \"{symbol}\"");
+            assert_eq!(
+                lines.iter().filter(|line| **line == symbol_line).count(),
+                1,
+                "exactly one record for {symbol}: {diagnostics}"
+            );
+            let index = count_positions[0] + 1 + rank * 3;
+            assert_eq!(
+                lines.get(index).copied(),
+                Some(symbol_line.as_str()),
+                "records must be contiguous directly under {file}'s count, sorted by symbol id: {diagnostics}"
+            );
+            assert_eq!(lines.get(index + 1), Some(requirement_line), "{symbol}");
+            assert_eq!(lines.get(index + 2), Some(description_line), "{symbol}");
+        }
     }
 }
 
@@ -299,26 +316,31 @@ fn reindex_reports_dropped_symbols_and_keeps_the_rest() {
     );
     assert_recovery(
         &diagnostics,
-        "a.rs",
         &[(
-            &gone,
-            "  requirement: \"REQ-LOAN-1\\n条件\\t\\\"quoted\\\"\"",
-            &expected_description,
+            "a.rs",
+            &[(
+                &gone,
+                "  requirement: \"REQ-LOAN-1\\n条件\\t\\\"quoted\\\"\"",
+                &expected_description,
+            )],
         )],
     );
 }
 
 /// The existing deletion-only regression stays distinct: a.rs remains byte-for-
-/// byte unchanged while the entire annotated b.rs disappears.
+/// byte unchanged while annotated b.rs and c.rs both disappear.
 #[test]
 fn deleting_an_annotated_file_reports_dropped_symbols() {
     let fixture = Fixture::new(&[
         ("a.rs", "pub fn keep() {}\n"),
         ("b.rs", "pub fn doomed() {}\n"),
+        ("c.rs", "pub fn also_doomed() {}\n"),
     ]);
+    let unchanged_source = fs::read(fixture.input.join("a.rs")).unwrap();
     fixture.index(false);
     let keep = fixture.symbol_of("keep");
     let doomed = fixture.symbol_of("doomed");
+    let also_doomed = fixture.symbol_of("also_doomed");
     let before = fixture.annotate(
         &keep,
         Some("REQ-KEPT-FILE"),
@@ -331,19 +353,42 @@ fn deleting_an_annotated_file_reports_dropped_symbols() {
         Some("Deleted file description"),
         None,
     );
+    fixture.annotate(
+        &also_doomed,
+        Some("REQ-SECOND-FILE"),
+        Some("Other deleted file description"),
+        None,
+    );
 
     fs::remove_file(fixture.input.join("b.rs")).unwrap();
+    fs::remove_file(fixture.input.join("c.rs")).unwrap();
     let diagnostics = fixture.index(false);
-    fixture.assert_kept_and_removed(&keep, &before, &[&doomed]);
+    assert_eq!(
+        fs::read(fixture.input.join("a.rs")).unwrap(),
+        unchanged_source
+    );
+    fixture.assert_kept_and_removed(&keep, &before, &[&doomed, &also_doomed]);
     fixture.assert_no_repeat();
     assert_recovery(
         &diagnostics,
-        "b.rs",
-        &[(
-            &doomed,
-            "  requirement: \"REQ-FILE\"",
-            "  description: \"Deleted file description\"",
-        )],
+        &[
+            (
+                "b.rs",
+                &[(
+                    &doomed,
+                    "  requirement: \"REQ-FILE\"",
+                    "  description: \"Deleted file description\"",
+                )],
+            ),
+            (
+                "c.rs",
+                &[(
+                    &also_doomed,
+                    "  requirement: \"REQ-SECOND-FILE\"",
+                    "  description: \"Other deleted file description\"",
+                )],
+            ),
+        ],
     );
 }
 
@@ -389,18 +434,20 @@ fn typescript_drops_recover_optional_fields_and_exclude_unannotated_symbols() {
     fixture.assert_no_repeat();
     assert_recovery(
         &diagnostics,
-        "b.ts",
-        &[
-            (
-                &requirement_only,
-                "  requirement: \"REQ-TS-ONLY\"",
-                "  description: (none)",
-            ),
-            (
-                &description_only,
-                "  requirement: (none)",
-                "  description: \"説明 only\\nsecond line\\t\\\"quoted\\\"\"",
-            ),
-        ],
+        &[(
+            "b.ts",
+            &[
+                (
+                    &requirement_only,
+                    "  requirement: \"REQ-TS-ONLY\"",
+                    "  description: (none)",
+                ),
+                (
+                    &description_only,
+                    "  requirement: (none)",
+                    "  description: \"説明 only\\nsecond line\\t\\\"quoted\\\"\"",
+                ),
+            ],
+        )],
     );
 }

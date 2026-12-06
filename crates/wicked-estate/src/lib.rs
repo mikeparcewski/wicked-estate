@@ -1958,19 +1958,41 @@ pub fn index_path_with(
 /// Write the semantic fields saved before `remove_file` back onto the symbols the re-extraction
 /// emitted again — the original validator and time kept as they were, description/requirement
 /// re-masked by the store's redaction backstop (wicked-estate#438). A symbol that is gone loses
-/// its fields, as a removed node always did; the per-file count of those is returned for the
-/// caller to print as `SEMANTICS-DROPPED`, so the loss is never silent. Called inside the final
-/// write batch, after the re-extraction's and resolution's upserts, so a renamed symbol (same
-/// `SymbolId`, new file) is present and restored while a truly-deleted one is absent and counted.
+/// its fields, as a removed node always did; retain each dropped id and its fields so the
+/// caller can report recoverable text under `SEMANTICS-DROPPED` after the batch commits.
+/// Called inside the final write batch, after the re-extraction's and resolution's upserts,
+/// so a renamed symbol (same `SymbolId`, new file) is present and restored while a truly-deleted
+/// one is absent and reported.
 fn restore_semantics(
     store: &mut dyn GraphStoreMutExt,
     saved: Vec<(String, SymbolId, NodeSemantics)>,
-) -> Result<std::collections::BTreeMap<String, usize>> {
-    let mut dropped: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
-    for (file, _, _) in restore_pending_semantics(store, saved)? {
-        *dropped.entry(file).or_default() += 1;
+) -> Result<DroppedSemantics> {
+    let mut dropped = DroppedSemantics::new();
+    for (file, id, semantics) in restore_pending_semantics(store, saved)? {
+        dropped.entry(file).or_default().push((id, semantics));
+    }
+    for records in dropped.values_mut() {
+        records.sort_by(|a, b| a.0.0.cmp(&b.0.0));
     }
     Ok(dropped)
+}
+
+type DroppedSemantics = std::collections::BTreeMap<String, Vec<(SymbolId, NodeSemantics)>>;
+
+fn dropped_semantics_record(id: &SymbolId, semantics: &NodeSemantics) -> String {
+    // Quoting preserves whitespace and distinguishes absent from empty fields.
+    let requirement = semantics
+        .requirement
+        .as_deref()
+        .map_or_else(|| "(none)".to_string(), |value| format!("{value:?}"));
+    let description = semantics
+        .description
+        .as_deref()
+        .map_or_else(|| "(none)".to_string(), |value| format!("{value:?}"));
+    format!(
+        "  symbol: {:?}\n  requirement: {requirement}\n  description: {description}",
+        id.0
+    )
 }
 
 /// Meta key holding the durable #438 snapshot of semantic fields whose symbol is not (yet)
@@ -3849,8 +3871,13 @@ fn index_path_inner(
     test_index_fail_after("digests")?;
     // Report the drops only after the batch durably committed, so the line never describes a loss
     // a rollback undid.
-    for (file, n) in dropped {
+    for (file, records) in dropped {
+        let n = records.len();
         eprintln!("SEMANTICS-DROPPED: {n} symbol(s) in {file}");
+        for (id, semantics) in records {
+            // One printing call holds this process's stderr lock for the whole record.
+            eprintln!("{}", dropped_semantics_record(&id, &semantics));
+        }
         #[cfg(test)]
         SEMANTICS_DROPS.with(|notes| {
             notes
@@ -9739,8 +9766,58 @@ node_scheme = "reviewmarker"
         assert!(store.get_node(&gone).unwrap().is_none());
     }
 
+    // CLI annotation flags reject empty values, but the public store setter accepts
+    // them. Exercise that real writer and snapshot/drop path without SQL-seeded rows.
+    fn empty_recovery_fields_stay_distinct_from_absent(store: &mut dyn GraphStoreMutExt) {
+        for (description, requirement, expected) in [
+            (
+                Some(""),
+                None,
+                "  symbol: \"a.rs::f\"\n  requirement: (none)\n  description: \"\"",
+            ),
+            (
+                None,
+                Some(""),
+                "  symbol: \"a.rs::f\"\n  requirement: \"\"\n  description: (none)",
+            ),
+        ] {
+            let node = Node::new(
+                SymbolId("a.rs::f".into()),
+                NodeKind::Function,
+                "f",
+                Language::new("rust"),
+                Location::new("a.rs", Span::ZERO),
+            );
+            store.upsert_nodes(std::slice::from_ref(&node)).unwrap();
+            store
+                .set_node_semantics(&node.symbol, description, requirement, None)
+                .unwrap();
+            let saved = store.semantics_in_files(&["a.rs"]).unwrap();
+            assert_eq!(saved.len(), 1);
+            store.remove_file("a.rs").unwrap();
+            let dropped = restore_semantics(store, saved).unwrap();
+            let records = dropped.get("a.rs").unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(
+                dropped_semantics_record(&records[0].0, &records[0].1),
+                expected
+            );
+            assert!(store.get_node(&node.symbol).unwrap().is_none());
+        }
+    }
+
     #[test]
-    fn restore_semantics_counts_symbols_that_are_gone() {
+    fn mem_recovery_distinguishes_empty_and_absent_fields() {
+        empty_recovery_fields_stay_distinct_from_absent(&mut MemStore::new());
+    }
+
+    #[test]
+    fn sqlite_recovery_distinguishes_empty_and_absent_fields() {
+        empty_recovery_fields_stay_distinct_from_absent(&mut SqliteStore::in_memory().unwrap());
+    }
+
+    #[test]
+    fn restore_semantics_retains_fields_of_symbols_that_are_gone() {
         let mut store = MemStore::new();
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("a.rs"), "pub fn keep() {}\n").unwrap();
@@ -9751,16 +9828,31 @@ node_scheme = "reviewmarker"
         };
         let saved = vec![
             ("a.rs".to_string(), sym_of(&store, "keep"), sem.clone()),
+            ("a.rs".to_string(), SymbolId("a.rs::z".into()), sem.clone()),
             (
                 "a.rs".to_string(),
                 SymbolId("a.rs::gone".into()),
                 sem.clone(),
             ),
-            ("b.rs".to_string(), SymbolId("b.rs::x".into()), sem),
+            ("b.rs".to_string(), SymbolId("b.rs::x".into()), sem.clone()),
         ];
         let dropped = restore_semantics(&mut store, saved).unwrap();
-        assert_eq!(dropped.get("a.rs"), Some(&1), "{dropped:?}");
-        assert_eq!(dropped.get("b.rs"), Some(&1), "{dropped:?}");
+        assert_eq!(dropped.len(), 2);
+        assert_eq!(
+            dropped.get("a.rs"),
+            Some(&vec![
+                (SymbolId("a.rs::gone".into()), sem.clone()),
+                (SymbolId("a.rs::z".into()), sem.clone()),
+            ])
+        );
+        assert_eq!(
+            dropped.get("b.rs"),
+            Some(&vec![(SymbolId("b.rs::x".into()), sem.clone())])
+        );
+        assert_eq!(
+            store.node_semantics(&sym_of(&store, "keep")).unwrap(),
+            Some(sem)
+        );
     }
 
     /// A symbol whose file was removed reads back None BEFORE restore, and restore leaves it that
@@ -9785,8 +9877,10 @@ node_scheme = "reviewmarker"
             store.node_semantics(&node.symbol).unwrap().is_none(),
             "node_semantics must read None after remove_file and before restore"
         );
+        let expected = (node.symbol.clone(), snapshot[0].2.clone());
         let dropped = restore_semantics(store, snapshot).unwrap();
-        assert_eq!(dropped.get("a.rs"), Some(&1), "{dropped:?}");
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped.get("a.rs"), Some(&vec![expected]));
         assert!(
             store.node_semantics(&node.symbol).unwrap().is_none(),
             "restore must not resurrect a symbol whose file is gone"
