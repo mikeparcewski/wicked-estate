@@ -403,7 +403,7 @@ fn brl_keeps_supported_blaze_and_quoted_rule_routes() {
             "AccountRules",
             &["HighBalance", "Overdrawn"][..],
         ),
-        ("RISK.BRL", "RISK", &["Risk Check"][..]),
+        ("RISK.BRL", "RISK.BRL", &["Risk Check"][..]),
     ] {
         assert_language(&nodes, file, "fico-blaze-brl");
         let ruleset_id = Symbol::synthetic("blaze", format!("{file}::ruleset::{ruleset}")).id();
@@ -453,6 +453,44 @@ fn brl_keeps_supported_blaze_and_quoted_rule_routes() {
     assert_eq!(
         engines, expected_engines,
         "exact engine identities, not only counts"
+    );
+}
+
+#[test]
+fn uppercase_brl_keeps_released_ruleset_id_and_requirement_after_reindex_704() {
+    let fixture = Fixture::new(&[("RISK.BRL", QUOTED_BLAZE)]);
+    fixture.index();
+    // Literal emitted by the released 0.39 CLI and its writer:
+    // blaze_brl.rs file_stem strips only lowercase ".brl"; Symbol::synthetic
+    // receives "RISK.BRL::ruleset::RISK.BRL". Do not derive the oracle from
+    // the current extractor, or a changed fallback could silently lose semantics.
+    let released_id = "blaze synthetic RISK.BRL::ruleset::RISK.BRL:";
+    assert!(
+        GraphRead::all_nodes(&fixture.store())
+            .unwrap()
+            .iter()
+            .any(|n| n.kind == NodeKind::RuleSet && n.symbol.as_str() == released_id)
+    );
+    fixture.run(&[
+        "semantics",
+        released_id,
+        "--requirement",
+        "REQ-BRL-IDENTITY",
+        "--description",
+        "Keep the released rule container",
+    ]);
+    fs::write(
+        fixture.input.join("RISK.BRL"),
+        format!("// Re-index after a source edit.\n{QUOTED_BLAZE}"),
+    )
+    .unwrap();
+    let diagnostics = fixture.index();
+    assert!(!diagnostics.contains("SEMANTICS-DROPPED"), "{diagnostics}");
+    let semantics = String::from_utf8(fixture.run(&["semantics", released_id]).stdout).unwrap();
+    assert!(semantics.contains("REQ-BRL-IDENTITY"), "{semantics}");
+    assert!(
+        semantics.contains("Keep the released rule container"),
+        "{semantics}"
     );
 }
 

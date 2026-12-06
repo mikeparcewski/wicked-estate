@@ -69,11 +69,9 @@ fn byte_span(start: usize, end: usize) -> Span {
 
 fn file_stem(path: &str) -> String {
     let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    base.rsplit_once('.')
-        .filter(|(_, extension)| extension.eq_ignore_ascii_case("brl"))
-        .map(|(stem, _)| stem)
-        .unwrap_or(base)
-        .to_string()
+    // This spelling is part of the released RuleSet identity. Uppercase and
+    // mixed-case extensions stay in the name so their annotations survive.
+    base.strip_suffix(".brl").unwrap_or(base).to_string()
 }
 
 /// Heuristic regex extractor for FICO Blaze Advisor `.brl` SRL files.
@@ -247,6 +245,20 @@ impl Extractor for BlazeBrlExtractor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fallback_names_keep_released_case_and_unicode_704() {
+        for (path, expected) in [
+            ("rules/risk.brl", "risk"),
+            ("rules/RISK.BRL", "RISK.BRL"),
+            (r"rules\Risk.BrL", "Risk.BrL"),
+            ("rules/风险.brl", "风险"),
+            ("rules/风险.BRL", "风险.BRL"),
+            ("rules/风险", "风险"),
+        ] {
+            assert_eq!(file_stem(path), expected, "{path}");
+        }
+    }
 
     fn brl(text: &str) -> SourceFile {
         SourceFile {
