@@ -44,6 +44,11 @@
 //!
 //! With no keyed ancestor at all (a format without ids, such as GDST), the id is the 0.37 form,
 //! `"<file>::<ancestor tags>/<tag>::<name>"`, where same-named elements are one node (#675).
+//!
+//! A key longer than [`MAX_KEY_BYTES`] is its first [`KEY_PREFIX_BYTES`] bytes, `~` and a digest
+//! of the whole key (#685). Every descendant's key starts with its anchor's, so without the bound
+//! one long name, identifier or tag was copied into each descendant's id: an 83 KB file held
+//! about 0.8 GB while it was indexed. Keys at or under the bound are unchanged.
 
 #![cfg(feature = "xml-rules")]
 
@@ -185,6 +190,30 @@ fn content_digest(el: roxmltree::Node<'_, '_>) -> u64 {
     h
 }
 
+/// (#685) The longest key kept as spelled; see "Node identity" above.
+const MAX_KEY_BYTES: usize = 256;
+/// (#685) How much of an over-long key leads its bounded form, so the id still reads.
+const KEY_PREFIX_BYTES: usize = 64;
+
+/// (#685) `key` itself when it is at most [`MAX_KEY_BYTES`] long; otherwise its first
+/// [`KEY_PREFIX_BYTES`] bytes (cut on a char boundary), `~` and the 64-bit FNV-1a digest of the
+/// whole key, the hash [`content_digest`] uses.
+fn bounded_key(key: String) -> String {
+    if key.len() <= MAX_KEY_BYTES {
+        return key;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in key.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    let mut cut = KEY_PREFIX_BYTES;
+    while !key.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}~{h:016x}", &key[..cut])
+}
+
 /// One mapped element's provisional key in `element_ids`.
 struct Keyed<'a, 'input> {
     node: roxmltree::Node<'a, 'input>,
@@ -215,7 +244,7 @@ fn element_ids(
         source_ids
             .get(tag)
             .and_then(|s| s.read(n))
-            .map(|id| format!("{tag}#{id}"))
+            .map(|id| bounded_key(format!("{tag}#{id}")))
     };
     // A source id used twice in the file identifies neither element: both take the fallback, so
     // inserting a duplicate never hands an existing element's id to the newcomer.
@@ -268,7 +297,7 @@ fn element_ids(
                     keyed.push(Keyed {
                         node: n,
                         name,
-                        key: parts.join("/"),
+                        key: bounded_key(parts.join("/")),
                         anchored: true,
                         own: false,
                     });
@@ -282,7 +311,7 @@ fn element_ids(
                         .collect();
                     tags.reverse();
                     tags.push(tag);
-                    let key = format!("{}::{name}", tags.join("/"));
+                    let key = bounded_key(format!("{}::{name}", tags.join("/")));
                     keyed.push(Keyed {
                         node: n,
                         name,
