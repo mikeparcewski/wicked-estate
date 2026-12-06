@@ -187,11 +187,13 @@ wicked-estate watch ./my-project --db graph.db
   messaging) as just-more-languages, joined cross-domain (e.g. the RACF profile that *protects* the
   dataset a JCL step *uses* — in one query). Drift = graph diff `iac` vs `live`.
 - **Rules engine layer** — rules extracted into the same graph as code. The release binary's `index` reads:
-  - Drools DRL (`.drl`) and GDST (`.gdst`), FICO Blaze (`.brl`), Rego (`.rego`), CLIPS/Jess (`.clp`) and IBM ODM IRL (`.irl`);
+  - Drools DRL (`.drl`) and GDST (`.gdst`), FICO Blaze and IBM ODM BAL (`.brl`), Rego (`.rego`), CLIPS/Jess (`.clp`) and IBM ODM IRL (`.irl`);
   - Camunda DMN (`.dmn`), Progress Corticon (`.ers`/`.erf`/`.ecore`) and Salesforce Flow (`*.flow-meta.xml`), through the `xml-rules` feature, which is on by default;
   - AWS Config Rules and Azure Policy definitions (`.json`, recognised by their keys; any other JSON stays plain JSON).
 
   DMN nodes and Salesforce Flow decisions, outcomes and actions take their ids from the format's own ids (DMN `id`, Flow API `<name>`), and elements without one (such as Flow conditions) are keyed under the nearest element that has one ([#675](https://github.com/mikeparcewski/wicked-estate/issues/675)). A store built with `--features xml-rules` by 0.37 or earlier therefore drops its requirement annotations on those nodes once, on the first re-index, and prints `SEMANTICS-DROPPED`; re-annotate them after upgrading.
+
+  `.brl` uses Blaze when it recognizes a rule; otherwise it tries ODM BAL's bare `rule "Name"` headers with `conditions` / `actions` sections. These are heuristic structural maps, not complete language parsers: BAL keeps at most five condition lines and five action lines per block and has no synthetic RuleSet, so its rules appear as ungrouped in `rules-inventory`. Mixed Blaze/BAL files are not combined. If neither extractor finds a rule, `index` prints `RULES-PARSE` and retains the existing empty Blaze RuleSet and File node. Comments and quoted text do not introduce rule headers or override the selected format.
 
   A file a rules extractor cannot parse keeps its file node, with no rules. Excel/XLSX decision tables need the opt-in `excel-rules` feature and a sheet config through the library (`ExcelRulesExtractor`); `index` reads an `.xlsx` as a document. NodeKind::{Rule,RuleSet,Condition,Action,Fact} + EdgeKind::{Governs,Evaluates,Produces,InvokedBy}. `RulesInventory` MCP tool lists engines + calling code. `RulesBridgeResolver` connects code call sites to real RuleSet nodes.
 - **Hybrid + semantic retrieval** — graph + FTS5 core, embeddings an optional sidecar fused via RRF.

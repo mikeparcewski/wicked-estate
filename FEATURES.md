@@ -158,16 +158,28 @@ to real `RuleSet` nodes, and the `RulesInventory` MCP tool lists engines + calli
 
 | Extractor | Source | Captures |
 |-----------|--------|----------|
-| `OdmExtractor` | IBM ODM BAL/IRL text | RuleSet, Rule, Condition, Action |
+| `OdmExtractor` | IBM ODM BAL (`.brl`) / IRL (`.irl`) text | Rule, Condition, Action; IRL packages also yield RuleSet |
+| `DrlExtractor` | Drools DRL (`.drl`) | RuleSet, Rule, Condition, Action, Fact |
+| `BlazeBrlExtractor` | FICO Blaze (`.brl`) | RuleSet, Rule, Condition, Action |
+| Rego | OPA/Rego (`.rego`, tree-sitter path) | RuleSet, Rule, Condition, Action, Fact |
 | `CamundaDmnExtractor` | Camunda DMN XML (`.dmn`) | RuleSet, Rule, Condition, Action |
+| `CorticonExtractor` | Progress Corticon XML (`.ers` / `.erf` / `.ecore`) | RuleSet, Rule, Condition, Action, Fact |
 | `DroolsGdstExtractor` | Drools GDST XML (`.gdst`) | RuleSet, Condition, Action |
 | `ClipsExtractor` | CLIPS/Jess S-expressions (`.clp`) | RuleSet, Rule, Condition, Action, Fact |
 | `ExcelRulesExtractor` | Excel decision tables (`.xlsx`) | RuleSet, Rule, Condition, Action, Fact |
 | `SalesforceFlowExtractor` | Salesforce Flow XML (`.flow-meta.xml`) | RuleSet, Rule, Condition |
 | `AwsConfigRuleExtractor` / `AzurePolicyExtractor` | AWS Config / Azure Policy JSON | Rule, Condition, Action |
 
-XML/Excel extractors are feature-gated (`xml-rules` / `excel-rules`). Blocked for lack of a grammar or
-specimens: Drools DRL, OPA/Rego, Corticon, FICO Blaze.
+The release binary's `index` reads all formats above except Excel: `xml-rules` is on by default;
+Excel needs opt-in `excel-rules` and a sheet config through the library (`ExcelRulesExtractor`),
+while `index` reads `.xlsx` as a document.
+
+`.brl` uses Blaze when it recognizes a rule; otherwise it tries ODM BAL's bare `rule "Name"`
+headers with `conditions` / `actions` sections. These are heuristic structural maps, not complete
+language parsers: BAL keeps at most five condition lines and five action lines per block and has
+no synthetic RuleSet, so its rules appear as ungrouped in `rules-inventory`. Mixed Blaze/BAL files
+are not combined. If neither extractor finds a rule, `index` prints `RULES-PARSE` and retains the
+existing empty Blaze RuleSet and File node. Comments and quoted text do not introduce rule headers or override the selected format.
 
 ### Known niche gaps 🟡
 - VSAM **AIX** alternate-index modeling; ESDS/RRDS vs KSDS access-method distinction.

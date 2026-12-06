@@ -197,7 +197,8 @@ fn not_indexed_reason(ext: &str) -> &'static str {
 /// Dispatch a grammar-less (non-tree-sitter) extractor by file extension — the mainframe estate
 /// languages (JCL, HLASM, RACF security, IMS DBD/PSB, MQ MQSC) plus the heuristic rules-engine
 /// formats (Drools DRL, FICO Blaze `.brl`) and, behind the `xml-rules` feature, the XML rules
-/// formats (Camunda DMN, Progress Corticon). Returns `None` for everything else.
+/// formats (Camunda DMN, Progress Corticon). `.brl` falls back to IBM ODM BAL in `base_extraction`
+/// when Blaze finds no rules. Returns `None` for everything else.
 fn grammarless_extractor(ext: &str) -> Option<Box<dyn Extractor>> {
     match ext {
         "jcl" | "job" | "cntl" | "prc" | "proc" => Some(Box::new(JclExtractor::new())),
@@ -282,6 +283,17 @@ fn grammarless_extraction(
     text: &str,
 ) -> Option<Extraction> {
     let language = extractor.languages().into_iter().next()?;
+    Some(grammarless_extraction_as(
+        extractor, rel_path, text, language,
+    ))
+}
+
+fn grammarless_extraction_as(
+    extractor: &dyn Extractor,
+    rel_path: &str,
+    text: &str,
+    language: Language,
+) -> Extraction {
     let sf = SourceFile {
         path: rel_path.to_string(),
         language: language.clone(),
@@ -320,7 +332,7 @@ fn grammarless_extraction(
         language,
         floc,
     ));
-    Some(extraction)
+    extraction
 }
 
 /// XML rules-engine extensions, dispatched only when the `xml-rules` feature is enabled.
@@ -386,7 +398,32 @@ fn base_extraction(
     // IMS DBD/PSB data, MQ MQSC messaging): line/macro extractors dispatched by extension.
     // They map the estate into the same graph as the tree-sitter languages.
     if let Some(extractor) = grammarless_extractor(ext).or_else(|| rules_path_extractor(rel_path)) {
-        return grammarless_extraction(&*extractor, rel_path, text);
+        let extraction = grammarless_extraction(&*extractor, rel_path, text)?;
+        // Blaze and ODM BAL share .brl. Preserve a recognized Blaze file; its fallback
+        // RuleSet alone is not evidence that it recognized any rules (estate#702).
+        if ext == "brl" && !extraction.nodes.iter().any(|n| n.kind == NodeKind::Rule) {
+            let bal = grammarless_extraction_as(
+                &OdmExtractor::new(),
+                rel_path,
+                text,
+                Language::new("ibm-odm-bal"),
+            );
+            if bal.nodes.iter().any(|n| n.kind == NodeKind::Rule) {
+                return Some(bal);
+            }
+            let mut path_label: String = rel_path
+                .chars()
+                .take(128)
+                .flat_map(char::escape_debug)
+                .collect();
+            if rel_path.chars().nth(128).is_some() {
+                path_label.push_str("…");
+            }
+            eprintln!(
+                "RULES-PARSE: {path_label}: no rules extracted from .brl; unsupported or empty rule content"
+            );
+        }
+        return Some(extraction);
     }
     // AWS Config rules and Azure Policy definitions are JSON: a file whose rules extractor finds
     // its shape is a rules file; any other JSON stays on the paths below (estate#620).
