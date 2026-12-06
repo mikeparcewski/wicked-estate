@@ -436,19 +436,7 @@ mod tests {
                 text,
             })
             .expect("extraction must succeed");
-        // "<scheme> synthetic loans.dmn::" + a bounded key: 256 bytes plus the suffixes.
-        const BOUND: usize = 400;
-        let longest = got.nodes.iter().map(|n| n.symbol.0.len()).max().unwrap();
-        assert!(longest <= BOUND, "longest node id {longest} bytes");
-        let edge_bytes: usize = got
-            .local_edges
-            .iter()
-            .map(|e| e.source.0.len() + e.target.0.len())
-            .sum();
-        assert!(
-            edge_bytes <= got.local_edges.len() * 2 * BOUND,
-            "edges hold {edge_bytes} id bytes"
-        );
+        assert_bounded(&got);
         let inputs: Vec<&str> = got
             .nodes
             .iter()
@@ -463,6 +451,100 @@ mod tests {
             "a bounded id still reads: {}",
             inputs[0]
         );
+    }
+
+    /// "<scheme> synthetic loans.dmn::" + a bounded key: 256 bytes plus the suffixes.
+    const BOUND: usize = 400;
+
+    fn extract(text: String) -> wicked_estate_core::Extraction {
+        CamundaDmnExtractor::new()
+            .extract(&SourceFile {
+                path: "loans.dmn".to_string(),
+                language: Language::new("xml-rules:camunda-dmn"),
+                text,
+            })
+            .expect("extraction must succeed")
+    }
+
+    /// Every node id and every edge end is within [`BOUND`], and there are edges to check.
+    fn assert_bounded(got: &wicked_estate_core::Extraction) {
+        let longest = got.nodes.iter().map(|n| n.symbol.0.len()).max().unwrap();
+        assert!(longest <= BOUND, "longest node id {longest} bytes");
+        assert!(!got.local_edges.is_empty(), "the model has edges");
+        let longest_end = got
+            .local_edges
+            .iter()
+            .flat_map(|e| [e.source.0.len(), e.target.0.len()])
+            .max()
+            .unwrap();
+        assert!(longest_end <= BOUND, "longest edge end {longest_end} bytes");
+    }
+
+    /// The key inside a node id: what follows the file, without the closing `:`.
+    fn key_of(id: &str) -> &str {
+        id.split("loans.dmn::")
+            .nth(1)
+            .unwrap()
+            .strip_suffix(':')
+            .unwrap()
+    }
+
+    /// estate#685, each place a key is built: a table's own unique 30 KB identifier, and a
+    /// model with no identifiers at all (the 0.37 form) under a 30 KB unmapped tag and with a
+    /// 30 KB label. Every id and edge end stays bounded, and the 50 inputs stay distinct.
+    #[test]
+    fn an_own_identifier_and_an_unanchored_path_are_bounded_too_685() {
+        let long = "a".repeat(30_000);
+        let inputs: String = (0..50)
+            .map(|i| format!("<input label=\"in{i}\"/>"))
+            .collect();
+        let own = extract(model(&format!(
+            "<decision id=\"D\" name=\"dec\"><decisionTable id=\"{long}\">{inputs}\
+             </decisionTable></decision>"
+        )));
+        assert_bounded(&own);
+        let table = own.nodes.iter().find(|n| n.name == long).unwrap();
+        assert!(key_of(&table.symbol.0).starts_with("decisionTable#aaa"));
+        let wrapper = format!("w{long}");
+        let unanchored = extract(format!(
+            "<definitions name=\"Loans\"><decision name=\"dec\"><decisionTable>\
+             <{wrapper}>{inputs}</{wrapper}><input label=\"{long}\"/></decisionTable>\
+             </decision></definitions>"
+        ));
+        assert_bounded(&unanchored);
+        let ids: std::collections::HashSet<&str> = unanchored
+            .nodes
+            .iter()
+            .filter(|n| n.name.starts_with("in"))
+            .map(|n| n.symbol.0.as_str())
+            .collect();
+        assert_eq!(ids.len(), 50, "bounded unanchored ids stay distinct");
+        assert!(unanchored.nodes.iter().any(|n| n.name == long));
+    }
+
+    /// estate#685: the digest covers the whole key, so keys that share their first 64 bytes stay
+    /// apart, and a multi-byte character across byte 64 is never cut.
+    #[test]
+    fn the_digest_covers_the_whole_key_and_the_cut_keeps_characters_685() {
+        // "decisionTable#" is 14 bytes; 49 more bytes put a 2-byte 'é' across byte 64.
+        let head = format!("{}é", "t".repeat(49));
+        let table = |tail: &str| {
+            let got = ids(&model(&format!(
+                "<decision id=\"D\" name=\"dec\"><decisionTable id=\"{head}{tail}\">\
+                 <input label=\"Age\"/></decisionTable></decision>"
+            )));
+            key_of(named(&got, &format!("{head}{tail}"))[0]).to_string()
+        };
+        let a = table(&"x".repeat(300));
+        let b = table(&"y".repeat(300));
+        assert_ne!(a, b, "keys differing after byte 64 stay distinct");
+        let whole = format!("decisionTable#{head}{}", "x".repeat(300));
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in whole.bytes() {
+            h ^= u64::from(byte);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        assert_eq!(a, format!("decisionTable#{}~{h:016x}", "t".repeat(49)));
     }
 
     /// estate#685: a key at the bound keeps its spelling, so real models keep every id; one byte
