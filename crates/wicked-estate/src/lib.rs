@@ -417,7 +417,7 @@ fn base_extraction(
                 .flat_map(char::escape_debug)
                 .collect();
             if rel_path.chars().nth(128).is_some() {
-                path_label.push_str("…");
+                path_label.push('…');
             }
             eprintln!(
                 "RULES-PARSE: {path_label}: no rules extracted from .brl; unsupported or empty rule content"
