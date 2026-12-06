@@ -77,6 +77,9 @@ impl Extractor for OdmExtractor {
     }
 
     fn extract(&self, file: &SourceFile) -> Result<Extraction> {
+        if file.language == Language::new("ibm-odm-bal") {
+            return extract_bal(file);
+        }
         // Detect format by extension or content heuristic.
         // IRL files typically have `rule "Name" {` patterns; BAL files use `conditions` / `actions`.
         // IRL is read with its comments blanked, so a rule kept in a comment is not live
@@ -244,15 +247,33 @@ const MAX_ITEMS_PER_BLOCK: usize = 5;
 fn extract_bal(file: &SourceFile) -> Result<Extraction> {
     let mut nodes = Vec::new();
     let mut local_edges = Vec::new();
-    let text = &file.text;
+    let (text, comments) = crate::rules_text::blank_english_comments_with_ranges(&file.text);
+    let scan = crate::rules_text::mask_english_strings(&text);
     let lines: Vec<&str> = text.lines().collect();
+    let scan_lines: Vec<&str> = scan.lines().collect();
+    let mut offset = 0;
+    let section_ends: Vec<bool> = file
+        .text
+        .split_inclusive('\n')
+        .map(|line| {
+            let comment = comments.partition_point(|span| span.end <= offset);
+            let in_comment = comments
+                .get(comment)
+                .is_some_and(|span| span.contains(&offset));
+            offset += line.len();
+            line.trim().is_empty() && !in_comment
+        })
+        .collect();
 
     let mut i = 0usize;
     while i < lines.len() {
         let line = lines[i].trim();
 
         // Match `rule "Name"` — bare (no `{`)
-        if let Some(caps) = RE_BAL_RULE.captures(line) {
+        if let Some(caps) = RE_BAL_RULE
+            .captures(line)
+            .filter(|_| RE_BAL_RULE.is_match(scan_lines[i].trim()))
+        {
             let rule_name = caps[1].to_string();
             let rule_sym =
                 Symbol::synthetic("odm", format!("{}::rule::{}", file.path, rule_name)).id();
@@ -271,7 +292,7 @@ fn extract_bal(file: &SourceFile) -> Result<Extraction> {
             // Scan ahead for `conditions` and `actions` blocks within this rule.
             let mut j = i + 1;
             while j < lines.len() {
-                let inner = lines[j].trim();
+                let inner = scan_lines[j].trim();
 
                 // Stop at the start of the next rule
                 if RE_BAL_RULE.is_match(inner) {
@@ -284,11 +305,16 @@ fn extract_bal(file: &SourceFile) -> Result<Extraction> {
                     let mut count = 0usize;
                     while j < lines.len() && count < MAX_ITEMS_PER_BLOCK {
                         let cline = lines[j].trim();
-                        if cline.is_empty()
-                            || RE_BAL_ACTIONS.is_match(cline)
-                            || RE_BAL_RULE.is_match(cline)
+                        let cscan = scan_lines[j].trim();
+                        if section_ends[j]
+                            || RE_BAL_ACTIONS.is_match(cscan)
+                            || RE_BAL_RULE.is_match(cscan)
                         {
                             break;
+                        }
+                        if cscan.is_empty() {
+                            j += 1;
+                            continue;
                         }
                         // Each non-empty condition line → one Condition node
                         let cond_text = cline.trim_end_matches(';').trim().to_string();
@@ -330,8 +356,13 @@ fn extract_bal(file: &SourceFile) -> Result<Extraction> {
                     let mut count = 0usize;
                     while j < lines.len() && count < MAX_ITEMS_PER_BLOCK {
                         let aline = lines[j].trim();
-                        if aline.is_empty() || RE_BAL_RULE.is_match(aline) {
+                        let ascan = scan_lines[j].trim();
+                        if section_ends[j] || RE_BAL_RULE.is_match(ascan) {
                             break;
+                        }
+                        if ascan.is_empty() {
+                            j += 1;
+                            continue;
                         }
                         let action_text = aline.trim_end_matches(';').trim().to_string();
                         if !action_text.is_empty() {
@@ -445,6 +476,75 @@ mod tests {
             language: Language::new("ibm-odm-bal"),
             text: text.to_string(),
         }
+    }
+
+    #[test]
+    fn bal_keeps_live_children_after_comments_and_possessives_702() {
+        let text = r#"message = '\é
+rule "Ghost" { when { x } then { y } }
+';
+rule "Live"
+conditions
+  // threshold
+  the applicant's score is greater than 700 ; // don't match rule Legacy { }
+  /* explanation
+
+     continues */
+  the applicant's debt is less than 10 ;
+actions
+  // approval
+  set the decision to "approved" ;
+  /* keep both actions */
+  set the note to "see rule Pretend {" ;
+"#;
+        let extraction = OdmExtractor::new().extract(&bal_file(text)).unwrap();
+        let rules: Vec<_> = extraction
+            .nodes
+            .iter()
+            .filter(|n| n.kind == NodeKind::Rule)
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(rules, ["Live"]);
+        for kind in [NodeKind::Condition, NodeKind::Action] {
+            assert_eq!(
+                extraction.nodes.iter().filter(|n| n.kind == kind).count(),
+                2
+            );
+        }
+        assert!(
+            extraction
+                .nodes
+                .iter()
+                .any(|n| n.signature.as_deref() == Some("the applicant's debt is less than 10"))
+        );
+    }
+
+    #[test]
+    fn irl_escaped_unicode_does_not_unmask_rule_decoys_702() {
+        let text = r#"message = '\é
+rule "Ghost" { when { x } then { y } }
+';
+rule "Live" {
+  when { Customer c(score > 1); }
+  then { c.approve(); }
+}
+"#;
+        let extraction = OdmExtractor::new().extract(&irl_file(text)).unwrap();
+        let rules: Vec<_> = extraction
+            .nodes
+            .iter()
+            .filter(|n| n.kind == NodeKind::Rule)
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(rules, ["Live"]);
+        assert_eq!(
+            extraction
+                .nodes
+                .iter()
+                .filter(|n| n.kind == NodeKind::Action)
+                .count(),
+            1
+        );
     }
 
     /// estate#665: a rule kept in a comment is not a live rule. Only the live rule, with its

@@ -69,6 +69,8 @@ fn byte_span(start: usize, end: usize) -> Span {
 
 fn file_stem(path: &str) -> String {
     let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    // This spelling is part of the released RuleSet identity. Uppercase and
+    // mixed-case extensions stay in the name so their annotations survive.
     base.strip_suffix(".brl").unwrap_or(base).to_string()
 }
 
@@ -96,15 +98,15 @@ impl Extractor for BlazeBrlExtractor {
         // `content`: comments blanked (quoted rule names intact). `scan`: also string literals masked
         // (a `then`/`}` inside a quoted value can't split a rule). Rule names/signatures come from
         // `content`; brace matching + if/then location run on `scan`. Both length-preserving.
-        let content = crate::rules_text::blank_c_comments(&file.text);
-        let scan = crate::rules_text::mask_strings(&content);
+        let content = crate::rules_text::blank_english_comments(&file.text);
+        let scan = crate::rules_text::mask_english_strings(&content);
         let lang = Language::new(LANG);
         let mut nodes = Vec::new();
         let mut local_edges = Vec::new();
 
         // 1. ruleset/library name (or file stem) → RuleSet
         let rs_name = RE_RULESET
-            .captures(&content)
+            .captures(&scan)
             .map(|c| c[1].to_string())
             .unwrap_or_else(|| file_stem(&file.path));
         let ruleset_sym =
@@ -122,6 +124,12 @@ impl Extractor for BlazeBrlExtractor {
         // 2. rule <name> { … } → Rule + Condition (if…) + Action (then…)
         for caps in RE_RULE.captures_iter(&content) {
             let m = caps.get(0).unwrap();
+            // A quoted example is not a Blaze rule and must not veto ODM BAL fallback.
+            if scan.as_bytes().get(m.start()) != Some(&b'r')
+                || scan.as_bytes().get(m.end() - 1) != Some(&b'{')
+            {
+                continue;
+            }
             let name = caps
                 .get(1)
                 .or_else(|| caps.get(2))
@@ -237,6 +245,20 @@ impl Extractor for BlazeBrlExtractor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fallback_names_keep_released_case_and_unicode_704() {
+        for (path, expected) in [
+            ("rules/risk.brl", "risk"),
+            ("rules/RISK.BRL", "RISK.BRL"),
+            (r"rules\Risk.BrL", "Risk.BrL"),
+            ("rules/风险.brl", "风险"),
+            ("rules/风险.BRL", "风险.BRL"),
+            ("rules/风险", "风险"),
+        ] {
+            assert_eq!(file_stem(path), expected, "{path}");
+        }
+    }
 
     fn brl(text: &str) -> SourceFile {
         SourceFile {

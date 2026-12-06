@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Index IBM ODM BAL `.brl` files with the existing BAL extractor when Blaze finds no rules, instead
+  of silently recording only an empty Blaze rule set. Preserve recognized Blaze files, ignore
+  BAL headers inside comments and strings, and report `RULES-PARSE` if neither format yields a rule.
+  BAL remains a heuristic structural map with up to five condition/action lines per block and
+  ungrouped rules; README and FEATURES now describe the same supported rules formats (#702).
+
+  Existing unchanged files are re-extracted when the next release changes the binary version.
+  A same-version development binary can use `index --force` or a fresh database to observe this correction.
+
 ## [0.39.0] — 2026-12-05
 
 Minor release on the train-27 cut 28b52298, carrying 1 PR since 0.38.1: #699 (plus the docs-only #696 and #697). Minor, not
