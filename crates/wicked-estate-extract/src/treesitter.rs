@@ -8061,7 +8061,7 @@ mod tests {
         let code = r#"
             export type { T } from './types.mjs';
             export { type U, typeof V, f as g } from './mixed.mjs';
-            export { type as value } from './value.mjs';
+            export { "type" as value } from './value.mjs';
             export type { X } from './es\u0063aped-type.mjs';
             export { type Y } from './es\u0063aped-type-only-specifier.mjs';
             declare module "ambient" {
@@ -8079,6 +8079,27 @@ mod tests {
                 !metadata.contains_key("js_reexports_incomplete"),
                 "{language}"
             );
+            // The pinned TS grammar rejects these keyword-name forms. Retain their
+            // real parser errors as incomplete runtime routes, not as type-only exports.
+            for unsupported in [
+                "export { type as value } from './value.mjs';",
+                "export { type } from './value.mjs';",
+            ] {
+                let code = format!("export * from './fallback.mjs';\n{unsupported}");
+                let incomplete = extracted_reexport_metadata(path, language, &code);
+                assert_eq!(
+                    incomplete.get("js_reexports"),
+                    Some(&serde_json::json!([
+                        { "exported": "*", "imported": "*", "module": "./fallback.mjs" }
+                    ])),
+                    "{language}: {unsupported}"
+                );
+                assert_eq!(
+                    incomplete.get("js_reexports_incomplete"),
+                    Some(&serde_json::Value::Bool(true)),
+                    "a coexisting wildcard must not bypass the parser error: {language}: {unsupported}"
+                );
+            }
         }
     }
 
