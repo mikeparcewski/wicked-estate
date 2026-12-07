@@ -54,7 +54,7 @@ pub mod scip;
 pub use scip::{ScipEvidence, scip_evidence};
 
 use wicked_estate_core::{
-    Edge, EdgeKind, NodeKind, ResolutionTier, Resolver, Result, SymbolIndex, UnresolvedRef,
+    Edge, EdgeKind, Node, NodeKind, ResolutionTier, Resolver, Result, SymbolIndex, UnresolvedRef,
 };
 
 /// Resolve references to unique same-name project symbols. Confidence comes from the tier
