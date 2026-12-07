@@ -1394,3 +1394,23 @@ fn a_default_export_function_beside_a_named_route_binds_the_default_import_720()
         "f()",
     );
 }
+
+#[test]
+fn a_parenthesized_default_export_beside_a_wildcard_keeps_the_local_binding_720() {
+    // R-B round 2's repro: `(f)` is not a plain identifier, so the record cannot name the
+    // default's local. The bridge's `f` stays bound, as on main.
+    assert_default_export_binds_the_bridge(
+        "function f(){}\nexport default (f);\nexport * from './impl.mjs';\n",
+        NodeKind::Function,
+        "f()",
+    );
+}
+
+#[test]
+fn a_sequence_default_export_beside_a_wildcard_keeps_the_local_binding_720() {
+    assert_default_export_binds_the_bridge(
+        "function f(){}\nexport default (0, f);\nexport * from './impl.mjs';\n",
+        NodeKind::Function,
+        "f()",
+    );
+}
