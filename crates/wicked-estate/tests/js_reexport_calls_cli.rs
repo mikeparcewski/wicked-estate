@@ -848,6 +848,22 @@ fn assert_not_a_dependent(fixture: &Fixture, id: &str) {
     );
 }
 
+/// #720: the stored File node of `file` records an unreadable route.
+fn assert_incomplete(fixture: &Fixture, file: &str) {
+    let node = fixture
+        .store()
+        .all_nodes()
+        .unwrap()
+        .into_iter()
+        .find(|n| n.kind == NodeKind::File && n.location.file == file)
+        .unwrap();
+    assert_eq!(
+        node.metadata.get("js_reexports_incomplete"),
+        Some(&serde_json::Value::Bool(true)),
+        "{file} must be incomplete for this row"
+    );
+}
+
 /// #720: `main.js` calls `f` imported from `bridge`, which re-exports `f` from `impl` and also
 /// defines a same-named `local_kind` (a function or a class method) of its own. The local must
 /// exist, never takes the edge, and its blast radius never reports `main.run`. With `routed` the
@@ -993,7 +1009,7 @@ fn an_unreadable_route_does_not_let_a_class_method_join_the_exported_local_720()
             "lib/bridge.mjs",
             r#"class Box { f(value) { return 'method'; } }
 export function f(value) { return 'exported local'; }
-export * from './impl.mjs';
+export * from './\u0069mpl.mjs';
 "#,
         ),
         ("lib/impl.mjs", "export function g() {}\n"),
@@ -1008,6 +1024,7 @@ export * from './impl.mjs';
         };
         fixture.assert_bound("f(value)", "f", local, &[]);
         assert_not_a_dependent(&fixture, method);
+        assert_incomplete(&fixture, "lib/bridge.mjs");
     }
 }
 
@@ -1034,6 +1051,7 @@ export * from './\u0069mpl.mjs';
             "a class method of the re-exporting module took the call: {calls:?}"
         );
         assert_not_a_dependent(&fixture, method);
+        assert_incomplete(&fixture, "lib/bridge.mjs");
     }
 }
 
