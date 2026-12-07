@@ -4022,6 +4022,42 @@ fn js_straight_block(stmt: tree_sitter::Node) -> Option<usize> {
     Some(block.id())
 }
 
+/// Read a default value through bounded transparent wrappers. A sequence designates only a
+/// plain final identifier; this VALUE rule does not change assignment-target handling.
+fn default_export_value_name(mut node: tree_sitter::Node<'_>, src: &[u8]) -> Option<String> {
+    const MAX_VALUE_STEPS: usize = 64;
+    for _ in 0..MAX_VALUE_STEPS {
+        if node.has_error() || node.is_missing() {
+            return None;
+        }
+        match node.kind() {
+            "identifier" => return js_reexport_name(node, src),
+            "sequence_expression" => {
+                let mut cursor = node.walk();
+                let last = node
+                    .named_children(&mut cursor)
+                    .filter(|child| child.kind() != "comment")
+                    .last()?;
+                return (last.kind() == "identifier" && !last.has_error() && !last.is_missing())
+                    .then(|| js_reexport_name(last, src))
+                    .flatten();
+            }
+            "parenthesized_expression"
+            | "non_null_expression"
+            | "as_expression"
+            | "satisfies_expression" => {
+                let mut cursor = node.walk();
+                let next = node
+                    .named_children(&mut cursor)
+                    .find(|child| child.kind() != "comment");
+                node = next?;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// Strip `(x)` and TypeScript's `x!`, `x as T` and `x satisfies T` from a write target.
 fn js_write_target(mut n: tree_sitter::Node) -> tree_sitter::Node {
     while matches!(
@@ -6162,6 +6198,8 @@ impl TreeSitterExtractor {
         let mut import_bindings: HashMap<String, Vec<(String, Option<String>)>> = HashMap::new();
         let mut refused_imports = HashSet::new();
         let mut default_imports = std::collections::BTreeSet::new();
+        // Preserve the plain default syntax separately from `{ default as local }` aliases.
+        let mut plain_default_bindings = HashSet::new();
         let mut module_bindings: HashMap<String, std::collections::BTreeSet<usize>> =
             HashMap::new();
         // One entry per source designation, not per matched pattern or distinct name. A null
@@ -6323,7 +6361,10 @@ impl TreeSitterExtractor {
                     CaptureRole::DefaultExportType => {
                         type_only_defaults.insert((c.node.start_byte(), c.node.end_byte()));
                     }
-                    CaptureRole::DefaultExportLocal | CaptureRole::DefaultExportValue => {
+                    CaptureRole::DefaultExportValue => {
+                        default_local = default_export_value_name(c.node, src);
+                    }
+                    CaptureRole::DefaultExportLocal => {
                         let local = js_write_target(c.node);
                         if matches!(local.kind(), "identifier" | "type_identifier")
                             && !local.has_error()
@@ -6606,6 +6647,9 @@ impl TreeSitterExtractor {
                         .then(|| binding_source.and_then(|source| js_reexport_string(source, src)))
                         .flatten()
                         .filter(|module| !module.is_empty());
+                    if binding_is_default && module.is_some() {
+                        plain_default_bindings.insert(local.clone());
+                    }
                     if original.as_deref() == Some("default") {
                         if let Some(module) = &module {
                             default_imports.insert(module.clone());
@@ -7770,6 +7814,15 @@ impl TreeSitterExtractor {
                     imports.insert(key.to_string(), serde_json::Value::String(module.clone()));
                     r.hints
                         .insert("imports".to_string(), serde_json::Value::Object(imports));
+                    // This compatibility hint requires an actual unshadowed plain import call,
+                    // not a named-default specifier or a local alias that joins to an import.
+                    if local_binding.is_none()
+                        && !module_bindings.contains_key(key)
+                        && plain_default_bindings.contains(key)
+                        && file_import_aliases.get(key).map(String::as_str) == Some("default")
+                    {
+                        r.hints.insert("plain_default_import".into(), true.into());
+                    }
                 }
                 if let Some(fact) = call_facts.get(&span) {
                     let mut flow = serde_json::Map::new();

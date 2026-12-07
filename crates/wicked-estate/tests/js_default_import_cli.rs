@@ -1264,6 +1264,14 @@ fn an_observed_older_bare_default_with_recorded_hints_stays_parked_717() {
         assert_eq!(recorded.as_array().unwrap().len(), 1);
         assert_eq!(recorded[0]["raw_name"], "import-alias:pick:default");
         recorded[0]["raw_name"] = json!("pick");
+        // Explicit old-field simulation: the observed 0.39.1 record predates this hint.
+        assert_eq!(
+            recorded[0]["hints"]
+                .as_object_mut()
+                .unwrap()
+                .remove("plain_default_import"),
+            Some(json!(true))
+        );
         assert_eq!(
             recorded, old_recorded,
             "the real CLI retains the observed site and hints"
@@ -1419,5 +1427,74 @@ fn a_direct_opaque_default_preserves_the_accepted_local_fallback_717() {
         ]);
         fixture.index();
         fixture.assert_repeat_and_force(caller, retained_local, &[named_route]);
+    }
+}
+
+#[test]
+fn named_default_specifiers_and_forwarded_opaque_defaults_remain_parked_717() {
+    let caller = Caller {
+        expression: "actual()",
+        ..CALLER
+    };
+    let local = Target {
+        file: "bridge.mjs",
+        name: "actual",
+        id: "ts-javascript . . . bridge/actual().",
+    };
+    let named_route = Target {
+        file: "impl.mjs",
+        name: "actual",
+        id: "ts-javascript . . . impl/actual().",
+    };
+    for (import, entry) in [
+        ("import { default as actual } from './bridge.mjs';", None),
+        (
+            "import actual from './entry.mjs';",
+            Some("export { default } from './bridge.mjs';\n"),
+        ),
+        (
+            "import actual from './entry.mjs';",
+            Some("import forwarded from './bridge.mjs';\nexport default forwarded;\n"),
+        ),
+    ] {
+        let main_source = format!("{import}\nexport function run() {{ return actual(); }}\n");
+        let fixture = Fixture::new(&[
+            ("main.js", &main_source),
+            (
+                "bridge.mjs",
+                "function actual() { return 2; }\nexport default {};\nexport * from './impl.mjs';\n",
+            ),
+            ("impl.mjs", "export function actual() { return 1; }\n"),
+        ]);
+        if let Some(entry) = entry {
+            fixture.write("entry.mjs", entry);
+        }
+        assert_eq!(main_source.match_indices(caller.expression).count(), 1);
+        let start = main_source.find(caller.expression).unwrap();
+        // Initial index, unchanged repeat, and forced re-extraction must all refuse.
+        for force in [false, false, true] {
+            if force {
+                fixture.run(&["index", ".", "--force"]);
+            } else {
+                fixture.index();
+            }
+            fixture.assert_parked(caller, &[local, named_route]);
+            let store = fixture.store();
+            let parked = store
+                .unresolved_refs_for_name("import-alias:actual:default")
+                .unwrap();
+            assert_eq!(parked.len(), 1);
+            let parked = &parked[0];
+            assert_eq!(parked.from.as_str(), caller.id);
+            assert_eq!(parked.raw_name, "import-alias:actual:default");
+            assert_eq!(parked.kind, EdgeKind::Calls);
+            assert_eq!(parked.location.file, caller.file);
+            assert_eq!(parked.location.span.start_line, 1);
+            assert_eq!(parked.location.span.start_byte as usize, start);
+            assert_eq!(
+                parked.location.span.end_byte as usize,
+                start + caller.expression.len()
+            );
+        }
     }
 }

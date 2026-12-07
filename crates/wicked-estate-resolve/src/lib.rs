@@ -894,6 +894,56 @@ fn default_designation(owner: &Node) -> Option<DefaultDesignation<'_>> {
     designation
 }
 
+/// Retain #720's opaque-default compatibility only for the original plain import syntax.
+/// Missing syntax evidence, conflicting defaults, and malformed routes cannot authorize it.
+fn plain_opaque_default_local<'a>(owner: &Node, reference: &'a UnresolvedRef) -> Option<&'a str> {
+    if reference
+        .hints
+        .get("plain_default_import")
+        .and_then(|value| value.as_bool())
+        != Some(true)
+        || !matches!(
+            owner
+                .metadata
+                .get("default_export")
+                .and_then(|value| value.as_array())
+                .map(Vec::as_slice),
+            Some([serde_json::Value::Null])
+        )
+        || !owner
+            .metadata
+            .get("js_reexports")
+            .and_then(|value| value.as_array())
+            .is_some_and(|routes| !routes.is_empty())
+        || !owner
+            .metadata
+            .get("js_local_exports")
+            .and_then(|value| value.as_array())
+            .is_some_and(|exports| {
+                exports.iter().any(|export| {
+                    export.get("exported").and_then(|value| value.as_str()) == Some("default")
+                        && export.get("local").and_then(|value| value.as_str()) == Some("*")
+                })
+            })
+    {
+        return None;
+    }
+    let (local, original, _) = import_call(reference)?;
+    if original != "default" {
+        return None;
+    }
+    // Reuse complete route/default validation. Replacing the one opaque value is the only
+    // concession; a second default route or incomplete/malformed route still refuses.
+    let mut checked = owner.clone();
+    checked
+        .metadata
+        .insert("default_export".into(), serde_json::json!([local]));
+    match default_designation(&checked) {
+        Some(DefaultDesignation::Local(name)) if name == local => Some(local),
+        _ => None,
+    }
+}
+
 impl ImportFiles {
     fn build(index: &dyn SymbolIndex) -> Result<Self> {
         let mut paths = std::collections::HashSet::new();
@@ -1006,7 +1056,19 @@ impl ImportFiles {
                         forward = Some((imported, module));
                         None
                     }
-                    None => return Vec::new(),
+                    None => {
+                        let legacy_local = (depth == 0)
+                            .then(|| {
+                                self.files
+                                    .get(&file)
+                                    .and_then(|owner| plain_opaque_default_local(owner, r))
+                            })
+                            .flatten();
+                        match legacy_local {
+                            Some(local) => Some(local),
+                            None => return Vec::new(),
+                        }
+                    }
                 }
             } else {
                 Some(name.as_str())

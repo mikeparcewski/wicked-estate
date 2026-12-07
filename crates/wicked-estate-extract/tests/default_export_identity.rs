@@ -760,3 +760,99 @@ fn sequence_default_values_designate_only_a_plain_final_identifier_717() {
         );
     }
 }
+
+#[test]
+fn plain_default_import_hint_preserves_the_original_import_syntax_717() {
+    for language in LANGUAGES {
+        for (declaration, plain) in [
+            ("import pick from './x.js';", true),
+            ("import pick, * as ns from './x.js';", true),
+            ("import pick, { named } from './x.js';", true),
+            ("import /* local */ pick\nfrom /* module */ './x.js';", true),
+            ("import { default as pick } from './x.js';", false),
+            (
+                "import { default /* original */ as pick } from './x.js';",
+                false,
+            ),
+        ] {
+            let source = format!("{declaration}\nexport function run() {{ return pick(1); }}\n");
+            let extraction = extract(language, &source);
+            let reference = call_at(&extraction, &source, "pick(1)");
+            // Both syntaxes retain the same established identity and one-entry import context.
+            assert_eq!(
+                reference.raw_name, "import-alias:pick:default",
+                "{language}: {declaration}"
+            );
+            assert_eq!(
+                reference.hints.get("imports"),
+                Some(&json!({"pick":"./x.js"}))
+            );
+            assert_eq!(
+                reference
+                    .hints
+                    .get("plain_default_import")
+                    .and_then(Value::as_bool),
+                plain.then_some(true),
+                "{language}: {declaration}"
+            );
+        }
+    }
+}
+
+#[test]
+fn plain_default_import_hint_excludes_shadows_members_invalid_and_type_only_bindings_717() {
+    let source = "import pick from './x.js';\nimport * as ns from './namespace.js';\nfunction direct() { pick(1); }\nfunction parameter(pick) { pick(2); }\nfunction local() { function pick() {} pick(3); }\nfunction member(object) { object.pick(4); ns.pick(5); }\nfunction alias() { const indirect = pick; indirect(6); }\n";
+    for language in LANGUAGES {
+        let extraction = extract(language, source);
+        assert_eq!(
+            call_at(&extraction, source, "pick(1)")
+                .hints
+                .get("plain_default_import"),
+            Some(&json!(true))
+        );
+        for expression in [
+            "pick(2)",
+            "pick(3)",
+            "object.pick(4)",
+            "ns.pick(5)",
+            "indirect(6)",
+        ] {
+            assert!(
+                !call_at(&extraction, source, expression)
+                    .hints
+                    .contains_key("plain_default_import"),
+                "{language}: {expression} is not an unshadowed direct import call"
+            );
+        }
+        for declarations in [
+            "import pick from './x.js'; import pick from './other.js';",
+            "import pick from './x.js'; import { default as pick } from './x.js';",
+            "import pick from './x.js'; function pick() {}",
+            r"import pick from './\u0078.js';",
+        ] {
+            let source = format!("{declarations}\nfunction run() {{ pick(7); }}\n");
+            let extraction = extract(language, &source);
+            assert!(
+                !call_at(&extraction, &source, "pick(7)")
+                    .hints
+                    .contains_key("plain_default_import"),
+                "{language}: {declarations} does not establish one usable plain binding"
+            );
+        }
+    }
+    for language in ["typescript", "tsx"] {
+        for declaration in [
+            "import type pick from './x.js';",
+            "import { type default as pick } from './x.js';",
+        ] {
+            let source = format!("{declaration}\nfunction run() {{ pick(8); }}\n");
+            let extraction = extract(language, &source);
+            assert!(
+                !call_at(&extraction, &source, "pick(8)")
+                    .hints
+                    .contains_key("plain_default_import"),
+                "{language}: type-only binding must not enable compatibility fallback"
+            );
+        }
+    }
+}

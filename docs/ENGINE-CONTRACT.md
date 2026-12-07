@@ -226,6 +226,20 @@ arrow binding do not manufacture ambiguity. The resolver strictly validates the 
 local designation and explicit default-forwarding evidence before lookup. Missing, malformed,
 unsupported or conflicting evidence stays unresolved without guessing from the importer's
 local spelling. Type-only exports do not designate runtime values.
+A sequence default designates its final element only when that element itself is a plain
+identifier. Transparent outer wrappers are bounded to 64 steps; other values retain opaque
+designation evidence. This is a value rule, not a change to assignment-target parsing.
+
+One compatibility exception preserves #720's existing opaque-default behavior. A fresh Calls
+reference carries `hints.plain_default_import: true` only when the query proves an unshadowed,
+direct call through a valid plain `import f from` binding. At the initial default hop only,
+that flag, exactly one null `default_export`, an explicit `{default, "*"}` local-export record,
+and complete non-conflicting re-export metadata permit the same-named canonical local to bind.
+This retains a known W5 heuristic; it does not prove that the opaque expression's value is that
+local. The full designation validator still rejects malformed, multiple and incomplete evidence.
+Named-default specifiers (`import { default as f }`) and default-forwarding hops do not receive
+this exception. Missing syntax evidence never becomes true merely from an encoded alias.
+
 
 An explicit default request can follow `js_reexports` routes, including renamed routes and an
 imported binding forwarded as a default. A hop requesting `default` uses the explicit designation

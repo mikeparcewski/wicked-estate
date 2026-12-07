@@ -371,3 +371,17 @@ for edges) makes the result idempotent across re-runs.
 - `docs/language-coverage-matrix.md` — auto-generated matrix
 - the design notes — rules-as-data rationale
 - `docs/plan/WAVE-PLAN.md` W2.1, W6.1, W6.3 — language fan-out + extractor SDK tasks
+
+### Plain-default compatibility evidence
+
+The optional boolean `UnresolvedRef.hints.plain_default_import` distinguishes a proven plain
+default import binding from a named-default specifier after both use the same default-alias
+encoding. Built-in grammar captures emit only `true`, only for a valid unshadowed direct binding
+call. Named-default specifiers, type-only/duplicate bindings, local aliases and member calls do
+not receive it. Generic reference serialization retains the boolean; it is not a symbol ID or
+a new store column. Older/custom queries and parked references without this syntax evidence
+must not infer it from the alias string. Fresh extraction supplies it when applicable.
+
+The resolver uses the flag only for the initial-hop opaque-default compatibility described in
+ENGINE-CONTRACT.md. It does not alter ordinary named imports or authorize fallback through
+default-forwarding paths. The shared complete-designation validation remains mandatory.

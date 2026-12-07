@@ -553,3 +553,80 @@ fn module_predicate_handles_windows_and_dot_leading_bare_names_717() {
     assert!(file_matches_module("src/index.js", "src", "."));
     assert!(!file_matches_module("src/index.js", "elsewhere", "."));
 }
+
+#[test]
+fn opaque_default_compatibility_requires_plain_syntax_and_complete_evidence_717() {
+    let caller = caller("main.js");
+    let mut reference = reference(&caller, "./target.js");
+    reference
+        .hints
+        .insert("plain_default_import".into(), json!(true));
+    let local = binding("local", "pick", "target.js", NodeKind::Function, true);
+    let routed = binding("routed", "pick", "impl.js", NodeKind::Function, true);
+    let metadata = json!({
+        "default_export": [null],
+        "js_local_exports": [{"exported": "default", "local": "*"}],
+        "js_reexports": [{"exported": "*", "imported": "*", "module": "./impl.js"}]
+    });
+    let make_index = |metadata| {
+        Index(vec![
+            caller.clone(),
+            file("target.js", metadata),
+            file("impl.js", json!({})),
+            local.clone(),
+            routed.clone(),
+        ])
+    };
+    assert_target(
+        &resolve(&reference, &make_index(metadata.clone())),
+        &reference,
+        &local,
+    );
+
+    for hint in [
+        None,
+        Some(json!(false)),
+        Some(json!("true")),
+        Some(Value::Null),
+    ] {
+        let mut excluded = reference.clone();
+        excluded.hints.remove("plain_default_import");
+        if let Some(hint) = hint {
+            excluded.hints.insert("plain_default_import".into(), hint);
+        }
+        assert!(
+            resolve(&excluded, &make_index(metadata.clone())).is_empty(),
+            "only explicit plain-import syntax evidence permits compatibility"
+        );
+    }
+
+    for (key, invalid) in [
+        ("default_export", json!(null)),
+        ("default_export", json!([null, "pick"])),
+        ("default_export", json!([null, null])),
+        ("js_local_exports", json!([])),
+        (
+            "js_local_exports",
+            json!({"exported": "default", "local": "*"}),
+        ),
+        ("js_reexports", json!([])),
+        (
+            "js_reexports",
+            json!({"exported": "*", "imported": "*", "module": "./impl.js"}),
+        ),
+        ("js_reexports", json!([{"exported": "*", "imported": "*"}])),
+        (
+            "js_reexports",
+            json!([{"exported": "default", "imported": "pick", "module": "./impl.js"}]),
+        ),
+        ("js_reexports_incomplete", json!(true)),
+        ("js_reexports_incomplete", json!("false")),
+    ] {
+        let mut excluded = metadata.clone();
+        excluded[key] = invalid;
+        assert!(
+            resolve(&reference, &make_index(excluded.clone())).is_empty(),
+            "malformed, multiple, incomplete or conflicting evidence stays refused: {excluded}"
+        );
+    }
+}
