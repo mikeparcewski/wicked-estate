@@ -1,0 +1,691 @@
+// SPDX-License-Identifier: MIT
+//! #711 / PR715 R-B: exact re-export chains through the actual CLI and SQLite writer.
+//! Each test indexes source, exports real Calls edges, and queries blast-radius by exact ID.
+
+use serde_json::Value;
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use wicked_estate_core::{Edge, EdgeKind, GraphRead, NodeKind, Provenance, SymbolId};
+use wicked_estate_store::SqliteStore;
+
+const CALLER: &str = "ts-javascript . . . main/run().";
+
+#[derive(Clone, Copy)]
+struct Expected {
+    file: &'static str,
+    name: &'static str,
+    id: &'static str,
+}
+
+struct Fixture {
+    scratch: tempfile::TempDir,
+    input: PathBuf,
+    home: PathBuf,
+    db: PathBuf,
+}
+
+impl Fixture {
+    fn new(files: &[(&str, &str)]) -> Self {
+        let scratch = tempfile::tempdir().unwrap();
+        let input = scratch.path().join("input");
+        let home = scratch.path().join("home");
+        fs::create_dir(&input).unwrap();
+        for name in [
+            "tmp",
+            "config",
+            "cache",
+            "appdata",
+            "localappdata",
+            "wicked",
+        ] {
+            fs::create_dir_all(home.join(name)).unwrap();
+        }
+        let fixture = Self {
+            db: scratch.path().join("graph.db"),
+            scratch,
+            input,
+            home,
+        };
+        for (name, text) in files {
+            fixture.write(name, text);
+        }
+        fixture
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        let path = self.input.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_wicked-estate"));
+        command.env_clear();
+        for (key, value) in std::env::vars_os() {
+            if matches!(
+                key.to_string_lossy().to_ascii_uppercase().as_str(),
+                "SYSTEMROOT" | "WINDIR" | "COMSPEC" | "PATHEXT" | "SYSTEMDRIVE"
+            ) {
+                command.env(key, value);
+            }
+        }
+        if let Some(path) = std::env::var_os("PATH") {
+            command.env(
+                "PATH",
+                std::env::join_paths(std::env::split_paths(&path).filter(|p| p.is_absolute()))
+                    .expect("absolute PATH"),
+            );
+        }
+        let output = command
+            .current_dir(&self.input)
+            .args(args)
+            .arg("--db")
+            .arg(&self.db)
+            .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
+            .env("APPDATA", self.home.join("appdata"))
+            .env("LOCALAPPDATA", self.home.join("localappdata"))
+            .env("TMPDIR", self.home.join("tmp"))
+            .env("TMP", self.home.join("tmp"))
+            .env("TEMP", self.home.join("tmp"))
+            .env("XDG_CONFIG_HOME", self.home.join("config"))
+            .env("XDG_CACHE_HOME", self.home.join("cache"))
+            .env("WICKED_HOME", self.home.join("wicked"))
+            .env("GIT_CEILING_DIRECTORIES", self.scratch.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("NoDefaultCurrentDirectoryInExePath", "1")
+            .env(
+                "WICKED_ESTATE_EMIT_PROGRAM",
+                self.scratch.path().join("missing-bus-emitter"),
+            )
+            .env(
+                "WICKED_ESTATE_EMIT_DEADLETTER",
+                self.scratch.path().join("emit.ndjson"),
+            )
+            .output()
+            .expect("spawn wicked-estate");
+        assert!(
+            output.status.success(),
+            "{args:?}: status={}\nstdout={}\nstderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    }
+
+    fn index(&self) {
+        self.run(&["index", "."]);
+    }
+
+    fn store(&self) -> SqliteStore {
+        SqliteStore::open_readonly(self.db.to_str().unwrap()).expect("actual CLI-created store")
+    }
+
+    fn calls(&self) -> Vec<Edge> {
+        let output = self.run(&["export", "--edges-only", "--format", "json"]);
+        let exported: Value =
+            serde_json::from_slice(&output.stdout).expect("actual CLI edge export");
+        assert_eq!(exported["nodes"].as_array().unwrap().len(), 0);
+        let edges: Vec<Edge> = serde_json::from_value(exported["edges"].clone()).unwrap();
+        edges
+            .into_iter()
+            .filter(|edge| edge.kind == EdgeKind::Calls && edge.source.as_str() == CALLER)
+            .collect()
+    }
+
+    fn assert_target_node(&self, expected: Expected) {
+        let store = self.store();
+        let node = store
+            .get_node(&SymbolId::from(expected.id))
+            .unwrap()
+            .expect("the actual indexer emitted the expected definition");
+        assert_eq!(node.name, expected.name);
+        assert_eq!(node.kind, NodeKind::Function);
+        assert_eq!(node.location.file, expected.file);
+        let caller = store.get_node(&SymbolId::from(CALLER)).unwrap().unwrap();
+        assert_eq!(caller.name, "run");
+        assert_eq!(caller.kind, NodeKind::Function);
+        assert_eq!(caller.location.file, "main.js");
+    }
+
+    fn assert_site(&self, location: &wicked_estate_core::Location, expression: &str) {
+        let source = fs::read_to_string(self.input.join("main.js")).unwrap();
+        assert_eq!(source.match_indices(expression).count(), 1);
+        let start = source.find(expression).unwrap();
+        assert_eq!(location.file, "main.js");
+        assert_eq!(location.span.start_byte as usize, start);
+        assert_eq!(location.span.end_byte as usize, start + expression.len());
+        assert_eq!(
+            location.span.start_line as usize,
+            source[..start].bytes().filter(|b| *b == b'\n').count()
+        );
+        assert_eq!(
+            self.store().file_content("main.js").unwrap().as_deref(),
+            Some(source.as_str())
+        );
+    }
+
+    fn assert_blast(&self, expected: Expected, includes_caller: bool) {
+        self.assert_target_node(expected);
+        let output = self.run(&[
+            "blast-radius",
+            "--id",
+            expected.id,
+            "--depth",
+            "4",
+            "--json",
+        ]);
+        let blast: Value =
+            serde_json::from_slice(&output.stdout).expect("actual CLI blast-radius JSON");
+        assert_eq!(blast["target"], expected.id);
+        assert_eq!(blast["truncated_dependents"], 0);
+        let dependents = blast["dependents"].as_array().unwrap();
+        let caller_rows: Vec<_> = dependents
+            .iter()
+            .filter(|row| row["id"] == CALLER)
+            .collect();
+        if includes_caller {
+            assert_eq!(
+                caller_rows.len(),
+                1,
+                "blast-radius must include the exact main.run dependent: {blast}"
+            );
+            let row = caller_rows[0];
+            assert_eq!(row["name"], "run");
+            assert_eq!(row["kind"], "function");
+            assert_eq!(row["file"], "main.js");
+            assert_eq!(row["depth"], 1);
+            assert!(
+                row["via"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|hop| hop["kind"] == "calls" && hop["id"] == expected.id),
+                "the caller is reached through its Calls edge: {row}"
+            );
+        } else {
+            assert!(
+                caller_rows.is_empty(),
+                "a refused or stale target must not report main.run as its dependent: {blast}"
+            );
+        }
+    }
+
+    fn assert_bound(
+        &self,
+        expression: &str,
+        raw_name: &str,
+        expected: Expected,
+        wrong: &[Expected],
+    ) {
+        self.assert_target_node(expected);
+        let calls = self.calls();
+        assert_eq!(
+            calls.len(),
+            1,
+            "one exact Calls edge, without filename deduplication: {calls:?}"
+        );
+        let edge = &calls[0];
+        assert_eq!(edge.target.as_str(), expected.id);
+        assert_eq!(edge.source.as_str(), CALLER);
+        self.assert_site(edge.location.as_ref().unwrap(), expression);
+        assert_eq!(edge.provenance, Provenance::ImportMap);
+        assert_eq!(edge.resolved_by, "import-map-resolver");
+        assert_eq!(edge.confidence.get(), 0.63);
+        assert_eq!(
+            edge.metadata.get("via").and_then(|v| v.as_str()),
+            Some("import-map")
+        );
+        let parked = self.store().unresolved_refs_for_name(raw_name).unwrap();
+        assert!(
+            !parked
+                .iter()
+                .any(|r| r.kind == EdgeKind::Calls && r.from.as_str() == CALLER),
+            "a successful bind must not leave its call parked"
+        );
+        self.assert_blast(expected, true);
+        for target in wrong {
+            self.assert_blast(*target, false);
+        }
+    }
+
+    fn assert_parked(&self, expression: &str, raw_name: &str, wrong: &[Expected]) -> Vec<String> {
+        assert!(
+            self.calls().is_empty(),
+            "no global-name guess is allowed after a refused chain"
+        );
+        let rows: Vec<_> = self
+            .store()
+            .unresolved_refs_for_name(raw_name)
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.kind == EdgeKind::Calls && r.from.as_str() == CALLER)
+            .collect();
+        assert_eq!(
+            rows.len(),
+            1,
+            "the actual writer preserves one parked caller site"
+        );
+        assert!(
+            rows[0].hints.is_empty(),
+            "SQLite's real seven-column parked shape"
+        );
+        self.assert_site(&rows[0].location, expression);
+        for target in wrong {
+            self.assert_blast(*target, false);
+        }
+        rows.into_iter()
+            .map(|r| {
+                serde_json::to_string(&(
+                    r.from,
+                    r.raw_name,
+                    r.kind,
+                    r.location.file,
+                    r.location.span.start_line,
+                    r.location.span.start_byte,
+                    r.location.span.end_byte,
+                ))
+                .unwrap()
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn named_export_from_keeps_exact_cli_call_and_blast_semantics_711() {
+    let fixture = Fixture::new(&[
+        (
+            "main.js",
+            "import { f } from './barrel.mjs';\nexport function run(value) { const out = f(value); return out; }\n",
+        ),
+        ("barrel.mjs", "export { f } from './impl.mjs';\n"),
+        ("impl.mjs", "export function f(value) { return value; }\n"),
+    ]);
+    fixture.index();
+    let expected = Expected {
+        file: "impl.mjs",
+        name: "f",
+        id: "ts-javascript . . . impl/f().",
+    };
+    fixture.assert_bound("f(value)", "f", expected, &[]);
+    fixture.index();
+    fixture.assert_bound("f(value)", "f", expected, &[]);
+    let caller_digest = fixture.store().file_digest("main.js").unwrap();
+    let caller_refs = fixture.store().file_call_refs("main.js").unwrap();
+    fixture.write(
+        "impl.mjs",
+        "export function f(value) { return value + 7; }\n",
+    );
+    fixture.index();
+    let expected = Expected {
+        file: "impl.mjs",
+        name: "f",
+        id: "ts-javascript . . . impl/f().",
+    };
+    fixture.assert_bound("f(value)", "f", expected, &[]);
+    assert_eq!(
+        fixture.store().file_digest("main.js").unwrap(),
+        caller_digest
+    );
+    assert_eq!(
+        fixture.store().file_call_refs("main.js").unwrap(),
+        caller_refs
+    );
+    assert_eq!(
+        fixture.store().file_content("impl.mjs").unwrap().as_deref(),
+        Some("export function f(value) { return value + 7; }\n")
+    );
+    fixture.index();
+    fixture.assert_bound("f(value)", "f", expected, &[]);
+    fixture.run(&["index", ".", "--force"]);
+    fixture.assert_bound("f(value)", "f", expected, &[]);
+}
+
+#[test]
+fn wildcard_export_keeps_exact_cli_call_and_blast_semantics_711() {
+    let fixture = Fixture::new(&[
+        (
+            "main.js",
+            "import { f } from './barrel.mjs';\nexport function run(value) { const out = f(value); return out; }\n",
+        ),
+        ("barrel.mjs", "export * from './impl.mjs';\n"),
+        ("impl.mjs", "export function f(value) { return value; }\n"),
+    ]);
+    fixture.index();
+    let expected = Expected {
+        file: "impl.mjs",
+        name: "f",
+        id: "ts-javascript . . . impl/f().",
+    };
+    fixture.assert_bound("f(value)", "f", expected, &[]);
+    fixture.index();
+    fixture.assert_bound("f(value)", "f", expected, &[]);
+}
+
+#[test]
+fn renamed_export_keeps_exact_cli_call_and_blast_semantics_711() {
+    let fixture = Fixture::new(&[
+        (
+            "main.js",
+            "import { g } from './barrel.mjs';\nexport function run(value) { const out = g(value); return out; }\n",
+        ),
+        ("barrel.mjs", "export { f as g } from './impl.mjs';\n"),
+        ("impl.mjs", "export function f(value) { return value; }\n"),
+        (
+            "replacement.mjs",
+            "export function h(value) { return value + 1; }\n",
+        ),
+    ]);
+    fixture.index();
+    let expected = Expected {
+        file: "impl.mjs",
+        name: "f",
+        id: "ts-javascript . . . impl/f().",
+    };
+    fixture.assert_bound("g(value)", "g", expected, &[]);
+    fixture.index();
+    fixture.assert_bound("g(value)", "g", expected, &[]);
+    let caller_digest = fixture.store().file_digest("main.js").unwrap();
+    let caller_refs = fixture.store().file_call_refs("main.js").unwrap();
+    fixture.write(
+        "barrel.mjs",
+        "export { h as g } from './replacement.mjs';\n",
+    );
+    fixture.index();
+    let expected = Expected {
+        file: "replacement.mjs",
+        name: "h",
+        id: "ts-javascript . . . replacement/h().",
+    };
+    fixture.assert_bound(
+        "g(value)",
+        "g",
+        expected,
+        &[Expected {
+            file: "impl.mjs",
+            name: "f",
+            id: "ts-javascript . . . impl/f().",
+        }],
+    );
+    assert_eq!(
+        fixture.store().file_digest("main.js").unwrap(),
+        caller_digest
+    );
+    assert_eq!(
+        fixture.store().file_call_refs("main.js").unwrap(),
+        caller_refs
+    );
+    assert_eq!(
+        fixture
+            .store()
+            .file_content("barrel.mjs")
+            .unwrap()
+            .as_deref(),
+        Some("export { h as g } from './replacement.mjs';\n")
+    );
+    fixture.index();
+    fixture.assert_bound(
+        "g(value)",
+        "g",
+        expected,
+        &[Expected {
+            file: "impl.mjs",
+            name: "f",
+            id: "ts-javascript . . . impl/f().",
+        }],
+    );
+    fixture.run(&["index", ".", "--force"]);
+    fixture.assert_bound(
+        "g(value)",
+        "g",
+        expected,
+        &[Expected {
+            file: "impl.mjs",
+            name: "f",
+            id: "ts-javascript . . . impl/f().",
+        }],
+    );
+}
+
+#[test]
+fn chain_with_homonyms_keeps_exact_cli_call_and_blast_semantics_711() {
+    let fixture = Fixture::new(&[
+        (
+            "main.js",
+            "import { g } from './barrel.mjs';\nexport function run(value) { const out = g(value); return out; }\n",
+        ),
+        ("barrel.mjs", "export { g } from './inner.mjs';\n"),
+        ("inner.mjs", "export { f as g } from './deep/impl.mjs';\n"),
+        (
+            "deep/impl.mjs",
+            "export function f(value) { return value; }\n",
+        ),
+        (
+            "other.js",
+            "export function g(value) { return value + 2; }\n",
+        ),
+        (
+            "otherimpl.js",
+            "export function f(value) { return value + 3; }\n",
+        ),
+    ]);
+    fixture.index();
+    let expected = Expected {
+        file: "deep/impl.mjs",
+        name: "f",
+        id: "ts-javascript . . . deep/impl/f().",
+    };
+    fixture.assert_bound(
+        "g(value)",
+        "g",
+        expected,
+        &[
+            Expected {
+                file: "other.js",
+                name: "g",
+                id: "ts-javascript . . . other/g().",
+            },
+            Expected {
+                file: "otherimpl.js",
+                name: "f",
+                id: "ts-javascript . . . otherimpl/f().",
+            },
+        ],
+    );
+    fixture.index();
+    fixture.assert_bound(
+        "g(value)",
+        "g",
+        expected,
+        &[
+            Expected {
+                file: "other.js",
+                name: "g",
+                id: "ts-javascript . . . other/g().",
+            },
+            Expected {
+                file: "otherimpl.js",
+                name: "f",
+                id: "ts-javascript . . . otherimpl/f().",
+            },
+        ],
+    );
+}
+
+#[test]
+fn cyclic_barrels_keeps_exact_cli_call_and_blast_semantics_711() {
+    let fixture = Fixture::new(&[
+        (
+            "main.js",
+            "import { f } from './barrel.mjs';\nexport function run(value) { const out = f(value); return out; }\n",
+        ),
+        ("barrel.mjs", "export * from './inner.mjs';\n"),
+        ("inner.mjs", "export * from './barrel.mjs';\n"),
+        ("other.js", "export function f(value) { return value; }\n"),
+    ]);
+    fixture.index();
+    let original = fixture.assert_parked(
+        "f(value)",
+        "f",
+        &[Expected {
+            file: "other.js",
+            name: "f",
+            id: "ts-javascript . . . other/f().",
+        }],
+    );
+    fixture.index();
+    assert_eq!(
+        fixture.assert_parked(
+            "f(value)",
+            "f",
+            &[Expected {
+                file: "other.js",
+                name: "f",
+                id: "ts-javascript . . . other/f()."
+            }]
+        ),
+        original
+    );
+    fixture.run(&["index", ".", "--force"]);
+    assert_eq!(
+        fixture.assert_parked(
+            "f(value)",
+            "f",
+            &[Expected {
+                file: "other.js",
+                name: "f",
+                id: "ts-javascript . . . other/f()."
+            }]
+        ),
+        original
+    );
+}
+
+#[test]
+fn missing_export_keeps_exact_cli_call_and_blast_semantics_711() {
+    let fixture = Fixture::new(&[
+        (
+            "main.js",
+            "import { f } from './barrel.mjs';\nexport function run(value) { const out = f(value); return out; }\n",
+        ),
+        ("barrel.mjs", "export { different } from './impl.mjs';\n"),
+        (
+            "impl.mjs",
+            "export function f(value) { return value; }\nexport function different(value) { return value + 1; }\n",
+        ),
+    ]);
+    fixture.index();
+    let original = fixture.assert_parked(
+        "f(value)",
+        "f",
+        &[Expected {
+            file: "impl.mjs",
+            name: "f",
+            id: "ts-javascript . . . impl/f().",
+        }],
+    );
+    fixture.index();
+    assert_eq!(
+        fixture.assert_parked(
+            "f(value)",
+            "f",
+            &[Expected {
+                file: "impl.mjs",
+                name: "f",
+                id: "ts-javascript . . . impl/f()."
+            }]
+        ),
+        original
+    );
+    fixture.run(&["index", ".", "--force"]);
+    assert_eq!(
+        fixture.assert_parked(
+            "f(value)",
+            "f",
+            &[Expected {
+                file: "impl.mjs",
+                name: "f",
+                id: "ts-javascript . . . impl/f()."
+            }]
+        ),
+        original
+    );
+}
+
+#[test]
+fn ambiguous_wildcards_keeps_exact_cli_call_and_blast_semantics_711() {
+    let fixture = Fixture::new(&[
+        (
+            "main.js",
+            "import { f } from './barrel.mjs';\nexport function run(value) { const out = f(value); return out; }\n",
+        ),
+        (
+            "barrel.mjs",
+            "export * from './left.mjs';\nexport * from './right.mjs';\n",
+        ),
+        ("left.mjs", "export function f(value) { return value; }\n"),
+        (
+            "right.mjs",
+            "export function f(value) { return value + 1; }\n",
+        ),
+    ]);
+    fixture.index();
+    let original = fixture.assert_parked(
+        "f(value)",
+        "f",
+        &[
+            Expected {
+                file: "left.mjs",
+                name: "f",
+                id: "ts-javascript . . . left/f().",
+            },
+            Expected {
+                file: "right.mjs",
+                name: "f",
+                id: "ts-javascript . . . right/f().",
+            },
+        ],
+    );
+    fixture.index();
+    assert_eq!(
+        fixture.assert_parked(
+            "f(value)",
+            "f",
+            &[
+                Expected {
+                    file: "left.mjs",
+                    name: "f",
+                    id: "ts-javascript . . . left/f()."
+                },
+                Expected {
+                    file: "right.mjs",
+                    name: "f",
+                    id: "ts-javascript . . . right/f()."
+                }
+            ]
+        ),
+        original
+    );
+    fixture.run(&["index", ".", "--force"]);
+    assert_eq!(
+        fixture.assert_parked(
+            "f(value)",
+            "f",
+            &[
+                Expected {
+                    file: "left.mjs",
+                    name: "f",
+                    id: "ts-javascript . . . left/f()."
+                },
+                Expected {
+                    file: "right.mjs",
+                    name: "f",
+                    id: "ts-javascript . . . right/f()."
+                }
+            ]
+        ),
+        original
+    );
+}
