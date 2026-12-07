@@ -537,7 +537,7 @@ fn deleted_protected_representative_id_is_not_reused_by_unprotected_survivor_707
             .filter(|node| node.kind == NodeKind::Function && node.name == "approvalLimit")
             .map(|node| node.symbol)
             .collect();
-        assert_eq!(definitions, [survivor.clone()]);
+        assert_eq!(definitions.as_slice(), std::slice::from_ref(&survivor));
         assert!(store.node_semantics(&bare).unwrap().is_none());
         assert!(
             store
