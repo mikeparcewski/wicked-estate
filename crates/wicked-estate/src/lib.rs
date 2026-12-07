@@ -3041,11 +3041,8 @@ fn index_path_inner(
                             .and_then(|e| e.to_str())
                             .unwrap_or("")
                             .to_ascii_lowercase();
-                        if let Some(extraction) = base_extraction(&fw.rel, &ext, text, &ext_map) {
-                            extractions.push((fw.rel.clone(), extraction, String::new()));
-                        } else {
-                            return None;
-                        }
+                        let extraction = base_extraction(&fw.rel, &ext, text, &ext_map)?;
+                        extractions.push((fw.rel.clone(), extraction, String::new()));
                     }
                     if let Some(key) = families.key(ordered[start]) {
                         let members = &families.groups()[key];
