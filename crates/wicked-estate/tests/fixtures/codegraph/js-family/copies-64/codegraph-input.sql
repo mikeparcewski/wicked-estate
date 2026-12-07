@@ -12,6 +12,126 @@ CREATE TABLE edges (
     FOREIGN KEY (source) REFERENCES nodes(id) ON DELETE CASCADE,
     FOREIGN KEY (target) REFERENCES nodes(id) ON DELETE CASCADE
 );
+CREATE TABLE files (
+    path TEXT PRIMARY KEY,
+    content_hash TEXT NOT NULL,
+    language TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    modified_at INTEGER NOT NULL,
+    indexed_at INTEGER NOT NULL,
+    node_count INTEGER DEFAULT 0,
+    errors TEXT, -- JSON array
+    generated INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE nodes (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    qualified_name TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    language TEXT NOT NULL,
+    start_line INTEGER NOT NULL,
+    end_line INTEGER NOT NULL,
+    start_column INTEGER NOT NULL,
+    end_column INTEGER NOT NULL,
+    docstring TEXT,
+    signature TEXT,
+    visibility TEXT,
+    is_exported INTEGER DEFAULT 0,
+    is_async INTEGER DEFAULT 0,
+    is_static INTEGER DEFAULT 0,
+    is_abstract INTEGER DEFAULT 0,
+    decorators TEXT, -- JSON array
+    type_parameters TEXT, -- JSON array
+    return_type TEXT, -- normalized return/result type name (e.g. C++ method return, for receiver-type inference)
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE unresolved_refs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    from_node_id TEXT NOT NULL,
+    reference_name TEXT NOT NULL,
+    reference_kind TEXT NOT NULL,
+    line INTEGER NOT NULL,
+    col INTEGER NOT NULL,
+    candidates TEXT, -- JSON array
+    file_path TEXT NOT NULL DEFAULT '',
+    language TEXT NOT NULL DEFAULT 'unknown',
+    status TEXT NOT NULL DEFAULT 'pending',
+    name_tail TEXT NOT NULL DEFAULT '',
+    FOREIGN KEY (from_node_id) REFERENCES nodes(id) ON DELETE CASCADE
+);
+INSERT INTO "files" VALUES('src/js/main.js','108e3a236bdfafac703294fa9789660688d218bd6433dc0651ee1529ec8895cb','javascript',105,1795619162543.3335,1795619179954,2,NULL,0);
+INSERT INTO "files" VALUES('src/js/sum.js','133f90564c391791f585bf82d3c1d61c3dc6356c633a7c44a8f39bf5654345c7','javascript',5888,1795619162550.4722,1795619179954,65,NULL,0);
+INSERT INTO "files" VALUES('src/js/sum.cjs','368b4edab62fcadb8e167c6dfd6ef852ebb2bd8d887759de6fdc7e202b955a5e','javascript',92,1795619162550.4722,1795619179954,2,NULL,0);
+INSERT INTO "nodes" VALUES('file:src/js/main.js','file','main.js','src/js/main.js','src/js/main.js','javascript',1,8,0,0,NULL,NULL,NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('function:92a69299d8ea63e456f0b538dc6b19f8','function','run','run','src/js/main.js','javascript',3,5,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('file:src/js/sum.js','file','sum.js','src/js/sum.js','src/js/sum.js','javascript',1,320,0,0,NULL,NULL,NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('function:abca4f679782194f5335e769ff3b22de','function','total','total','src/js/sum.js','javascript',1,3,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('file:src/js/sum.cjs','file','sum.cjs','src/js/sum.cjs','src/js/sum.cjs','javascript',1,6,0,0,NULL,NULL,NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-cjs','function','total','total','src/js/sum.cjs','javascript',1,3,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-2','function','total','total','src/js/sum.js','javascript',6,8,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-3','function','total','total','src/js/sum.js','javascript',11,13,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-4','function','total','total','src/js/sum.js','javascript',16,18,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-5','function','total','total','src/js/sum.js','javascript',21,23,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-6','function','total','total','src/js/sum.js','javascript',26,28,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-7','function','total','total','src/js/sum.js','javascript',31,33,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-8','function','total','total','src/js/sum.js','javascript',36,38,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-9','function','total','total','src/js/sum.js','javascript',41,43,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-10','function','total','total','src/js/sum.js','javascript',46,48,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-11','function','total','total','src/js/sum.js','javascript',51,53,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-12','function','total','total','src/js/sum.js','javascript',56,58,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-13','function','total','total','src/js/sum.js','javascript',61,63,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-14','function','total','total','src/js/sum.js','javascript',66,68,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-15','function','total','total','src/js/sum.js','javascript',71,73,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-16','function','total','total','src/js/sum.js','javascript',76,78,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-17','function','total','total','src/js/sum.js','javascript',81,83,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-18','function','total','total','src/js/sum.js','javascript',86,88,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-19','function','total','total','src/js/sum.js','javascript',91,93,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-20','function','total','total','src/js/sum.js','javascript',96,98,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-21','function','total','total','src/js/sum.js','javascript',101,103,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-22','function','total','total','src/js/sum.js','javascript',106,108,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-23','function','total','total','src/js/sum.js','javascript',111,113,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-24','function','total','total','src/js/sum.js','javascript',116,118,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-25','function','total','total','src/js/sum.js','javascript',121,123,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-26','function','total','total','src/js/sum.js','javascript',126,128,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-27','function','total','total','src/js/sum.js','javascript',131,133,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-28','function','total','total','src/js/sum.js','javascript',136,138,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-29','function','total','total','src/js/sum.js','javascript',141,143,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-30','function','total','total','src/js/sum.js','javascript',146,148,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-31','function','total','total','src/js/sum.js','javascript',151,153,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-32','function','total','total','src/js/sum.js','javascript',156,158,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-33','function','total','total','src/js/sum.js','javascript',161,163,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-34','function','total','total','src/js/sum.js','javascript',166,168,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-35','function','total','total','src/js/sum.js','javascript',171,173,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-36','function','total','total','src/js/sum.js','javascript',176,178,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-37','function','total','total','src/js/sum.js','javascript',181,183,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-38','function','total','total','src/js/sum.js','javascript',186,188,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-39','function','total','total','src/js/sum.js','javascript',191,193,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-40','function','total','total','src/js/sum.js','javascript',196,198,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-41','function','total','total','src/js/sum.js','javascript',201,203,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-42','function','total','total','src/js/sum.js','javascript',206,208,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-43','function','total','total','src/js/sum.js','javascript',211,213,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-44','function','total','total','src/js/sum.js','javascript',216,218,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-45','function','total','total','src/js/sum.js','javascript',221,223,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-46','function','total','total','src/js/sum.js','javascript',226,228,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-47','function','total','total','src/js/sum.js','javascript',231,233,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-48','function','total','total','src/js/sum.js','javascript',236,238,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-49','function','total','total','src/js/sum.js','javascript',241,243,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-50','function','total','total','src/js/sum.js','javascript',246,248,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-51','function','total','total','src/js/sum.js','javascript',251,253,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-52','function','total','total','src/js/sum.js','javascript',256,258,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-53','function','total','total','src/js/sum.js','javascript',261,263,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-54','function','total','total','src/js/sum.js','javascript',266,268,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-55','function','total','total','src/js/sum.js','javascript',271,273,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-56','function','total','total','src/js/sum.js','javascript',276,278,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-57','function','total','total','src/js/sum.js','javascript',281,283,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-58','function','total','total','src/js/sum.js','javascript',286,288,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-59','function','total','total','src/js/sum.js','javascript',291,293,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-60','function','total','total','src/js/sum.js','javascript',296,298,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-61','function','total','total','src/js/sum.js','javascript',301,303,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-62','function','total','total','src/js/sum.js','javascript',306,308,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-63','function','total','total','src/js/sum.js','javascript',311,313,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('fixture:js-total-copy-64','function','total','total','src/js/sum.js','javascript',316,318,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
 INSERT INTO "edges" VALUES(35,'file:src/js/main.js','function:92a69299d8ea63e456f0b538dc6b19f8','contains',NULL,NULL,NULL,NULL);
 INSERT INTO "edges" VALUES(36,'file:src/js/sum.js','function:abca4f679782194f5335e769ff3b22de','contains',NULL,NULL,NULL,NULL);
 INSERT INTO "edges" VALUES(106,'file:src/js/main.js','file:src/js/sum.js','imports','{"confidence":0.9,"resolvedBy":"import","refName":"./sum"}',1,18,NULL);
@@ -146,126 +266,6 @@ INSERT INTO "edges" VALUES(298,'file:src/js/sum.js','fixture:js-total-copy-63','
 INSERT INTO "edges" VALUES(299,'file:src/js/sum.js','fixture:js-total-copy-63','references','{"confidence":0.95,"resolvedBy":"function-ref","refName":"total","refKind":"function_ref","fnRef":true}',315,19,NULL);
 INSERT INTO "edges" VALUES(300,'file:src/js/sum.js','fixture:js-total-copy-64','contains',NULL,NULL,NULL,NULL);
 INSERT INTO "edges" VALUES(301,'file:src/js/sum.js','fixture:js-total-copy-64','references','{"confidence":0.95,"resolvedBy":"function-ref","refName":"total","refKind":"function_ref","fnRef":true}',320,19,NULL);
-CREATE TABLE files (
-    path TEXT PRIMARY KEY,
-    content_hash TEXT NOT NULL,
-    language TEXT NOT NULL,
-    size INTEGER NOT NULL,
-    modified_at INTEGER NOT NULL,
-    indexed_at INTEGER NOT NULL,
-    node_count INTEGER DEFAULT 0,
-    errors TEXT, -- JSON array
-    generated INTEGER NOT NULL DEFAULT 0
-);
-INSERT INTO "files" VALUES('src/js/main.js','108e3a236bdfafac703294fa9789660688d218bd6433dc0651ee1529ec8895cb','javascript',105,1795619162543.3335,1795619179954,2,NULL,0);
-INSERT INTO "files" VALUES('src/js/sum.js','133f90564c391791f585bf82d3c1d61c3dc6356c633a7c44a8f39bf5654345c7','javascript',5888,1795619162550.4722,1795619179954,65,NULL,0);
-INSERT INTO "files" VALUES('src/js/sum.cjs','368b4edab62fcadb8e167c6dfd6ef852ebb2bd8d887759de6fdc7e202b955a5e','javascript',92,1795619162550.4722,1795619179954,2,NULL,0);
-CREATE TABLE nodes (
-    id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,
-    name TEXT NOT NULL,
-    qualified_name TEXT NOT NULL,
-    file_path TEXT NOT NULL,
-    language TEXT NOT NULL,
-    start_line INTEGER NOT NULL,
-    end_line INTEGER NOT NULL,
-    start_column INTEGER NOT NULL,
-    end_column INTEGER NOT NULL,
-    docstring TEXT,
-    signature TEXT,
-    visibility TEXT,
-    is_exported INTEGER DEFAULT 0,
-    is_async INTEGER DEFAULT 0,
-    is_static INTEGER DEFAULT 0,
-    is_abstract INTEGER DEFAULT 0,
-    decorators TEXT, -- JSON array
-    type_parameters TEXT, -- JSON array
-    return_type TEXT, -- normalized return/result type name (e.g. C++ method return, for receiver-type inference)
-    updated_at INTEGER NOT NULL
-);
-INSERT INTO "nodes" VALUES('file:src/js/main.js','file','main.js','src/js/main.js','src/js/main.js','javascript',1,8,0,0,NULL,NULL,NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('function:92a69299d8ea63e456f0b538dc6b19f8','function','run','run','src/js/main.js','javascript',3,5,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('file:src/js/sum.js','file','sum.js','src/js/sum.js','src/js/sum.js','javascript',1,320,0,0,NULL,NULL,NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('function:abca4f679782194f5335e769ff3b22de','function','total','total','src/js/sum.js','javascript',1,3,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('file:src/js/sum.cjs','file','sum.cjs','src/js/sum.cjs','src/js/sum.cjs','javascript',1,6,0,0,NULL,NULL,NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-cjs','function','total','total','src/js/sum.cjs','javascript',1,3,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-2','function','total','total','src/js/sum.js','javascript',6,8,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-3','function','total','total','src/js/sum.js','javascript',11,13,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-4','function','total','total','src/js/sum.js','javascript',16,18,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-5','function','total','total','src/js/sum.js','javascript',21,23,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-6','function','total','total','src/js/sum.js','javascript',26,28,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-7','function','total','total','src/js/sum.js','javascript',31,33,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-8','function','total','total','src/js/sum.js','javascript',36,38,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-9','function','total','total','src/js/sum.js','javascript',41,43,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-10','function','total','total','src/js/sum.js','javascript',46,48,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-11','function','total','total','src/js/sum.js','javascript',51,53,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-12','function','total','total','src/js/sum.js','javascript',56,58,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-13','function','total','total','src/js/sum.js','javascript',61,63,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-14','function','total','total','src/js/sum.js','javascript',66,68,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-15','function','total','total','src/js/sum.js','javascript',71,73,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-16','function','total','total','src/js/sum.js','javascript',76,78,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-17','function','total','total','src/js/sum.js','javascript',81,83,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-18','function','total','total','src/js/sum.js','javascript',86,88,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-19','function','total','total','src/js/sum.js','javascript',91,93,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-20','function','total','total','src/js/sum.js','javascript',96,98,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-21','function','total','total','src/js/sum.js','javascript',101,103,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-22','function','total','total','src/js/sum.js','javascript',106,108,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-23','function','total','total','src/js/sum.js','javascript',111,113,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-24','function','total','total','src/js/sum.js','javascript',116,118,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-25','function','total','total','src/js/sum.js','javascript',121,123,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-26','function','total','total','src/js/sum.js','javascript',126,128,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-27','function','total','total','src/js/sum.js','javascript',131,133,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-28','function','total','total','src/js/sum.js','javascript',136,138,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-29','function','total','total','src/js/sum.js','javascript',141,143,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-30','function','total','total','src/js/sum.js','javascript',146,148,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-31','function','total','total','src/js/sum.js','javascript',151,153,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-32','function','total','total','src/js/sum.js','javascript',156,158,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-33','function','total','total','src/js/sum.js','javascript',161,163,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-34','function','total','total','src/js/sum.js','javascript',166,168,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-35','function','total','total','src/js/sum.js','javascript',171,173,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-36','function','total','total','src/js/sum.js','javascript',176,178,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-37','function','total','total','src/js/sum.js','javascript',181,183,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-38','function','total','total','src/js/sum.js','javascript',186,188,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-39','function','total','total','src/js/sum.js','javascript',191,193,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-40','function','total','total','src/js/sum.js','javascript',196,198,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-41','function','total','total','src/js/sum.js','javascript',201,203,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-42','function','total','total','src/js/sum.js','javascript',206,208,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-43','function','total','total','src/js/sum.js','javascript',211,213,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-44','function','total','total','src/js/sum.js','javascript',216,218,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-45','function','total','total','src/js/sum.js','javascript',221,223,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-46','function','total','total','src/js/sum.js','javascript',226,228,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-47','function','total','total','src/js/sum.js','javascript',231,233,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-48','function','total','total','src/js/sum.js','javascript',236,238,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-49','function','total','total','src/js/sum.js','javascript',241,243,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-50','function','total','total','src/js/sum.js','javascript',246,248,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-51','function','total','total','src/js/sum.js','javascript',251,253,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-52','function','total','total','src/js/sum.js','javascript',256,258,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-53','function','total','total','src/js/sum.js','javascript',261,263,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-54','function','total','total','src/js/sum.js','javascript',266,268,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-55','function','total','total','src/js/sum.js','javascript',271,273,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-56','function','total','total','src/js/sum.js','javascript',276,278,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-57','function','total','total','src/js/sum.js','javascript',281,283,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-58','function','total','total','src/js/sum.js','javascript',286,288,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-59','function','total','total','src/js/sum.js','javascript',291,293,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-60','function','total','total','src/js/sum.js','javascript',296,298,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-61','function','total','total','src/js/sum.js','javascript',301,303,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-62','function','total','total','src/js/sum.js','javascript',306,308,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-63','function','total','total','src/js/sum.js','javascript',311,313,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('fixture:js-total-copy-64','function','total','total','src/js/sum.js','javascript',316,318,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-CREATE TABLE unresolved_refs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    from_node_id TEXT NOT NULL,
-    reference_name TEXT NOT NULL,
-    reference_kind TEXT NOT NULL,
-    line INTEGER NOT NULL,
-    col INTEGER NOT NULL,
-    candidates TEXT, -- JSON array
-    file_path TEXT NOT NULL DEFAULT '',
-    language TEXT NOT NULL DEFAULT 'unknown',
-    status TEXT NOT NULL DEFAULT 'pending',
-    name_tail TEXT NOT NULL DEFAULT '',
-    FOREIGN KEY (from_node_id) REFERENCES nodes(id) ON DELETE CASCADE
-);
 INSERT INTO "unresolved_refs" VALUES(19,'file:src/js/main.js','require','calls',1,18,NULL,'src/js/main.js','javascript','failed','require');
 INSERT INTO "unresolved_refs" VALUES(23,'function:abca4f679782194f5335e769ff3b22de','xs.reduce','calls',2,9,NULL,'src/js/sum.js','javascript','failed','reduce');
 INSERT INTO "unresolved_refs" VALUES(56,'fixture:js-total-cjs','xs.reduce','calls',2,9,NULL,'src/js/sum.cjs','javascript','failed','reduce');
