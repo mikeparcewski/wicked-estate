@@ -895,17 +895,26 @@ impl ImportFiles {
             let exports = owner
                 .and_then(|o| o.metadata.get("js_local_exports"))
                 .and_then(|v| v.as_array());
-            if routes.is_some_and(|routes| {
-                routes
-                    .iter()
-                    .any(|route| route["exported"].as_str() == Some(name.as_str()))
-            }) {
+            // A default export of the local `N` counts as an own export of `N`: a default import
+            // of the module looks it up by that name. It is a separate export from a named route
+            // for `N`, so that route does not displace it.
+            let default_local = exports.is_some_and(|exports| {
+                exports.iter().any(|e| {
+                    e["exported"].as_str() == Some("default")
+                        && e["local"].as_str() == Some(name.as_str())
+                })
+            });
+            if !default_local
+                && routes.is_some_and(|routes| {
+                    routes
+                        .iter()
+                        .any(|route| route["exported"].as_str() == Some(name.as_str()))
+                })
+            {
                 // `export { f } from` beside an exported local `f` is a duplicate export, so a
                 // local `f` here is never the module's `f`.
                 local.clear();
             } else if let Some(exports) = exports {
-                // A default export of the local `N` counts as its own export of `N`: a default
-                // import of the module looks it up by that name.
                 let own: Vec<_> = exports
                     .iter()
                     .filter(|e| {
@@ -1093,8 +1102,9 @@ fn normalise_relative_path(path: &str) -> String {
 ///    importer's configured extension order. Follow the selected file's parsed named or wildcard
 ///    re-exports through exact rooted paths (32 hops/256 states maximum), and require one final
 ///    definition family. A re-exporting file's own definition of `N` is never its route's stand-in
-///    (#720). Beside a named route for `N` it is not the module's `N`, and a class member never is.
-///    Otherwise the file's recorded `js_local_exports` decide: an exported local `N` (also one
+///    (#720). Beside a named route for `N` it is not the module's `N` unless it is the module's
+///    default export (a default import looks that up by the local's name), and a class member never
+///    is. Otherwise the file's recorded `js_local_exports` decide: an exported local `N` (also one
 ///    exported as `default`) binds, an unexported one gives way to the routes, and an own export of
 ///    `N` that is not a local `N` here (a rename, an imported binding) refuses the exact result,
 ///    since it shadows the routes but is not modeled. Without that record, a local beside wildcard

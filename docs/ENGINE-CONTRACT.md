@@ -196,22 +196,23 @@ Namespace exports block a matching name in that traversal without treating the n
 callable; renamed forms are not modeled by exact traversal. A re-exporting file's own definition
 of the name never stands in for its route
 ([#720](https://github.com/mikeparcewski/wicked-estate/issues/720)). Beside a named route for the
-name, a local is not the module's binding (an exported one would be a duplicate export). A class
+name, a local is not the module's binding (an exported one would be a duplicate export), unless
+it is the module's default export, which a default import looks up by the local's name. A class
 member never is. Otherwise the runtime local exports the extractor records on a re-exporting File
 node decide (`js_local_exports`, `{exported, local}` pairs from `export function f`, `export
 const f`, `export { g as f }`, `export default function f` (`{default, f}`), with no local for an
 imported binding exported again; not type-only exports): an exported local, including one
 exported as `default`, binds and shadows any wildcard, and an unexported one gives way to the
-routes. An own export of the name that is not a local definition
-of that name (a rename, an imported binding exported again) also shadows the wildcards, but exact
-traversal does not model it, so the lookup falls back. Where that record is absent (a store
-written before it, a file with a syntax error, an export clause naming a type, or a local export
-form the extractor does not read, such as a destructuring pattern), a local beside wildcard
-routes counts only when the routes yield no target, a local and a routed target together fall
-back to the name tiers, and in a file whose routes cannot all be read a definition other than a
-class member still binds. When the explicitly imported file exists but yields no single
-definition, resolution falls back to 0.39.1's name resolution (`NameResolver` and
-`ScopedNameResolver`, retaining their provenance and confidence, without
+routes. An own export of the name that is not a local definition of that name (a rename, an
+imported binding exported again) also shadows the wildcards, but exact traversal does not model
+it, so the lookup falls back. Where that record is absent (a store written before it, a file with
+a syntax error, an export clause naming a type, or a local export form the extractor does not
+read, such as a destructuring pattern), a local beside wildcard routes counts only when the
+routes yield no target, a local and a routed target together fall back to the name tiers, and in
+a file whose routes cannot all be read a definition other than a class member still binds. When
+the explicitly imported file exists but yields no single definition, resolution falls back to
+0.39.1's name resolution (`NameResolver` and `ScopedNameResolver`, retaining their provenance and
+confidence, without
 `InfraResolver`). This preserves released behavior, including its known wrong targets for names
 a barrel does not export, cyclic barrels and renamed re-exports whose aliases name unrelated
 definitions (Known limit W5). Missing or root-escaping files never take this fallback.
