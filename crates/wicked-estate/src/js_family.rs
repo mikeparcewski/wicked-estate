@@ -640,12 +640,20 @@ pub(crate) fn rewrite(
                 continue;
             }
             let collision = collision_id(canonical, file);
+            // The collision ID embeds this file: its orphan claim may reattach when the
+            // same definition returns. Bare IDs remain reserved across file owners.
+            let orphan_collision = !protection.reserved.contains(&collision)
+                && protection.stored.get(&collision).is_some_and(|state| {
+                    state.claimed
+                        && state.node.is_none()
+                        && state.pending_owners.iter().all(|owner| owner == file)
+                });
             let next = if representative == Some(file)
                 && !assigned.contains(canonical)
                 && !claimed(canonical)
             {
                 Some(canonical.clone())
-            } else if !assigned.contains(&collision) && !claimed(&collision) {
+            } else if !assigned.contains(&collision) && (!claimed(&collision) || orphan_collision) {
                 Some(collision)
             } else {
                 None

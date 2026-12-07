@@ -1486,10 +1486,9 @@ fn removed_repeated_bare_definition_does_not_give_its_claims_to_the_remaining_ca
 }
 
 #[test]
-fn explicit_import_of_same_stem_javascript_exports_remains_unresolved_711() {
-    // #711 fixes explicit-extension import-map binding in a separate resolver change;
-    // #712 records the split-identity delta. That fix must turn this into a positive
-    // edge to other_function while keeping the no-wrong-edge assertion for bare.
+fn explicit_import_of_same_stem_javascript_exports_binds_only_its_file_711() {
+    // #711: after the same-stem identities split (#712), the explicit extension
+    // must bind only its requested file, never another family member.
     let root = tempfile::tempdir().unwrap();
     for file in FAMILY {
         std::fs::write(
@@ -1532,14 +1531,45 @@ fn explicit_import_of_same_stem_javascript_exports_remains_unresolved_711() {
         "the real extractor retains the call to resolve"
     );
     let edges = store.all_edges().unwrap();
-    for target in [&bare, &other_function] {
-        assert!(
-            !edges.iter().any(|edge| {
-                edge.kind == wicked_estate_core::EdgeKind::Calls
-                    && edge.source == caller
-                    && edge.target == *target
-            }),
-            "#711 currently leaves the explicit import unresolved, never misbound: {edges:?}"
-        );
-    }
+    let targets: Vec<_> = edges
+        .iter()
+        .filter(|edge| edge.kind == wicked_estate_core::EdgeKind::Calls && edge.source == caller)
+        .map(|edge| edge.target.clone())
+        .collect();
+    assert_eq!(
+        targets,
+        [other_function.clone()],
+        "the explicit import binds only its file: {edges:?}"
+    );
+    let edge = edges
+        .iter()
+        .find(|edge| edge.kind == wicked_estate_core::EdgeKind::Calls && edge.source == caller)
+        .unwrap();
+    assert_eq!(edge.resolved_by, "import-map-resolver");
+    assert_eq!(edge.provenance, wicked_estate_core::Provenance::ImportMap);
+    assert_eq!(edge.confidence.get(), 0.63);
+    assert_eq!(
+        edge.metadata.get("via").and_then(serde_json::Value::as_str),
+        Some("import-map")
+    );
+    let source = store.file_content("main.js").unwrap().unwrap();
+    let expression = "approvalLimit(input)";
+    let start = source.find(expression).unwrap();
+    let site = edge.location.as_ref().unwrap();
+    assert_eq!(site.file, "main.js");
+    assert_eq!(site.span.start_line, 1);
+    assert_eq!(site.span.start_byte as usize, start);
+    assert_eq!(site.span.end_byte as usize, start + expression.len());
+    index_path(&mut store, root.path()).unwrap();
+    let replay: Vec<_> = store
+        .all_edges()
+        .unwrap()
+        .into_iter()
+        .filter(|edge| edge.kind == wicked_estate_core::EdgeKind::Calls && edge.source == caller)
+        .collect();
+    assert_eq!(replay.len(), 1);
+    assert_eq!(
+        replay[0], *edge,
+        "unchanged indexing preserves the exact intended edge"
+    );
 }

@@ -349,55 +349,67 @@ merge evidence after SQLite chooses the same-file contribution.
 ## Amendment 2026-12 — JavaScript family collisions (scheme 5, #707)
 
 Same-stem files with extensions in the JavaScript manifest row (`js`, `jsx`, `mjs`,
-`cjs`) are extracted as one unit. The indexer compares complete legacy definition
-IDs after extraction and before a write batch. For each actual collision, a
-definition precedes a declaration, then stored filename order chooses the
-representative. Its existing ID remains unchanged. Each losing definition uses
-`ts-javascript-collision-v1 . . . <complete-filename>/<descriptor>`; its owned
-slots, edges, local bindings and structured value-flow references follow it.
-Distinct definitions and singleton, TypeScript, C/C++ and SCIP identities keep
-their existing literal IDs. Repository labels remain part of the filename.
+`cjs`) are extracted together. The indexer compares complete legacy definition
+IDs before writing. Proven protected owners keep their stored IDs before any
+representative is selected. For remaining definitions, a definition precedes a
+declaration, then stored filename order chooses the representative. An available
+bare ID keeps the released literal spelling; other definitions use
+`ts-javascript-collision-v1 . . . <complete-filename>/<descriptor>`. Owned slots,
+edges, local bindings and structured value-flow references follow the selected
+owner. Distinct definitions, ordinary singletons, TypeScript, C/C++ and SCIP keep
+their literal identities. Repository labels remain part of the filename.
 
-A family is never divided at a chunk boundary, including when it exceeds either
-existing chunk cap. There is no new hard memory ceiling for one family. Changed,
-deleted, codegraph-forced, importer/value-flow and homonym scheduling all promote
-current siblings. Missing, unreadable or changing current members hold the
-family's current-file writes and digests for retry. The run can stamp scheme 5
-while held families retain earlier output; `unreadable_files` makes those members
-retry even when their source digests are unchanged.
-Pending family entries are saved before a destructive batch can commit. Their
-family-specific reasons retain the same checks for a surviving singleton after
-deletion, including a process restart; ordinary singleton read failures do not
-acquire family migration rules. Final successful marker stamping clears completed
-entries. A skipped native extraction holds the family even when extra rules emit
-output for that file.
+A family is not divided at a chunk boundary, even when it exceeds an existing
+chunk cap; no new hard memory ceiling is claimed. Changed, deleted,
+codegraph-forced, importer/value-flow and homonym scheduling include current
+siblings. Missing, unreadable, changing or unextractable current members defer
+that family's current-file writes and digests for retry. Persistent pending
+entries are saved before a destructive batch and retain the family-specific
+reason after a restart or reduction to one surviving member. `unreadable_files`
+causes another attempt even when a source digest is unchanged. Completed entries
+are cleared after successful marker stamping. A global deletion can already have
+committed; deferred extraction does not restore the complete old family.
 
-Before replacing current members, existing reads protect retiring owner-derived
-slots and all 64 possible codegraph callable ordinals. Any semantic field,
-including a present empty string, or a typed annotation holds the family. Empty
-default semantic records alone do not. The diagnostic names IDs without printing
-annotation content. No annotation is moved, erased or merged, and no new lock is
-added against concurrent annotation writes. A native grammar gap can still need
-a codegraph ordinal. A serialized-ID tripwire holds any family with an unknown
-reference payload left pointing at a renamed ID.
-The guard includes owner-derived slots carried only in call-flow hints and emitted
-later by resolution. Held files are excluded from parked-ref backfill. Existing
-family-owned flow edges removed by another file's refresh are restored only when
-both exact endpoints survive; held refs are not re-resolved. Changed external
-endpoints and the already-committed deletion remain outside that preservation.
+Protection is tied to an owner, not to the representative position. A surviving
+definition whose identity can be proven keeps its annotated ID and owned slots
+through sibling changes and deletion. Semantic fields, including present empty
+strings, and typed annotation rows are claims; empty default semantic records
+alone are not. The indexer inspects owner-derived slots, including those present
+only in call-flow hints, and the existing 64 codegraph callable-ordinal slots.
+It does not move or merge typed rows and adds no lock against concurrent
+annotation writes.
 
-The global deletion batch still commits before current-file extraction. Deleting
-the representative can promote a surviving definition onto the bare ID and its
-existing claims. Claims on the survivor's retiring collision ID do not merge
-into that bare ID: semantic fields use the existing dropped-semantics recovery
-output, and typed annotations remain on their original interned ID. A
-`JS-ID-HANDOFF` line names affected typed IDs. They reattach only if the original
-ID returns; stronger preservation requires the explicit follow-up. If deletion
-has already committed and the survivor is then held, the deleted bare ID's
-semantic fields use the same recovery output. Retained survivor output does not
-mean that the complete old family has been restored.
+An ambiguous or deleted owner's ID is reserved against cross-file reassignment.
+The exception is a returning definition's own file-qualified collision ID: it may
+reattach that ID's orphan claims when no stored node exists, the ID is not
+reserved or already assigned, and pending owners are a subset of that file.
+An orphan bare ID remains unavailable. Claims on a deleted representative's bare
+ID can therefore require explicit reattachment to the returning definition's new
+collision ID. Allocation otherwise retains representative-first ordering among
+unprotected definitions.
 
-Rust filename ordering determines the representative in this pass. Exact parity
-with historical PostgreSQL representatives under a non-C collation is unverified.
-This amendment does not change the resolver, codegraph writer, public store traits
-or existing literal ID regression fixtures.
+Ambiguous repeated occurrences and incompatible legacy function/parameter claims
+use explicit recovery. Only a definition with no safe identity is omitted;
+unrelated definitions and current file content continue. Typed rows remain on
+their original IDs. `JS-ID-PRESERVATION-RECOVERY` identifies affected IDs and the
+recovery action. Lost semantic fields use `SEMANTICS-DROPPED` and the existing
+per-symbol requirement/description output. Upgrade-only parameter conflicts can
+be reattached with `annotate`; the indexer does not guess an owner. A serialized
+reference check rejects a rewrite if an unknown payload still names a renamed
+ID.
+
+The reserved-ID set is applied to native facts, later call-derived value-flow
+facts and the codegraph writer's allocation/import path. Recorded call refs
+preserve the rewritten owner IDs. When a backend has no readable recorded refs
+for a JavaScript-family file, caller-side value-flow recovery skips reparsing
+that file: a fresh canonical parse could recreate a reserved bare prefix.
+This degrades caller-side value flow on such backends; it does not claim complete
+Postgres flow recovery. Non-family fallback and readable recorded refs retain
+their existing behavior. No accumulating reservation journal or new public
+store trait is introduced.
+
+The explicit-extension resolver correction in #711 is a prerequisite for this
+amendment: its real-index acceptance must bind the intended same-stem function
+and no sibling. Extensionless imports can remain ambiguous. Rust filename
+ordering determines an unprotected representative; parity with historical
+PostgreSQL representatives under non-C collation remains unverified.
