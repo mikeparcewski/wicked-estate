@@ -1319,3 +1319,67 @@ fn an_exported_local_beside_a_wildcard_without_the_name_still_binds_720() {
         fixture.assert_bound("f(value)", "f", local, &[]);
     }
 }
+
+/// #720 R-B: `main.js` default-imports `f` from `bridge.mjs`, whose default export is its own
+/// `f`, while `export * from './impl.mjs'` also provides a named `f`. The default export is the
+/// module's own binding, so the call binds the bridge's `f` exactly, never the wildcard's.
+fn assert_default_export_binds_the_bridge(bridge: &'static str, kind: NodeKind, call: &str) {
+    let main =
+        format!("import f from './bridge.mjs';\nexport function run() {{ return {call}; }}\n");
+    let fixture = Fixture::new(&[
+        ("main.js", main.as_str()),
+        ("bridge.mjs", bridge),
+        ("impl.mjs", "export function f() {}\n"),
+    ]);
+    for _ in 0..2 {
+        // Twice: a second index after a successful one keeps the same edge (standing row d).
+        fixture.index();
+        let local = defined(&fixture, "bridge.mjs", "f", kind.clone());
+        let implementation = defined(&fixture, "impl.mjs", "f", NodeKind::Function);
+        let calls = fixture.calls();
+        assert_eq!(calls.len(), 1, "one exact Calls edge: {calls:?}");
+        let edge = &calls[0];
+        assert_eq!(edge.target.as_str(), local, "{calls:?}");
+        fixture.assert_site(edge.location.as_ref().unwrap(), call);
+        assert_eq!(edge.provenance, Provenance::ImportMap);
+        assert_eq!(edge.resolved_by, "import-map-resolver");
+        assert_not_a_dependent(&fixture, implementation);
+    }
+}
+
+#[test]
+fn a_default_export_function_beside_a_wildcard_binds_the_default_import_720() {
+    // The R-B repro, byte for byte in bridge.mjs and impl.mjs (main is main.js for the helpers).
+    assert_default_export_binds_the_bridge(
+        "export default function f(){}; export * from './impl.mjs';\n",
+        NodeKind::Function,
+        "f()",
+    );
+}
+
+#[test]
+fn a_default_export_class_beside_a_wildcard_binds_the_default_import_720() {
+    assert_default_export_binds_the_bridge(
+        "export default class f {}\nexport * from './impl.mjs';\n",
+        NodeKind::Class,
+        "new f()",
+    );
+}
+
+#[test]
+fn a_local_exported_as_default_beside_a_wildcard_binds_the_default_import_720() {
+    assert_default_export_binds_the_bridge(
+        "function f() {}\nexport { f as default };\nexport * from './impl.mjs';\n",
+        NodeKind::Function,
+        "f()",
+    );
+}
+
+#[test]
+fn a_default_exported_identifier_beside_a_wildcard_binds_the_default_import_720() {
+    assert_default_export_binds_the_bridge(
+        "function f() {}\nexport default f;\nexport * from './impl.mjs';\n",
+        NodeKind::Function,
+        "f()",
+    );
+}
