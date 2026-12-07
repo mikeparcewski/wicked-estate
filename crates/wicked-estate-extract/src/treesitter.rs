@@ -3369,6 +3369,160 @@ fn strip_def_name(raw: &str) -> String {
 
 // ── Import-map extraction helpers ────────────────────────────────────────────
 
+/// Plain JS string literals have their value in string_fragment children. Escapes and
+/// character-reference forms require decoding; do not turn their source spelling into a route.
+fn js_reexport_string(node: tree_sitter::Node, src: &[u8]) -> Option<String> {
+    if node.kind() != "string" || node.has_error() || node.is_missing() {
+        return None;
+    }
+    let mut value = String::new();
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if child.kind() != "string_fragment" {
+            return None;
+        }
+        value.push_str(child.utf8_text(src).ok()?);
+    }
+    Some(value)
+}
+
+fn js_reexport_name(node: tree_sitter::Node, src: &[u8]) -> Option<String> {
+    let name = match node.kind() {
+        "identifier" if !node.is_missing() => {
+            let name = node.utf8_text(src).ok()?;
+            if name.contains('\\') {
+                return None;
+            }
+            name.to_string()
+        }
+        "string" => js_reexport_string(node, src)?,
+        _ => return None,
+    };
+    // The metadata's `*` is a wildcard sentinel, never a literal export name.
+    (!name.is_empty() && name != "*").then_some(name)
+}
+
+fn js_reexport_is_type_only(node: tree_sitter::Node) -> bool {
+    let mut cursor = node.walk();
+    node.children(&mut cursor)
+        .any(|child| !child.is_named() && matches!(child.kind(), "type" | "typeof"))
+}
+
+#[derive(Default)]
+struct JsReexports {
+    routes: Vec<serde_json::Value>,
+    incomplete: bool,
+}
+
+/// Routes declared by top-level `export ... from` statements, in source/specifier order.
+/// Namespace exports block their exported name without claiming a callable target. Unknown
+/// runtime routes mark the file incomplete so a wildcard cannot guess around a hidden shadow.
+/// Duplicate declarations are preserved for the resolver's ambiguity decision.
+fn js_reexport_routes(root: tree_sitter::Node, src: &[u8]) -> JsReexports {
+    let mut reexports = JsReexports::default();
+    let mut root_cursor = root.walk();
+    for statement in root.named_children(&mut root_cursor) {
+        if statement.kind() != "export_statement" || js_reexport_is_type_only(statement) {
+            continue;
+        }
+        let Some(source) = statement.child_by_field_name("source") else {
+            // A missing source normally means a local export, not an export-from route.
+            // If the parsed statement carries `from` but no readable source node, refuse.
+            let mut cursor = statement.walk();
+            reexports.incomplete |= statement
+                .children(&mut cursor)
+                .any(|child| !child.is_named() && child.kind() == "from");
+            continue;
+        };
+        if statement.has_error() {
+            reexports.incomplete = true;
+            continue;
+        }
+        let mut cursor = statement.walk();
+        let clause = statement
+            .named_children(&mut cursor)
+            .find(|child| child.kind() == "export_clause");
+        let specifiers: Vec<_> = clause
+            .map(|clause| {
+                let mut cursor = clause.walk();
+                clause
+                    .named_children(&mut cursor)
+                    .filter(|child| {
+                        child.kind() == "export_specifier" && !js_reexport_is_type_only(*child)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        // A clause containing only type-only specifiers (or {}) exports no runtime names.
+        // Its module spelling cannot hide a runtime shadow, so no incomplete marker is needed.
+        if clause.is_some() && specifiers.is_empty() {
+            continue;
+        }
+        let Some(module) = js_reexport_string(source, src).filter(|module| !module.is_empty())
+        else {
+            reexports.incomplete = true;
+            continue;
+        };
+        if clause.is_some() {
+            for specifier in specifiers {
+                let Some(imported) = specifier
+                    .child_by_field_name("name")
+                    .and_then(|name| js_reexport_name(name, src))
+                else {
+                    reexports.incomplete = true;
+                    continue;
+                };
+                let exported = match specifier.child_by_field_name("alias") {
+                    Some(alias) => match js_reexport_name(alias, src) {
+                        Some(name) => name,
+                        None => {
+                            reexports.incomplete = true;
+                            continue;
+                        }
+                    },
+                    None => imported.clone(),
+                };
+                reexports.routes.push(serde_json::json!({
+                    "exported": exported, "imported": imported, "module": module
+                }));
+            }
+            continue;
+        }
+        let mut cursor = statement.walk();
+        if let Some(namespace) = statement
+            .named_children(&mut cursor)
+            .find(|child| child.kind() == "namespace_export")
+        {
+            let mut cursor = namespace.walk();
+            let exported = namespace
+                .named_children(&mut cursor)
+                .find(|child| child.kind() != "comment")
+                .and_then(|name| js_reexport_name(name, src));
+            match exported {
+                Some(exported) => reexports.routes.push(serde_json::json!({
+                    "exported": exported, "imported": null, "module": module
+                })),
+                None => reexports.incomplete = true,
+            }
+            continue;
+        }
+        // A namespace_export contains its own nested `*`; only a direct star is a wildcard.
+        // Comments containing `*`, `type`, or `as` have no effect on this AST check.
+        let mut cursor = statement.walk();
+        if statement
+            .children(&mut cursor)
+            .any(|child| !child.is_named() && child.kind() == "*")
+        {
+            reexports.routes.push(serde_json::json!({
+                "exported": "*", "imported": "*", "module": module
+            }));
+        } else {
+            reexports.incomplete = true;
+        }
+    }
+    reexports
+}
+
 /// The JS/TS node kinds that open a function scope (their parameters and `var`s live there).
 const JS_FUNCTION_KINDS: &[&str] = &[
     "function_declaration",
@@ -6735,6 +6889,20 @@ impl TreeSitterExtractor {
             file.language.clone(),
             Location::new(&file.path, Span::ZERO),
         );
+        if js_family {
+            let JsReexports { routes, incomplete } = js_reexport_routes(tree.root_node(), src);
+            if !routes.is_empty() {
+                file_node
+                    .metadata
+                    .insert("js_reexports".to_string(), serde_json::Value::Array(routes));
+            }
+            if incomplete {
+                file_node.metadata.insert(
+                    "js_reexports_incomplete".to_string(),
+                    serde_json::Value::Bool(true),
+                );
+            }
+        }
         if let Some(span) = cobol_unparsed {
             file_node.metadata.insert(
                 COBOL_UNPARSED_SPAN.to_string(),
@@ -7798,6 +7966,184 @@ mod tests {
             path: path.into(),
             language: Language::new(lang),
             text: text.into(),
+        }
+    }
+
+    fn extracted_reexport_metadata(
+        path: &str,
+        language: &str,
+        code: &str,
+    ) -> wicked_estate_core::Metadata {
+        let extraction = TreeSitterExtractor::for_language(language)
+            .unwrap()
+            .extract(&sf(path, language, code))
+            .unwrap();
+        assert!(
+            extraction.nodes.iter().all(|node| {
+                node.kind == NodeKind::File
+                    || (!node.metadata.contains_key("js_reexports")
+                        && !node.metadata.contains_key("js_reexports_incomplete"))
+            }),
+            "re-export routes and completeness belong to the File node"
+        );
+        let file = extraction
+            .nodes
+            .iter()
+            .find(|node| node.kind == NodeKind::File && node.location.file == path)
+            .unwrap();
+        file.metadata.clone()
+    }
+
+    #[test]
+    fn js_reexports_record_named_renamed_wildcard_literal_and_duplicate_routes_715() {
+        let code = r#"
+            export { f } from './named.mjs';
+            export { g as renamed, h } from "./mixed.js";
+            export /* type */ * /* as ignored */ from './all.mjs';
+            export { "literal-name" as "literal-export" } from './literal.mjs';
+            export { i /* type */ as j } from './commented.mjs';
+            export { f } from './named.mjs';
+        "#;
+        let expected = serde_json::json!([
+            { "exported": "f", "imported": "f", "module": "./named.mjs" },
+            { "exported": "renamed", "imported": "g", "module": "./mixed.js" },
+            { "exported": "h", "imported": "h", "module": "./mixed.js" },
+            { "exported": "*", "imported": "*", "module": "./all.mjs" },
+            { "exported": "literal-export", "imported": "literal-name", "module": "./literal.mjs" },
+            { "exported": "j", "imported": "i", "module": "./commented.mjs" },
+            { "exported": "f", "imported": "f", "module": "./named.mjs" }
+        ]);
+        for (language, path) in [
+            ("javascript", "src/barrel.js"),
+            ("typescript", "src/barrel.ts"),
+            ("tsx", "src/barrel.tsx"),
+        ] {
+            let first = extracted_reexport_metadata(path, language, code);
+            assert_eq!(first.get("js_reexports"), Some(&expected), "{language}");
+            assert!(!first.contains_key("js_reexports_incomplete"), "{language}");
+            assert_eq!(
+                extracted_reexport_metadata(path, language, code),
+                first,
+                "repeated extraction must preserve route order and duplicates: {language}"
+            );
+        }
+    }
+
+    #[test]
+    fn js_reexports_ignore_imports_local_exports_comments_and_strings_715() {
+        let code = r#"
+            // export { fake } from './comment.mjs';
+            /* export * from './block-comment.mjs'; */
+            const text = "export { fake } from './string.mjs';";
+            const template = `export * from './template.mjs';`;
+            import { f } from './import.mjs';
+            import Default from './default.mjs';
+            export { f };
+            export function local() {}
+            export default function LocalDefault() {}
+        "#;
+        for (language, path) in [
+            ("javascript", "src/control.js"),
+            ("typescript", "src/control.ts"),
+            ("tsx", "src/control.tsx"),
+        ] {
+            let metadata = extracted_reexport_metadata(path, language, code);
+            assert!(!metadata.contains_key("js_reexports"), "{language}");
+            assert!(
+                !metadata.contains_key("js_reexports_incomplete"),
+                "{language}"
+            );
+        }
+    }
+
+    #[test]
+    fn ts_reexports_exclude_type_only_and_nested_routes_without_marking_incomplete_715() {
+        let code = r#"
+            export type { T } from './types.mjs';
+            export { type U, typeof V, f as g } from './mixed.mjs';
+            export { type as value } from './value.mjs';
+            export type { X } from './es\u0063aped-type.mjs';
+            export { type Y } from './es\u0063aped-type-only-specifier.mjs';
+            declare module "ambient" {
+                export { hidden } from './nested.mjs';
+            }
+        "#;
+        let expected = serde_json::json!([
+            { "exported": "g", "imported": "f", "module": "./mixed.mjs" },
+            { "exported": "value", "imported": "type", "module": "./value.mjs" }
+        ]);
+        for (language, path) in [("typescript", "src/types.ts"), ("tsx", "src/types.tsx")] {
+            let metadata = extracted_reexport_metadata(path, language, code);
+            assert_eq!(metadata.get("js_reexports"), Some(&expected), "{language}");
+            assert!(
+                !metadata.contains_key("js_reexports_incomplete"),
+                "{language}"
+            );
+        }
+    }
+
+    #[test]
+    fn js_namespace_reexports_block_their_names_alongside_wildcards_715() {
+        let code = r#"
+            export * from './all.mjs';
+            export * as ns from './namespace.mjs';
+            export * as "literal-ns" from './literal-namespace.mjs';
+            export { f } from './named.mjs';
+        "#;
+        let expected = serde_json::json!([
+            { "exported": "*", "imported": "*", "module": "./all.mjs" },
+            { "exported": "ns", "imported": null, "module": "./namespace.mjs" },
+            { "exported": "literal-ns", "imported": null, "module": "./literal-namespace.mjs" },
+            { "exported": "f", "imported": "f", "module": "./named.mjs" }
+        ]);
+        for (language, path) in [
+            ("javascript", "src/namespace.js"),
+            ("typescript", "src/namespace.ts"),
+            ("tsx", "src/namespace.tsx"),
+        ] {
+            let metadata = extracted_reexport_metadata(path, language, code);
+            assert_eq!(metadata.get("js_reexports"), Some(&expected), "{language}");
+            assert!(
+                !metadata.contains_key("js_reexports_incomplete"),
+                "{language}"
+            );
+        }
+    }
+
+    #[test]
+    fn unreadable_runtime_reexports_mark_coexisting_wildcards_incomplete_715() {
+        for unknown in [
+            r#"export { f as "\u0067" } from './escaped-name.mjs';"#,
+            r#"export { "\u0066" as g } from './escaped-original.mjs';"#,
+            r#"export { f } from './es\u0063aped-module.mjs';"#,
+            r#"export * from './es\u0063aped-wildcard.mjs';"#,
+            r#"export * as "\u006e\u0073" from './namespace.mjs';"#,
+            r#"export { f as "*" } from './literal-star.mjs';"#,
+        ] {
+            let code = format!(
+                "export * from './all.mjs';\n{unknown}\nexport {{ good }} from './good.mjs';\n"
+            );
+            let expected = serde_json::json!([
+                { "exported": "*", "imported": "*", "module": "./all.mjs" },
+                { "exported": "good", "imported": "good", "module": "./good.mjs" }
+            ]);
+            for (language, path) in [
+                ("javascript", "src/incomplete.js"),
+                ("typescript", "src/incomplete.ts"),
+                ("tsx", "src/incomplete.tsx"),
+            ] {
+                let metadata = extracted_reexport_metadata(path, language, &code);
+                assert_eq!(
+                    metadata.get("js_reexports"),
+                    Some(&expected),
+                    "{language}: {unknown}"
+                );
+                assert_eq!(
+                    metadata.get("js_reexports_incomplete"),
+                    Some(&serde_json::Value::Bool(true)),
+                    "a wildcard must not guess past an unreadable runtime route: {language}: {unknown}"
+                );
+            }
         }
     }
 

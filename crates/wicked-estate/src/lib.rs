@@ -3101,6 +3101,76 @@ fn index_path_inner(
     };
     changed_seed.extend(codegraph_forced.iter().cloned());
 
+    // A barrel can change its destination without changing the old callee's symbol. Calls
+    // point to that callee, so the ordinary reverse-Calls pass cannot see this edit. Follow
+    // only recorded re-export barrels backwards through Imports, then refresh their direct
+    // importers. Ordinary callee body edits keep the existing one-hop replay behavior.
+    if !force_full {
+        let is_barrel = |path: &str| -> Result<bool> {
+            Ok(store
+                .get_node(&Symbol::file(path.to_string()).id())?
+                .is_some_and(|node| {
+                    node.metadata
+                        .get("js_reexports_incomplete")
+                        .and_then(|value| value.as_bool())
+                        == Some(true)
+                        || node
+                            .metadata
+                            .get("js_reexports")
+                            .and_then(|value| value.as_array())
+                            .is_some_and(|routes| !routes.is_empty())
+                }))
+        };
+        let mut pending = std::collections::VecDeque::new();
+        for path in changed_seed.iter().chain(deleted.iter()) {
+            if is_barrel(path)? {
+                pending.push_back((path.clone(), 0));
+            }
+        }
+        let mut visited = HashSet::new();
+        let mut importers = HashSet::new();
+        let mut refresh_all = false;
+        while let Some((path, depth)) = pending.pop_front() {
+            if !visited.insert(path.clone()) {
+                continue;
+            }
+            if depth > 32 || visited.len() > 4096 {
+                refresh_all = true;
+                break;
+            }
+            for edge in store.neighbors(
+                &Symbol::file(path).id(),
+                wicked_estate_core::Direction::Dependents,
+            )? {
+                if edge.kind != EdgeKind::Imports {
+                    continue;
+                }
+                let Some(owner) = store.get_node(&edge.source)? else {
+                    continue;
+                };
+                if owner.kind != NodeKind::File
+                    || !work_by_rel.contains_key(&owner.location.file)
+                    || scope
+                        .as_deref()
+                        .is_some_and(|prefix| !owner.location.file.starts_with(prefix))
+                {
+                    continue;
+                }
+                if importers.insert(owner.location.file.clone()) && is_barrel(&owner.location.file)?
+                {
+                    pending.push_back((owner.location.file, depth + 1));
+                }
+            }
+        }
+        if refresh_all {
+            // Never leave a partly invalidated call graph when a very broad barrel fan-in
+            // exceeds the bounded walk. Schedule the finite source inventory for refresh.
+            importers.extend(work_by_rel.keys().cloned());
+        }
+        changed_seed.extend(importers.iter().cloned());
+        forced_importers.extend(importers);
+    }
+
     // Call-derived value-flow edges can be stored with a changed callee-owned parameter/return
     // endpoint but sourced from an unchanged caller's call-site facts. Re-extract the reverse
     // Calls/flows_to closure before remove_file() deletes those endpoint edges, otherwise a

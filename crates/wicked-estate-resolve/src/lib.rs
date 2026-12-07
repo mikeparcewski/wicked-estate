@@ -771,16 +771,186 @@ fn explicit_relative_file(
         Some(prefix) => format!("{prefix}{joined}"),
         None => joined,
     };
-    let (stem, SpecExt::Known(extension)) = parse_spec_ext(&joined, conv) else {
-        return None;
-    };
-    if let Some(remapped) = conv.remap.get(&extension) {
-        remapped
-            .iter()
-            .map(|extension| format!("{stem}.{extension}"))
-            .find(|candidate| files.contains(candidate))
+    let mut probes = Vec::new();
+    if module.ends_with('/') {
+        for base in &conv.index_names {
+            for extension in &conv.probe_exts {
+                probes.push(format!("{joined}/{base}.{extension}"));
+            }
+        }
     } else {
-        files.contains(&joined).then_some(joined)
+        let (stem, extension) = parse_spec_ext(&joined, conv);
+        match extension {
+            SpecExt::Known(extension) => {
+                if let Some(remapped) = conv.remap.get(&extension) {
+                    probes.extend(
+                        remapped
+                            .iter()
+                            .map(|extension| format!("{stem}.{extension}")),
+                    );
+                } else {
+                    probes.push(joined);
+                }
+            }
+            SpecExt::Unknown => probes.push(joined),
+            SpecExt::None => {
+                for extension in &conv.probe_exts {
+                    probes.push(format!("{joined}.{extension}"));
+                }
+                for base in &conv.index_names {
+                    for extension in &conv.probe_exts {
+                        probes.push(format!("{joined}/{base}.{extension}"));
+                    }
+                }
+            }
+        }
+    }
+    probes
+        .into_iter()
+        .find(|candidate| files.contains(candidate))
+}
+
+/// File facts are captured by the actual extractor. A re-export is a route to another file,
+/// never permission to search the whole repository for a matching name.
+struct ImportFiles {
+    paths: std::collections::HashSet<String>,
+    files: std::collections::HashMap<String, Node>,
+}
+
+impl ImportFiles {
+    fn build(index: &dyn SymbolIndex) -> Result<Self> {
+        let mut paths = std::collections::HashSet::new();
+        let mut files = std::collections::HashMap::new();
+        for node in index.all_nodes()? {
+            if node.location.file.is_empty() {
+                continue;
+            }
+            let path = relative_import::normalise_seps(&node.location.file);
+            if node.kind == NodeKind::File || wicked_estate_core::is_structural_symbol(&node) {
+                paths.insert(path.clone());
+            }
+            if node.kind == NodeKind::File {
+                files.insert(path, node);
+            }
+        }
+        Ok(Self { paths, files })
+    }
+
+    fn call_targets(
+        &self,
+        target: &str,
+        name: &str,
+        r: &UnresolvedRef,
+        index: &dyn SymbolIndex,
+        scope_prefix: Option<&str>,
+        from_family: Option<&str>,
+    ) -> Vec<Node> {
+        const MAX_DEPTH: usize = 32;
+        const MAX_STATES: usize = 256;
+        static CONVENTIONS: std::sync::OnceLock<relative_import::ImportConventions> =
+            std::sync::OnceLock::new();
+        let conventions = CONVENTIONS.get_or_init(relative_import::ImportConventions::embedded);
+        let mut pending =
+            std::collections::VecDeque::from([(target.to_string(), name.to_string(), 0)]);
+        let mut visited = std::collections::HashSet::new();
+        let mut found = std::collections::BTreeMap::new();
+        while let Some((file, name, depth)) = pending.pop_front() {
+            if !visited.insert((file.clone(), name.clone())) {
+                continue;
+            }
+            // A partial walk could hide another wildcard target. Refuse the entire result
+            // if the bounded walk cannot establish uniqueness.
+            if depth > MAX_DEPTH || visited.len() > MAX_STATES {
+                return Vec::new();
+            }
+            let local: Vec<_> = index
+                .by_name(&name)
+                .into_iter()
+                .filter(|n| {
+                    n.symbol != r.from
+                        && admissible_target(&r.kind, n)
+                        && visible_by_name(&r.kind, n)
+                        && family_compatible(index, from_family, n)
+                        && relative_import::normalise_seps(&n.location.file) == file
+                })
+                .collect();
+            if !local.is_empty() {
+                for node in local {
+                    found.insert(node.symbol.clone(), node);
+                }
+                continue;
+            }
+            let Some(owner) = self.files.get(&file) else {
+                continue;
+            };
+            if owner
+                .metadata
+                .get("js_reexports_incomplete")
+                .and_then(|v| v.as_bool())
+                == Some(true)
+            {
+                return Vec::new();
+            }
+            let Some(routes) = owner
+                .metadata
+                .get("js_reexports")
+                .and_then(|v| v.as_array())
+            else {
+                continue;
+            };
+            let Some(conv) = conventions.for_language(owner.language.as_str()) else {
+                continue;
+            };
+            // An explicit name takes precedence over wildcard exports. Wildcards never
+            // forward default; unsupported shapes contribute no route.
+            let has_named = routes
+                .iter()
+                .any(|route| route["exported"].as_str() == Some(name.as_str()));
+            for route in routes {
+                if route["exported"].as_str() == Some(name.as_str()) && route["imported"].is_null()
+                {
+                    return Vec::new();
+                }
+                let (Some(exported), Some(imported), Some(module)) = (
+                    route["exported"].as_str(),
+                    route["imported"].as_str(),
+                    route["module"].as_str(),
+                ) else {
+                    continue;
+                };
+                let next_name = if has_named {
+                    if exported != name {
+                        continue;
+                    }
+                    // Renamed re-exports remain outside this regression correction.
+                    // Refusing them must not expose an unrelated same-named definition.
+                    if imported != exported {
+                        return Vec::new();
+                    }
+                    imported
+                } else if exported == "*" && imported == "*" && name != "default" {
+                    &name
+                } else {
+                    continue;
+                };
+                if !(module.starts_with("./") || module.starts_with("../")) {
+                    return Vec::new();
+                }
+                if let Some(next_file) =
+                    explicit_relative_file(&file, module, conv, &self.paths, scope_prefix)
+                {
+                    if pending.len() >= MAX_STATES {
+                        return Vec::new();
+                    }
+                    pending.push_back((next_file, next_name.to_string(), depth + 1));
+                } else {
+                    // An unavailable branch could export the same name. Do not choose a
+                    // different wildcard branch using an incomplete module inventory.
+                    return Vec::new();
+                }
+            }
+        }
+        found.into_values().collect()
     }
 }
 
@@ -862,8 +1032,10 @@ fn normalise_relative_path(path: &str) -> String {
 ///    restricted to Function/Method/Constructor targets.
 /// 3. Remove self-candidates.
 /// 4. Recognized explicit relative extensions select the first existing full path from the
-///    importer's configured extension order; keep candidates in that file only. Other specs
-///    retain [`file_matches_module`]'s existing stem/suffix behavior.
+///    importer's configured extension order. Follow the selected file's parsed named or
+///    wildcard re-exports through exact rooted paths (32 hops/256 states maximum), and require
+///    one final definition family. Other specs retain [`file_matches_module`]'s existing
+///    stem/suffix behavior.
 /// 5. If one overload family matches → emit an edge per member at `ImportMap` confidence with
 ///    `metadata["via"] = "import-map"`.
 /// 6. If zero or multiple overload families match → skip (leave for precise tiers).
@@ -878,7 +1050,9 @@ fn normalise_relative_path(path: &str) -> String {
 /// Explicit-file selection requires `SymbolIndex::all_nodes` enumeration: nonempty file paths
 /// on File nodes or structural symbols establish the indexed file set. File nodes retain
 /// priority for empty/exportless files; an index using the default empty enumeration cannot
-/// supply this evidence. This matches names in the selected file, not a full export table.
+/// supply this evidence. Re-export metadata comes from actual JS/TS export-from syntax on
+/// File nodes. Missing/unsupported routes never permit a global name guess. Direct-file names
+/// still do not model a complete ECMAScript export table (including default imports).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ImportMapResolver;
 
@@ -925,24 +1099,13 @@ impl ImportMapResolver {
             let explicit_file =
                 if let Some(conv) = explicit_relative_conventions(r, index, module_src) {
                     if files.is_none() {
-                        files = Some(
-                            index
-                                .all_nodes()?
-                                .into_iter()
-                                .filter(|node| {
-                                    !node.location.file.is_empty()
-                                        && (node.kind == NodeKind::File
-                                            || wicked_estate_core::is_structural_symbol(node))
-                                })
-                                .map(|node| relative_import::normalise_seps(&node.location.file))
-                                .collect::<std::collections::HashSet<_>>(),
-                        );
+                        files = Some(ImportFiles::build(index)?);
                     }
                     let Some(target) = explicit_relative_file(
                         &r.location.file,
                         module_src,
                         conv,
-                        files.as_ref().expect("built above"),
+                        &files.as_ref().expect("built above").paths,
                         scope_prefix,
                     ) else {
                         continue;
@@ -971,7 +1134,18 @@ impl ImportMapResolver {
                 });
                 candidates
             };
-            let mut matched = module_candidates(original);
+            let mut matched = if let Some(target) = &explicit_file {
+                files.as_ref().expect("built above").call_targets(
+                    target,
+                    original,
+                    r,
+                    index,
+                    scope_prefix,
+                    from_fam.as_deref(),
+                )
+            } else {
+                module_candidates(original)
+            };
             if explicit_file.is_none() && matched.is_empty() && original != local {
                 matched = module_candidates(local);
             }
