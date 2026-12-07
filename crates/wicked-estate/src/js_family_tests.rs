@@ -1118,38 +1118,34 @@ fn conflicting_legacy_owner_claims_recover_loudly_without_freezing_call_flow_707
     assert!(function_fields.is_some() && parameter_fields.is_some());
     assert!(!function_annotations.is_empty() && !parameter_annotations.is_empty());
 
-    let caller_source = format!(
-        "import {{ approvalLimit }} from './{other_file}';\nexport function useOther(input) {{ const out = approvalLimit(input); return out; }}\n"
-    );
-    std::fs::write(root.path().join("main.js"), &caller_source).unwrap();
+    // #711 keeps the separate explicit-import limitation visible below. This caller uses
+    // the existing same-file binding so recovery cannot hide broken call/value-flow writers.
+    let caller_source =
+        "export function useOther(input) { const out = approvalLimit(input); return out; }\n";
     let other_function = SymbolId::from(format!(
         "ts-javascript-collision-v1 . . . {other_file}/approvalLimit()."
     ));
     let derived_other_parameter = crate::value_symbol(&other_function, "param", other_parameter);
     let other_return = crate::value_symbol(&other_function, "return", "value");
-    let caller = SymbolId::from("ts-javascript . . . main/useOther().");
+    let caller = SymbolId::from("ts-javascript . . . limits/useOther().");
     let caller_argument = crate::value_symbol(&caller, "param", "input");
     let caller_result = crate::value_symbol(&caller, "local", "out");
     store.meta_set_key("id_scheme", "4");
 
-    let owner_caller = SymbolId::from("ts-javascript . . . owner-caller/useOwner().");
+    let owner_caller = SymbolId::from("ts-javascript . . . limits/useOwner().");
     let forwarder = SymbolId::from("ts-javascript . . . forward/forwardValue().");
-    let owner_caller_source = format!(
-        "import {{ approvalLimit }} from './{}';\nexport function useOwner(input) {{ const out = approvalLimit(input); return out; }}\n",
-        observed_owner.location.file,
-    );
+    let owner_caller_source =
+        "export function useOwner(input) { const out = approvalLimit(input); return out; }\n";
     let forward_source = "export function forwardValue(value) { return value; }\n";
     let mut previous_digests = FAMILY.map(|file| store.file_digest(file).unwrap());
     // Upgrade, two normal B edits, then two edits where A adopts B's retired parameter name.
     // Every iteration starts from a reopened store; there is no in-process reservation.
     for revision in 0..5 {
-        if revision > 0 {
-            std::fs::write(
-                root.path().join(other_file),
-                format!("// next revision {revision}\n{other_source}"),
-            )
-            .unwrap();
-        }
+        std::fs::write(
+            root.path().join(other_file),
+            format!("// next revision {revision}\n{other_source}{caller_source}"),
+        )
+        .unwrap();
         // The future rename intentionally emits the exact retired slot ID under A's still-
         // protected bare function. Calling from A as well as into A exercises both sides:
         // call_value_flow derives the inbound parameter ID, but its missing-argument branch
@@ -1162,10 +1158,9 @@ fn conflicting_legacy_owner_claims_recover_loudly_without_freezing_call_flow_707
             };
             format!("// owner revision {revision}\n{original}")
         } else {
-            std::fs::write(root.path().join("owner-caller.js"), &owner_caller_source).unwrap();
             std::fs::write(root.path().join("forward.js"), forward_source).unwrap();
             format!(
-                "import {{ forwardValue }} from './forward.js';\n// owner revision {revision}\nexport function approvalLimit({other_parameter}) {{ const forwarded = forwardValue({other_parameter}); return forwarded; }}\n"
+                "import {{ forwardValue }} from './forward.js';\n// owner revision {revision}\nexport function approvalLimit({other_parameter}) {{ const forwarded = forwardValue({other_parameter}); return forwarded; }}\n{owner_caller_source}"
             )
         };
         std::fs::write(
@@ -1263,9 +1258,17 @@ fn conflicting_legacy_owner_claims_recover_loudly_without_freezing_call_flow_707
                     && edge
                         .location
                         .as_ref()
-                        .is_some_and(|loc| loc.file == "main.js")
+                        .is_some_and(|loc| loc.file == other_file)
             }),
-            "the imported call resolves to B, not to the bare function in A"
+            "the same-file call must resolve to B: {edges:?}"
+        );
+        assert!(
+            !edges.iter().any(|edge| {
+                edge.kind == wicked_estate_core::EdgeKind::Calls
+                    && edge.source == caller
+                    && edge.target == bare
+            }),
+            "B's caller must never bind A's bare function: {edges:?}"
         );
         let has_construct = |edge: &wicked_estate_core::Edge, name: &str| {
             edge.metadata
@@ -1288,7 +1291,7 @@ fn conflicting_legacy_owner_claims_recover_loudly_without_freezing_call_flow_707
                         && edge
                             .location
                             .as_ref()
-                            .is_some_and(|loc| loc.file == "main.js")
+                            .is_some_and(|loc| loc.file == other_file)
                 }),
                 "missing actual {construct} hop: {source} -> {target}"
             );
@@ -1315,7 +1318,7 @@ fn conflicting_legacy_owner_claims_recover_loudly_without_freezing_call_flow_707
                         && edge
                             .location
                             .as_ref()
-                            .is_some_and(|loc| loc.file == "owner-caller.js")
+                            .is_some_and(|loc| loc.file == observed_owner.location.file)
                 }),
                 "the real caller still resolves A after its parameter is withheld"
             );
@@ -1355,19 +1358,11 @@ fn conflicting_legacy_owner_claims_recover_loudly_without_freezing_call_flow_707
             assert_eq!(store.node_semantics(&bare).unwrap(), function_fields);
             assert_eq!(store.annotations(&bare).unwrap(), function_annotations);
             assert_eq!(
-                store.file_content("owner-caller.js").unwrap().as_deref(),
-                Some(owner_caller_source.as_str())
-            );
-            assert_eq!(
                 store.file_content("forward.js").unwrap().as_deref(),
                 Some(forward_source)
             );
         }
         assert_eq!(store.meta_get_key("unreadable_files").as_deref(), Some(""));
-        assert_eq!(
-            store.file_content("main.js").unwrap().as_deref(),
-            Some(caller_source.as_str())
-        );
         for file in FAMILY {
             let current_source = std::fs::read_to_string(root.path().join(file)).unwrap();
             assert_eq!(
@@ -1487,5 +1482,64 @@ fn removed_repeated_bare_definition_does_not_give_its_claims_to_the_remaining_ca
         } else {
             crate::SEMANTICS_DROPS.with(|notes| assert!(notes.borrow().is_empty()));
         }
+    }
+}
+
+#[test]
+fn explicit_import_of_same_stem_javascript_exports_remains_unresolved_711() {
+    // #711 fixes explicit-extension import-map binding in a separate resolver change;
+    // #712 records the split-identity delta. That fix must turn this into a positive
+    // edge to other_function while keeping the no-wrong-edge assertion for bare.
+    let root = tempfile::tempdir().unwrap();
+    for file in FAMILY {
+        std::fs::write(
+            root.path().join(file),
+            "export function approvalLimit(amount) { return amount; }\n",
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        root.path().join("main.js"),
+        "import { approvalLimit } from './limits.js';\nexport function useOther(input) { const out = approvalLimit(input); return out; }\n",
+    )
+    .unwrap();
+    let mut store = SqliteStore::in_memory().unwrap();
+    index_path(&mut store, root.path()).unwrap();
+    let bare = SymbolId::from("ts-javascript . . . limits/approvalLimit().");
+    let other_function =
+        SymbolId::from("ts-javascript-collision-v1 . . . limits.js/approvalLimit().");
+    let caller = SymbolId::from("ts-javascript . . . main/useOther().");
+    assert_eq!(
+        store.get_node(&bare).unwrap().unwrap().location.file,
+        "limits.cjs"
+    );
+    assert_eq!(
+        store
+            .get_node(&other_function)
+            .unwrap()
+            .unwrap()
+            .location
+            .file,
+        "limits.js"
+    );
+    assert!(store.get_node(&caller).unwrap().is_some());
+    assert!(
+        store
+            .file_call_refs("main.js")
+            .unwrap()
+            .iter()
+            .any(|reference| { reference.from == caller && reference.raw_name == "approvalLimit" }),
+        "the real extractor retains the call to resolve"
+    );
+    let edges = store.all_edges().unwrap();
+    for target in [&bare, &other_function] {
+        assert!(
+            !edges.iter().any(|edge| {
+                edge.kind == wicked_estate_core::EdgeKind::Calls
+                    && edge.source == caller
+                    && edge.target == *target
+            }),
+            "#711 currently leaves the explicit import unresolved, never misbound: {edges:?}"
+        );
     }
 }
