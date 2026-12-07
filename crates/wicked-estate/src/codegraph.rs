@@ -1371,9 +1371,10 @@ impl Prepared {
         nodes: &[&Node],
         mint_in: &HashSet<String>,
         text: &dyn Fn(&str) -> Option<String>,
+        unavailable: &HashSet<SymbolId>,
     ) -> Vec<Node> {
         let drops = *self.dropped_edges.lock().unwrap_or_else(|e| e.into_inner());
-        let ids = self.id_map(nodes, mint_in, text);
+        let ids = self.id_map(nodes, mint_in, text, unavailable);
         *self.dropped_edges.lock().unwrap_or_else(|e| e.into_inner()) = drops;
         ids.minted
     }
@@ -1388,13 +1389,15 @@ impl Prepared {
         nodes: &[&Node],
         mint_in: &HashSet<String>,
         text: &dyn Fn(&str) -> Option<String>,
+        unavailable: &HashSet<SymbolId>,
     ) -> IdMap {
         let mut map = IdMap::default();
         let mut sources: HashMap<String, Option<SourceLines>> = HashMap::new();
         // Estate candidates per (file, name, class).
         let mut estate: HashMap<(&str, &str, KindClass), Vec<&Node>> = HashMap::new();
         let mut files_lang: HashMap<&str, &Language> = HashMap::new();
-        let mut taken: HashSet<&SymbolId> = HashSet::new();
+        // Claims can outlive a removed node; never give its ID to a new definition.
+        let mut taken: HashSet<&SymbolId> = unavailable.iter().collect();
         for n in nodes {
             if !matches!(self.verdicts.get(&n.location.file), Some(Verdict::Ok)) {
                 continue;
@@ -2345,7 +2348,7 @@ mod tests {
         let nodes = store.all_nodes().unwrap();
         let node_refs: Vec<&Node> = nodes.iter().collect();
         let stored_text = |file: &str| store.file_content(file).ok().flatten();
-        let ids = prepared.id_map(&node_refs, &HashSet::new(), &stored_text);
+        let ids = prepared.id_map(&node_refs, &HashSet::new(), &stored_text, &HashSet::new());
         let line = text.lines().nth(1).unwrap();
         let at = |call: &str| (prefix.len() + line.find(call).unwrap()) as u32;
         let call = |col: u32| {

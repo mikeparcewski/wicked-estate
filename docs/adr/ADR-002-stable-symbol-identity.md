@@ -344,3 +344,72 @@ Existing indexes need full re-extraction to acquire the evidence and changed ove
 ids. The migration losses for changed ids described above still apply. Regression coverage lives
 in `treesitter.rs` and `tests/call_binding_identity.rs`; the latter checks overload call edges and
 merge evidence after SQLite chooses the same-file contribution.
+
+
+## Amendment 2026-12 — JavaScript family collisions (scheme 5, #707)
+
+Same-stem files with extensions in the JavaScript manifest row (`js`, `jsx`, `mjs`,
+`cjs`) are extracted together. The indexer compares complete legacy definition
+IDs before writing. Proven protected owners keep their stored IDs before any
+representative is selected. For remaining definitions, a definition precedes a
+declaration, then stored filename order chooses the representative. An available
+bare ID keeps the released literal spelling; other definitions use
+`ts-javascript-collision-v1 . . . <complete-filename>/<descriptor>`. Owned slots,
+edges, local bindings and structured value-flow references follow the selected
+owner. Distinct definitions, ordinary singletons, TypeScript, C/C++ and SCIP keep
+their literal identities. Repository labels remain part of the filename.
+
+A family is not divided at a chunk boundary, even when it exceeds an existing
+chunk cap; no new hard memory ceiling is claimed. Changed, deleted,
+codegraph-forced, importer/value-flow and homonym scheduling include current
+siblings. Missing, unreadable, changing or unextractable current members defer
+that family's current-file writes and digests for retry. Persistent pending
+entries are saved before a destructive batch and retain the family-specific
+reason after a restart or reduction to one surviving member. `unreadable_files`
+causes another attempt even when a source digest is unchanged. Completed entries
+are cleared after successful marker stamping. A global deletion can already have
+committed; deferred extraction does not restore the complete old family.
+
+Protection is tied to an owner, not to the representative position. A surviving
+definition whose identity can be proven keeps its annotated ID and owned slots
+through sibling changes and deletion. Semantic fields, including present empty
+strings, and typed annotation rows are claims; empty default semantic records
+alone are not. The indexer inspects owner-derived slots, including those present
+only in call-flow hints, and the existing 64 codegraph callable-ordinal slots.
+It does not move or merge typed rows and adds no lock against concurrent
+annotation writes.
+
+An ambiguous or deleted owner's ID is reserved against cross-file reassignment.
+The exception is a returning definition's own file-qualified collision ID: it may
+reattach that ID's orphan claims when no stored node exists, the ID is not
+reserved or already assigned, and pending owners are a subset of that file.
+An orphan bare ID remains unavailable. Claims on a deleted representative's bare
+ID can therefore require explicit reattachment to the returning definition's new
+collision ID. Allocation otherwise retains representative-first ordering among
+unprotected definitions.
+
+Ambiguous repeated occurrences and incompatible legacy function/parameter claims
+use explicit recovery. Only a definition with no safe identity is omitted;
+unrelated definitions and current file content continue. Typed rows remain on
+their original IDs. `JS-ID-PRESERVATION-RECOVERY` identifies affected IDs and the
+recovery action. Lost semantic fields use `SEMANTICS-DROPPED` and the existing
+per-symbol requirement/description output. Upgrade-only parameter conflicts can
+be reattached with `annotate`; the indexer does not guess an owner. A serialized
+reference check rejects a rewrite if an unknown payload still names a renamed
+ID.
+
+The reserved-ID set is applied to native facts, later call-derived value-flow
+facts and the codegraph writer's allocation/import path. Recorded call refs
+preserve the rewritten owner IDs. When a backend has no readable recorded refs
+for a JavaScript-family file, caller-side value-flow recovery skips reparsing
+that file: a fresh canonical parse could recreate a reserved bare prefix.
+This degrades caller-side value flow on such backends; it does not claim complete
+Postgres flow recovery. Non-family fallback and readable recorded refs retain
+their existing behavior. No accumulating reservation journal or new public
+store trait is introduced.
+
+The explicit-extension resolver correction in #711 is a prerequisite for this
+amendment: its real-index acceptance must bind the intended same-stem function
+and no sibling. Extensionless imports can remain ambiguous. Rust filename
+ordering determines an unprotected representative; parity with historical
+PostgreSQL representatives under non-C collation remains unverified.
