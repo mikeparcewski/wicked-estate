@@ -1383,3 +1383,14 @@ fn a_default_exported_identifier_beside_a_wildcard_binds_the_default_import_720(
         "f()",
     );
 }
+
+#[test]
+fn a_default_export_function_beside_a_named_route_binds_the_default_import_720() {
+    // Not a duplicate export: the default is the bridge's own `f`, the named `f` is impl's. A
+    // default import names the bridge's `f`.
+    assert_default_export_binds_the_bridge(
+        "export default function f() { return 2; }\nexport { f } from './impl.mjs';\n",
+        NodeKind::Function,
+        "f()",
+    );
+}
