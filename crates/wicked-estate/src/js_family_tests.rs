@@ -2,7 +2,7 @@
 
 use crate::{
     TEST_EXTRACT_CHUNK_LIMITS, TEST_INDEX_WRITE_HOOK, TEST_MAX_EXTRACTIONS, index_path,
-    tests::ReadFailGuard,
+    semantics_survive_reindex_tests::ReadFailGuard,
 };
 use std::collections::BTreeSet;
 use std::path::Path;
