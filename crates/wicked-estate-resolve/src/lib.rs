@@ -54,7 +54,7 @@ pub mod scip;
 pub use scip::{ScipEvidence, scip_evidence};
 
 use wicked_estate_core::{
-    Edge, EdgeKind, NodeKind, ResolutionTier, Resolver, Result, SymbolIndex, UnresolvedRef,
+    Edge, EdgeKind, Node, NodeKind, ResolutionTier, Resolver, Result, SymbolIndex, UnresolvedRef,
 };
 
 /// Resolve references to unique same-name project symbols. Confidence comes from the tier
@@ -74,7 +74,7 @@ impl Resolver for NameResolver {
     fn resolve(&self, refs: &[UnresolvedRef], index: &dyn SymbolIndex) -> Result<Vec<Edge>> {
         let mut out = Vec::new();
         for r in refs {
-            if routed_elsewhere(r) {
+            if routed_elsewhere(r, index) {
                 continue;
             }
             let mut candidates = index.by_name(&r.raw_name);
@@ -152,8 +152,11 @@ fn record_overloads(edge: &mut Edge, count: usize) {
 /// A `local-binding:` ref (wicked-estate#486) is skipped too: a local's name is not a global
 /// name. `ScopedNameResolver` binds its `<symbol>` form through [`bind_local`] before this check.
 /// An `import-alias:` ref likewise belongs only to `ImportMapResolver`, within its hinted module.
+/// A recognized explicit relative import belongs to `ImportMapResolver`. It hands the ref to
+/// the name tiers only when the named file exists but yields no single definition. A missing
+/// or root-escaping target cannot be satisfied by a homonym elsewhere (#711).
 /// A `codegraph:` ref is one codegraph left unresolved in a file it owns; nothing here binds it.
-fn routed_elsewhere(r: &UnresolvedRef) -> bool {
+fn routed_elsewhere(r: &UnresolvedRef, index: &dyn SymbolIndex) -> bool {
     use wicked_estate_core::refs::apexlang_ref::{CONTAINER_PREFIX, PREFIX};
     use wicked_estate_core::refs::{
         CODEGRAPH_REF_PREFIX, IMPORT_ALIAS_PREFIX, LOCAL_BINDING_PREFIX,
@@ -164,6 +167,8 @@ fn routed_elsewhere(r: &UnresolvedRef) -> bool {
         || r.raw_name.starts_with(IMPORT_ALIAS_PREFIX)
         || r.raw_name.starts_with(CODEGRAPH_REF_PREFIX)
         || cobol_role(r).is_some()
+        || import_call(r)
+            .is_some_and(|(_, _, module)| explicit_relative_conventions(r, index, module).is_some())
 }
 
 /// The target of a `local-binding:<name>:<symbol>` ref: exactly that symbol, the definition the
@@ -432,7 +437,7 @@ impl Resolver for ScopedNameResolver {
                 }
                 continue;
             }
-            if routed_elsewhere(r) {
+            if routed_elsewhere(r, index) {
                 continue;
             }
             let mut candidates = index.by_name(&r.raw_name);
@@ -704,6 +709,252 @@ fn cobol_targets(
 
 // ── ImportMapResolver ─────────────────────────────────────────────────────────
 
+/// The extractor's relevant import entry, including its encoded local/export alias.
+fn import_call(r: &UnresolvedRef) -> Option<(&str, &str, &str)> {
+    if r.kind != EdgeKind::Calls {
+        return None;
+    }
+    let (local, original) = if let Some(alias) = r
+        .raw_name
+        .strip_prefix(wicked_estate_core::refs::IMPORT_ALIAS_PREFIX)
+    {
+        let (local, original) = alias.split_once(':')?;
+        if local.is_empty() || original.is_empty() {
+            return None;
+        }
+        (local, original)
+    } else {
+        (r.raw_name.as_str(), r.raw_name.as_str())
+    };
+    let module = r.hints.get("imports")?.get(local)?.as_str()?;
+    Some((local, original, module))
+}
+
+/// Recognized explicit relative imports own their call's resolution (#711). A name-only
+/// guess must not compete with the imported file, even when that file has not been indexed.
+/// No convention is inferred from a filename; unknown and extensionless imports keep their
+/// existing behavior, including Python's dotted modules.
+fn explicit_relative_conventions(
+    r: &UnresolvedRef,
+    index: &dyn SymbolIndex,
+    module: &str,
+) -> Option<&'static relative_import::LanguageConventions> {
+    use relative_import::{ImportConventions, SpecExt, parse_spec_ext};
+    if !(module.starts_with("./") || module.starts_with("../")) {
+        return None;
+    }
+    static CONVENTIONS: std::sync::OnceLock<ImportConventions> = std::sync::OnceLock::new();
+    let caller = index.get(&r.from)?;
+    let conv = CONVENTIONS
+        .get_or_init(ImportConventions::embedded)
+        .for_language(caller.language.as_str())?;
+    matches!(parse_spec_ext(module, conv).1, SpecExt::Known(_)).then_some(conv)
+}
+
+/// Select the first EXISTING file in the configured extension order, before looking for an
+/// export in it. A later twin's matching symbol cannot replace a missing export in that file.
+fn explicit_relative_file(
+    file: &str,
+    module: &str,
+    conv: &relative_import::LanguageConventions,
+    files: &std::collections::HashSet<String>,
+    scope_prefix: Option<&str>,
+) -> Option<String> {
+    use relative_import::{SpecExt, join_with_root_guard, normalise_seps, parse_spec_ext};
+    let file = normalise_seps(file);
+    // Match RelativeImportResolver: a repository label is not a directory that `..` may pop.
+    let relative_file = match scope_prefix {
+        Some(prefix) => file.strip_prefix(prefix)?,
+        None => file.as_str(),
+    };
+    let joined = join_with_root_guard(dir_of(relative_file), module)?;
+    let joined = match scope_prefix {
+        Some(prefix) => format!("{prefix}{joined}"),
+        None => joined,
+    };
+    let mut probes = Vec::new();
+    if module.ends_with('/') {
+        for base in &conv.index_names {
+            for extension in &conv.probe_exts {
+                probes.push(format!("{joined}/{base}.{extension}"));
+            }
+        }
+    } else {
+        let (stem, extension) = parse_spec_ext(&joined, conv);
+        match extension {
+            SpecExt::Known(extension) => {
+                if let Some(remapped) = conv.remap.get(&extension) {
+                    probes.extend(
+                        remapped
+                            .iter()
+                            .map(|extension| format!("{stem}.{extension}")),
+                    );
+                } else {
+                    probes.push(joined);
+                }
+            }
+            SpecExt::Unknown => probes.push(joined),
+            SpecExt::None => {
+                for extension in &conv.probe_exts {
+                    probes.push(format!("{joined}.{extension}"));
+                }
+                for base in &conv.index_names {
+                    for extension in &conv.probe_exts {
+                        probes.push(format!("{joined}/{base}.{extension}"));
+                    }
+                }
+            }
+        }
+    }
+    probes
+        .into_iter()
+        .find(|candidate| files.contains(candidate))
+}
+
+/// File facts are captured by the actual extractor. A re-export is a route to another file,
+/// never permission to search the whole repository for a matching name.
+struct ImportFiles {
+    paths: std::collections::HashSet<String>,
+    files: std::collections::HashMap<String, Node>,
+}
+
+impl ImportFiles {
+    fn build(index: &dyn SymbolIndex) -> Result<Self> {
+        let mut paths = std::collections::HashSet::new();
+        let mut files = std::collections::HashMap::new();
+        for node in index.all_nodes()? {
+            if node.location.file.is_empty() {
+                continue;
+            }
+            let path = relative_import::normalise_seps(&node.location.file);
+            if node.kind == NodeKind::File || wicked_estate_core::is_structural_symbol(&node) {
+                paths.insert(path.clone());
+            }
+            if node.kind == NodeKind::File {
+                files.insert(path, node);
+            }
+        }
+        Ok(Self { paths, files })
+    }
+
+    fn call_targets(
+        &self,
+        target: &str,
+        name: &str,
+        r: &UnresolvedRef,
+        index: &dyn SymbolIndex,
+        scope_prefix: Option<&str>,
+        from_family: Option<&str>,
+    ) -> Vec<Node> {
+        const MAX_DEPTH: usize = 32;
+        const MAX_STATES: usize = 256;
+        static CONVENTIONS: std::sync::OnceLock<relative_import::ImportConventions> =
+            std::sync::OnceLock::new();
+        let conventions = CONVENTIONS.get_or_init(relative_import::ImportConventions::embedded);
+        let mut pending =
+            std::collections::VecDeque::from([(target.to_string(), name.to_string(), 0)]);
+        let mut visited = std::collections::HashSet::new();
+        let mut found = std::collections::BTreeMap::new();
+        while let Some((file, name, depth)) = pending.pop_front() {
+            if !visited.insert((file.clone(), name.clone())) {
+                continue;
+            }
+            // A partial walk could hide another wildcard target. Refuse the entire result
+            // if the bounded walk cannot establish uniqueness.
+            if depth > MAX_DEPTH || visited.len() > MAX_STATES {
+                return Vec::new();
+            }
+            let local: Vec<_> = index
+                .by_name(&name)
+                .into_iter()
+                .filter(|n| {
+                    n.symbol != r.from
+                        && admissible_target(&r.kind, n)
+                        && visible_by_name(&r.kind, n)
+                        && family_compatible(index, from_family, n)
+                        && relative_import::normalise_seps(&n.location.file) == file
+                })
+                .collect();
+            if !local.is_empty() {
+                for node in local {
+                    found.insert(node.symbol.clone(), node);
+                }
+                continue;
+            }
+            let Some(owner) = self.files.get(&file) else {
+                continue;
+            };
+            if owner
+                .metadata
+                .get("js_reexports_incomplete")
+                .and_then(|v| v.as_bool())
+                == Some(true)
+            {
+                return Vec::new();
+            }
+            let Some(routes) = owner
+                .metadata
+                .get("js_reexports")
+                .and_then(|v| v.as_array())
+            else {
+                continue;
+            };
+            let Some(conv) = conventions.for_language(owner.language.as_str()) else {
+                continue;
+            };
+            // An explicit name takes precedence over wildcard exports. Wildcards never
+            // forward default; unsupported shapes contribute no route.
+            let has_named = routes
+                .iter()
+                .any(|route| route["exported"].as_str() == Some(name.as_str()));
+            for route in routes {
+                if route["exported"].as_str() == Some(name.as_str()) && route["imported"].is_null()
+                {
+                    return Vec::new();
+                }
+                let (Some(exported), Some(imported), Some(module)) = (
+                    route["exported"].as_str(),
+                    route["imported"].as_str(),
+                    route["module"].as_str(),
+                ) else {
+                    continue;
+                };
+                let next_name = if has_named {
+                    if exported != name {
+                        continue;
+                    }
+                    // Renamed re-exports remain outside this regression correction.
+                    // Refusing them must not expose an unrelated same-named definition.
+                    if imported != exported {
+                        return Vec::new();
+                    }
+                    imported
+                } else if exported == "*" && imported == "*" && name != "default" {
+                    &name
+                } else {
+                    continue;
+                };
+                if !(module.starts_with("./") || module.starts_with("../")) {
+                    return Vec::new();
+                }
+                if let Some(next_file) =
+                    explicit_relative_file(&file, module, conv, &self.paths, scope_prefix)
+                {
+                    if pending.len() >= MAX_STATES {
+                        return Vec::new();
+                    }
+                    pending.push_back((next_file, next_name.to_string(), depth + 1));
+                } else {
+                    // An unavailable branch could export the same name. Do not choose a
+                    // different wildcard branch using an incomplete module inventory.
+                    return Vec::new();
+                }
+            }
+        }
+        found.into_values().collect()
+    }
+}
+
 /// Strip a leading `./` or `../` from a path component so bare file stems can be compared.
 fn stem_of(path: &str) -> &str {
     // Trim optional leading path separators and dots.
@@ -778,20 +1029,37 @@ fn normalise_relative_path(path: &str) -> String {
 ///
 /// **Resolution logic for a ref with `raw_name = N`:**
 /// 1. Look up `hints["imports"][N]` to find the module source `M` the name was imported from.
-/// 2. Collect all candidates named `N` from the index (callable nodes only for `Calls` refs).
+/// 2. Collect admissible Calls candidates named `N`; legacy module matching remains
+///    restricted to Function/Method/Constructor targets.
 /// 3. Remove self-candidates.
-/// 4. Among the remaining candidates, keep those whose `location.file` plausibly matches `M`
-///    using [`file_matches_module`] (relative-path resolution + suffix matching).
+/// 4. Recognized explicit relative extensions select the first existing full path from the
+///    importer's configured extension order. Follow the selected file's parsed named or
+///    wildcard re-exports through exact rooted paths (32 hops/256 states maximum), and require
+///    one final definition family. Other specs retain [`file_matches_module`]'s existing
+///    stem/suffix behavior.
 /// 5. If one overload family matches → emit an edge per member at `ImportMap` confidence with
 ///    `metadata["via"] = "import-map"`.
-/// 6. If zero or multiple overload families match → skip (leave for precise tiers).
+/// 6. If an explicit file exists but yields zero or multiple overload families, resolve through
+///    the released name tiers (`NameResolver` and `ScopedNameResolver`), preserving their
+///    provenance and confidence. Missing/root-escaping files never take this fallback. Other
+///    specifiers with no single family are skipped (left for precise tiers).
 ///
 /// For `import-alias:<local>:<original>`, look up the module by `<local>` and search for
-/// `<original>` only within that module. If there are no matches, try `<local>` in the same
-/// module (an export-side alias). Ambiguous original-name matches never trigger fallback.
+/// `<original>` only within that module. Recognized explicit paths require that original name:
+/// a matching local name is not evidence of an export alias. Legacy module matching still tries
+/// `<local>` when no original-name candidate matches; ambiguity never triggers that fallback.
 /// Neither bare name is exposed to the name-only tiers.
 ///
 /// If `hints["imports"]` is absent, the ref is skipped (nothing to contribute).
+/// Explicit-file selection requires `SymbolIndex::all_nodes` enumeration: nonempty file paths
+/// on File nodes or structural symbols establish the indexed file set. File nodes retain
+/// priority for empty/exportless files; an index using the default empty enumeration cannot
+/// supply this evidence. Re-export metadata comes from actual JS/TS export-from syntax on
+/// File nodes. When the named file exists but yields no single definition, resolution falls
+/// back to 0.39.1's name resolution, including its known wrong targets for unexported names,
+/// cyclic barrels and renamed re-exports whose aliases name unrelated definitions. The fallback
+/// does not invoke `InfraResolver`. Direct-file names still do not model a complete ECMAScript
+/// export table (including default imports).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ImportMapResolver;
 
@@ -809,62 +1077,99 @@ impl wicked_estate_core::Resolver for ImportMapResolver {
         refs: &[wicked_estate_core::UnresolvedRef],
         index: &dyn wicked_estate_core::SymbolIndex,
     ) -> wicked_estate_core::Result<Vec<wicked_estate_core::Edge>> {
+        self.resolve_in_scope(refs, index, None)
+    }
+}
+
+impl ImportMapResolver {
+    /// Resolve against a repo labelled with `"<label>/"`, or an unlabelled repo with `None`.
+    /// The unit `ImportMapResolver` remains the unlabelled constructor for existing callers.
+    pub fn with_scope(scope_prefix: Option<&str>) -> impl Resolver + 'static {
+        ScopedImportMapResolver {
+            prefix: scope_prefix.map(str::to_string),
+        }
+    }
+
+    fn resolve_in_scope(
+        &self,
+        refs: &[UnresolvedRef],
+        index: &dyn SymbolIndex,
+        scope_prefix: Option<&str>,
+    ) -> Result<Vec<Edge>> {
         let mut out = Vec::new();
+        let mut files = None;
 
         for r in refs {
-            // Only handle Calls refs; other kinds don't benefit from import-map scoping.
-            if r.kind != wicked_estate_core::EdgeKind::Calls {
+            let Some((local, original, module_src)) = import_call(r) else {
                 continue;
-            }
-
-            // Retrieve the imports map from hints, if present.
-            let imports_obj = match r.hints.get("imports").and_then(|v| v.as_object()) {
-                Some(obj) => obj,
-                None => continue,
             };
-
-            let (local, original) = if let Some(alias) = r
-                .raw_name
-                .strip_prefix(wicked_estate_core::refs::IMPORT_ALIAS_PREFIX)
-            {
-                match alias.split_once(':') {
-                    Some((local, original)) if !local.is_empty() && !original.is_empty() => {
-                        (local, original)
+            let explicit_file =
+                if let Some(conv) = explicit_relative_conventions(r, index, module_src) {
+                    if files.is_none() {
+                        files = Some(ImportFiles::build(index)?);
                     }
-                    _ => continue,
-                }
-            } else {
-                (r.raw_name.as_str(), r.raw_name.as_str())
-            };
+                    let Some(target) = explicit_relative_file(
+                        &r.location.file,
+                        module_src,
+                        conv,
+                        &files.as_ref().expect("built above").paths,
+                        scope_prefix,
+                    ) else {
+                        continue;
+                    };
+                    Some(target)
+                } else {
+                    None
+                };
 
-            // Look up the module by the local name, including when the ref encodes an alias.
-            let module_src = match imports_obj.get(local).and_then(|v| v.as_str()) {
-                Some(m) => m,
-                None => continue, // this name isn't in the import map — skip
-            };
-
-            // Collect callable candidates for this name (D1 admissibility + D5 family guard
-            // run pre-ranking, alongside the callable filter — same placement as
-            // ScopedNameResolver).
+            // Exact-file imports retain the D1 Calls keep-set (including classes and
+            // function-valued bindings). Legacy module guessing stays callable-only.
+            // Admissibility, visibility and family checks still run before ranking.
             let from_fam = from_family(index, &r.from);
             let ref_dir = dir_of(r.location.file.as_str());
             let module_candidates = |name: &str| {
                 let mut candidates = index.by_name(name);
                 candidates.retain(|n| admissible_target(&r.kind, n) && visible_by_name(&r.kind, n));
-                candidates.retain(|n| is_callable(&n.kind));
+                if explicit_file.is_none() {
+                    candidates.retain(|n| is_callable(&n.kind));
+                }
                 candidates.retain(|n| n.symbol != r.from); // no self-edges
                 candidates.retain(|n| family_compatible(index, from_fam.as_deref(), n));
-                candidates
-                    .retain(|n| file_matches_module(n.location.file.as_str(), ref_dir, module_src));
+                candidates.retain(|n| match &explicit_file {
+                    Some(target) => relative_import::normalise_seps(&n.location.file) == *target,
+                    None => file_matches_module(n.location.file.as_str(), ref_dir, module_src),
+                });
                 candidates
             };
-            let mut matched = module_candidates(original);
-            if matched.is_empty() && original != local {
+            let mut matched = if let Some(target) = &explicit_file {
+                files.as_ref().expect("built above").call_targets(
+                    target,
+                    original,
+                    r,
+                    index,
+                    scope_prefix,
+                    from_fam.as_deref(),
+                )
+            } else {
+                module_candidates(original)
+            };
+            if explicit_file.is_none() && matched.is_empty() && original != local {
                 matched = module_candidates(local);
             }
 
             // Emit every overload when import-scoping leaves one logical definition (#377).
             if !one_overload_family(matched.iter()) {
+                // The named file exists but yields no single definition: an export form this
+                // lookup does not model, or one it refuses. Resolve exactly as 0.39.1 did, through
+                // the name tiers, so no released edge is lost (#715). A missing or root-escaping
+                // file never reaches this point (`explicit_relative_file` returned None above).
+                if explicit_file.is_some() {
+                    let mut released = r.clone();
+                    released.hints.remove("imports");
+                    let one = std::slice::from_ref(&released);
+                    out.extend(NameResolver.resolve(one, index)?);
+                    out.extend(ScopedNameResolver.resolve(one, index)?);
+                }
                 continue;
             }
 
@@ -891,6 +1196,25 @@ impl wicked_estate_core::Resolver for ImportMapResolver {
         }
 
         Ok(out)
+    }
+}
+
+// Own the optional scope without changing the public unit resolver's construction syntax.
+struct ScopedImportMapResolver {
+    prefix: Option<String>,
+}
+
+impl Resolver for ScopedImportMapResolver {
+    fn id(&self) -> &str {
+        ImportMapResolver.id()
+    }
+
+    fn tier(&self) -> ResolutionTier {
+        ImportMapResolver.tier()
+    }
+
+    fn resolve(&self, refs: &[UnresolvedRef], index: &dyn SymbolIndex) -> Result<Vec<Edge>> {
+        ImportMapResolver.resolve_in_scope(refs, index, self.prefix.as_deref())
     }
 }
 
@@ -928,8 +1252,10 @@ impl wicked_estate_core::Resolver for ImportMapResolver {
 ///
 /// ## Non-interference with code resolvers
 ///
-/// [`ScopedNameResolver`] and [`ImportMapResolver`] keep **callable** candidates only for
-/// `Calls` refs (Function/Method/Constructor), so they never bind a resource node.
+/// [`ScopedNameResolver`] and legacy import-map name guessing keep **callable** candidates
+/// only for `Calls` refs (Function/Method/Constructor). Explicit relative import routing
+/// instead selects one file first and applies the D1 admissibility contract, preserving
+/// Class/Constant/Variable bindings while refusing unrelated infrastructure resources.
 /// [`NameResolver`] rejects the D1 deny-list (`Import` for every ref kind; for `Calls` also
 /// Interface/Trait/TypeAlias/Enum/Field/Parameter/File/Namespace and the rules-engine kinds) —
 /// the deny-list does NOT include `Other(..)`, but kubernetes/cloudformation resource nodes now
@@ -981,7 +1307,7 @@ impl Resolver for InfraResolver {
         let mut out = Vec::new();
 
         for r in refs {
-            if routed_elsewhere(r) {
+            if routed_elsewhere(r, index) {
                 continue;
             }
             // Look up all nodes that have this name.
@@ -1962,6 +2288,69 @@ mod tests {
     }
 
     #[test]
+    fn explicit_import_enumerates_structural_paths_and_keeps_exportless_file_priority_711() {
+        let caller = node_lang("minimal_caller", "run", "src/main.js", "javascript");
+        let target = node_lang("minimal_pick", "pick", "src/target.ts", "typescript");
+        let mut reference = import_ref("minimal_caller", "src/main.js", "pick", "./target.js");
+        reference.from = caller.symbol.clone();
+        let mut index = VecIndex(vec![caller, target.clone()]);
+        assert!(index.0.iter().all(|node| node.kind != NodeKind::File));
+
+        let edges = ImportMapResolver
+            .resolve(std::slice::from_ref(&reference), &index)
+            .unwrap();
+        assert_eq!(
+            edges.len(),
+            1,
+            "structural paths must support a minimal index"
+        );
+        let edge = &edges[0];
+        assert_eq!(edge.source, reference.from);
+        assert_eq!(edge.target, target.symbol);
+        assert_eq!(edge.kind, EdgeKind::Calls);
+        assert_eq!(edge.location.as_ref(), Some(&reference.location));
+        assert_eq!(edge.resolved_by, "import-map-resolver");
+        assert_eq!(edge.confidence, Confidence::new(0.63));
+        assert_eq!(
+            edge.metadata.get("via"),
+            Some(&serde_json::json!("import-map"))
+        );
+
+        // A real File node is still file-existence evidence when it has no matching definition.
+        index.0.push(Node::new(
+            Symbol::file("src/target.js").id(),
+            NodeKind::File,
+            "target.js",
+            Language::new("javascript"),
+            Location::new("src/target.js", Span::ZERO),
+        ));
+        // 0.39.1 parity, Known limit W5: the existing exportless file allows name-tier fallback.
+        // This raw resolver seam returns both tiers; the production pipeline deduplicates them.
+        let fallback = ImportMapResolver
+            .resolve(std::slice::from_ref(&reference), &index)
+            .unwrap();
+        assert_eq!(fallback.len(), 2, "both released name tiers: {fallback:?}");
+        for (resolver, confidence, scope) in [
+            ("name-resolver", 0.6, None),
+            ("scoped-name-resolver", 0.62, Some("same-dir")),
+        ] {
+            let matched: Vec<_> = fallback
+                .iter()
+                .filter(|edge| edge.resolved_by == resolver)
+                .collect();
+            assert_eq!(matched.len(), 1);
+            let edge = matched[0];
+            assert_eq!(edge.source, reference.from);
+            assert_eq!(edge.target, target.symbol);
+            assert_eq!(edge.kind, EdgeKind::Calls);
+            assert_eq!(edge.location.as_ref(), Some(&reference.location));
+            assert_eq!(edge.provenance, wicked_estate_core::Provenance::ImportMap);
+            assert_eq!(edge.confidence, Confidence::new(confidence));
+            assert_eq!(edge.metadata.get("scope").and_then(|v| v.as_str()), scope);
+        }
+    }
+
+    #[test]
     fn name_tiers_skip_local_js_definitions_but_exact_binding_reaches_them() {
         let mut local = fn_node_at("Card", "src/caller.tsx");
         local
@@ -2500,6 +2889,53 @@ mod tests {
             EdgeKind::Other("depends_on".to_string()),
             Location::new(from_addr, Span::ZERO),
         )
+    }
+
+    #[test]
+    fn explicit_import_missing_file_does_not_bind_an_unrelated_infra_resource_711() {
+        let caller = node_lang("infra_import_caller", "run", "src/main.js", "javascript");
+        let target = resource_node("pick");
+        let dependent = resource_node("consumer");
+        let index = VecIndex(vec![caller.clone(), target.clone(), dependent.clone()]);
+        let mut imported = import_ref(
+            "infra_import_caller",
+            "src/main.js",
+            "pick",
+            "./lib/target.js",
+        );
+        imported.from = caller.symbol.clone();
+        assert!(
+            index
+                .all_nodes()
+                .unwrap()
+                .iter()
+                .all(|node| node.location.file != "src/lib/target.js"),
+            "the intended explicit-import file is absent"
+        );
+        assert_eq!(index.by_name("pick").len(), 1);
+        assert!(
+            InfraResolver
+                .resolve(std::slice::from_ref(&imported), &index)
+                .unwrap()
+                .is_empty(),
+            "an exclusive resource-name match cannot override an explicit JavaScript import"
+        );
+
+        // The same resource remains a valid declared infrastructure dependency. Running both
+        // refs together makes an unconditional refusal fail this control as well.
+        let dependency = depends_on_ref("consumer", "pick");
+        let edges = InfraResolver
+            .resolve(&[imported, dependency.clone()], &index)
+            .unwrap();
+        assert_eq!(edges.len(), 1);
+        let edge = &edges[0];
+        assert_eq!(edge.source, dependent.symbol);
+        assert_eq!(edge.target, target.symbol);
+        assert_eq!(edge.kind, dependency.kind);
+        assert_eq!(edge.location.as_ref(), Some(&dependency.location));
+        assert_eq!(edge.resolved_by, "infra-resolver");
+        assert_eq!(edge.confidence, Confidence::new(1.0));
+        assert_eq!(edge.provenance, wicked_estate_core::Provenance::Parsed);
     }
 
     /// Core scenario (W9.4): `aws_eip.ip` depends_on `aws_instance.web`.

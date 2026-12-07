@@ -400,7 +400,7 @@ fn dequote(raw: &str) -> &str {
 
 /// Stored paths are `/`-normalised at index time; a `\` can still arrive from a hand-built
 /// index or a Windows-era row — normalise defensively.
-fn normalise_seps(path: &str) -> String {
+pub(crate) fn normalise_seps(path: &str) -> String {
     if path.contains('\\') {
         path.replace('\\', "/")
     } else {
@@ -421,7 +421,7 @@ fn parent_dir(path: &str) -> &str {
 /// Join `dir` + `spec` segment-wise. Returns `None` (PARK) when a `..` would pop below the
 /// repo root — the silent-pop underflow in `normalise_relative_path` is the false-bind class
 /// this replaces (D01-1) — or when the spec resolves to the root itself.
-fn join_with_root_guard(dir: &str, spec: &str) -> Option<String> {
+pub(crate) fn join_with_root_guard(dir: &str, spec: &str) -> Option<String> {
     let mut parts: Vec<&str> = dir
         .split('/')
         .filter(|s| !s.is_empty() && *s != ".")
