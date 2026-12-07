@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: MIT
+//! #707: same-stem JavaScript files must retain their own definitions and value slots.
+//! The real CLI writes the graph. Readback pins literal identities, file ownership
+//! and edges, including the per-symbol case that a filename-only winner gets wrong.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+use serde_json::Value;
+use wicked_estate_core::{EdgeKind, GraphRead, NodeKind, SymbolId, edge_tags};
+use wicked_estate_store::SqliteStore;
+
+struct Fixture {
+    scratch: tempfile::TempDir,
+    input: PathBuf,
+    home: PathBuf,
+    db: PathBuf,
+}
+
+impl Fixture {
+    fn new(files: &[(&str, &str)]) -> Self {
+        let scratch = tempfile::tempdir().unwrap();
+        let input = scratch.path().join("input");
+        let home = scratch.path().join("home");
+        fs::create_dir(&input).unwrap();
+        for name in [
+            "tmp",
+            "config",
+            "cache",
+            "appdata",
+            "localappdata",
+            "wicked",
+        ] {
+            fs::create_dir_all(home.join(name)).unwrap();
+        }
+        for (name, text) in files {
+            let path = input.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let db = scratch.path().join("graph.db");
+        Self {
+            scratch,
+            input,
+            home,
+            db,
+        }
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_wicked-estate"));
+        command.env_clear();
+        for (key, value) in std::env::vars_os() {
+            if matches!(
+                key.to_string_lossy().to_ascii_uppercase().as_str(),
+                "SYSTEMROOT" | "WINDIR" | "COMSPEC" | "PATHEXT" | "SYSTEMDRIVE"
+            ) {
+                command.env(key, value);
+            }
+        }
+        if let Some(path) = std::env::var_os("PATH") {
+            command.env(
+                "PATH",
+                std::env::join_paths(std::env::split_paths(&path).filter(|p| p.is_absolute()))
+                    .expect("absolute PATH"),
+            );
+        }
+        let output = command
+            .current_dir(&self.input)
+            .args(args)
+            .arg("--db")
+            .arg(&self.db)
+            .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
+            .env("APPDATA", self.home.join("appdata"))
+            .env("LOCALAPPDATA", self.home.join("localappdata"))
+            .env("TMPDIR", self.home.join("tmp"))
+            .env("TMP", self.home.join("tmp"))
+            .env("TEMP", self.home.join("tmp"))
+            .env("XDG_CONFIG_HOME", self.home.join("config"))
+            .env("XDG_CACHE_HOME", self.home.join("cache"))
+            .env("WICKED_HOME", self.home.join("wicked"))
+            .env("GIT_CEILING_DIRECTORIES", self.scratch.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("NoDefaultCurrentDirectoryInExePath", "1")
+            .env(
+                "WICKED_ESTATE_EMIT_PROGRAM",
+                self.scratch.path().join("missing-bus-emitter"),
+            )
+            .env(
+                "WICKED_ESTATE_EMIT_DEADLETTER",
+                self.scratch.path().join("emit.ndjson"),
+            )
+            .output()
+            .expect("spawn wicked-estate");
+        assert!(
+            output.status.success(),
+            "{args:?}: status={}\nstdout={}\nstderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    }
+
+    fn index(&self) {
+        self.run(&["index", "."]);
+    }
+
+    fn functions(&self) -> BTreeMap<(String, String), String> {
+        let output = self.run(&["nodes", "--json"]);
+        let rows: Vec<Value> = serde_json::from_slice(&output.stdout).expect("nodes JSON array");
+        let mut functions = BTreeMap::new();
+        for row in rows.iter().filter(|row| row["kind"] == "Function") {
+            let key = (
+                row["file"].as_str().unwrap().to_string(),
+                row["name"].as_str().unwrap().to_string(),
+            );
+            assert!(
+                functions
+                    .insert(key.clone(), row["symbol_id"].as_str().unwrap().to_string())
+                    .is_none(),
+                "unexpected duplicate definition for {key:?}: {rows:?}"
+            );
+        }
+        functions
+    }
+
+    fn assert_functions(&self, expected: &[(&str, &str, &str)]) {
+        let expected: BTreeMap<_, _> = expected
+            .iter()
+            .map(|&(file, name, id)| ((file.to_string(), name.to_string()), id.to_string()))
+            .collect();
+        assert_eq!(self.functions(), expected);
+    }
+
+    fn store(&self) -> SqliteStore {
+        SqliteStore::open_readonly(self.db.to_str().unwrap()).expect("CLI-created graph")
+    }
+}
+
+#[test]
+fn four_same_stem_javascript_files_keep_definitions_and_owned_slots_707() {
+    let fixture = Fixture::new(&[
+        (
+            "src/limits.cjs",
+            "export function approvalLimit(cjsAmount) { return cjsAmount; }\n",
+        ),
+        (
+            "src/limits.js",
+            "export function approvalLimit(jsAmount) { return jsAmount; }\n",
+        ),
+        (
+            "src/limits.jsx",
+            "export function approvalLimit(jsxAmount) { return jsxAmount; }\n",
+        ),
+        (
+            "src/limits.mjs",
+            "export function approvalLimit(mjsAmount) { return mjsAmount; }\n",
+        ),
+    ]);
+    fixture.index();
+    let functions = fixture.functions();
+    assert_eq!(
+        functions.len(),
+        4,
+        "all four source definitions must remain visible, not one shared projection: {functions:?}"
+    );
+    let expected = [
+        (
+            "src/limits.cjs",
+            "ts-javascript . . . src/limits/approvalLimit().",
+            "cjsAmount",
+        ),
+        (
+            "src/limits.js",
+            "ts-javascript-collision-v1 . . . src/limits.js/approvalLimit().",
+            "jsAmount",
+        ),
+        (
+            "src/limits.jsx",
+            "ts-javascript-collision-v1 . . . src/limits.jsx/approvalLimit().",
+            "jsxAmount",
+        ),
+        (
+            "src/limits.mjs",
+            "ts-javascript-collision-v1 . . . src/limits.mjs/approvalLimit().",
+            "mjsAmount",
+        ),
+    ];
+    let store = fixture.store();
+    let nodes = store.all_nodes().unwrap();
+    let edges = store.all_edges().unwrap();
+    for (file, id, parameter) in expected {
+        assert_eq!(
+            functions[&(file.to_string(), "approvalLimit".to_string())],
+            id
+        );
+        let definition = store.get_node(&SymbolId::from(id)).unwrap().unwrap();
+        assert_eq!(definition.location.file, file);
+        assert!(definition.signature.as_deref().unwrap().contains(parameter));
+        let file_node = nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::File && n.location.file == file)
+            .unwrap();
+        assert_eq!(file_node.symbol.as_str(), format!("file . {file}:"));
+        assert!(edges.iter().any(|edge| edge.kind == EdgeKind::Contains
+            && edge.source == file_node.symbol
+            && edge.target.as_str() == id));
+        let parameter_id = format!("value synthetic {id}:param:{parameter}:");
+        let return_id = format!("value synthetic {id}:return:value:");
+        for slot in [&parameter_id, &return_id] {
+            let node = store
+                .get_node(&SymbolId::from(slot.as_str()))
+                .unwrap()
+                .expect("owner's value slot");
+            assert_eq!(
+                node.location.file, file,
+                "slot {slot} must stay in its source file"
+            );
+        }
+        assert!(
+            edges
+                .iter()
+                .any(|edge| edge.kind == edge_tags::other(edge_tags::FLOWS_TO)
+                    && edge.source.as_str() == return_id
+                    && edge.target.as_str() == parameter_id),
+            "{return_id} must depend on its own {parameter_id}, not another file's slot"
+        );
+    }
+    drop(store);
+    fixture.index();
+    assert_eq!(
+        fixture.functions(),
+        functions,
+        "unchanged rerun preserves every identity"
+    );
+}
+
+#[test]
+fn same_stem_representatives_are_chosen_per_symbol_not_per_filename_707() {
+    let fixture = Fixture::new(&[
+        (
+            "src/limits.cjs",
+            "export function A() { return 1; }\nexport function C() { return 3; }\n",
+        ),
+        (
+            "src/limits.js",
+            "export function B() { return 2; }\nexport function C() { return 4; }\n",
+        ),
+        ("src/limits.mjs", "export function B() { return 5; }\n"),
+    ]);
+    fixture.index();
+    fixture.assert_functions(&[
+        ("src/limits.cjs", "A", "ts-javascript . . . src/limits/A()."),
+        ("src/limits.cjs", "C", "ts-javascript . . . src/limits/C()."),
+        ("src/limits.js", "B", "ts-javascript . . . src/limits/B()."),
+        (
+            "src/limits.js",
+            "C",
+            "ts-javascript-collision-v1 . . . src/limits.js/C().",
+        ),
+        (
+            "src/limits.mjs",
+            "B",
+            "ts-javascript-collision-v1 . . . src/limits.mjs/B().",
+        ),
+    ]);
+}
+
+#[test]
+fn distinct_symbols_directories_singletons_and_typescript_keep_literal_ids_707() {
+    let fixture = Fixture::new(&[
+        ("src/limits.cjs", "export function A() {}\n"),
+        ("src/limits.js", "export function B() {}\n"),
+        ("src/limits.mjs", "export function C() {}\n"),
+        ("other/limits.js", "export function B() {}\n"),
+        ("src/limits.js.cjs", "export function B() {}\n"),
+        ("src/limits.ts", "export function B(): void {}\n"),
+    ]);
+    fixture.index();
+    fixture.assert_functions(&[
+        ("src/limits.cjs", "A", "ts-javascript . . . src/limits/A()."),
+        ("src/limits.js", "B", "ts-javascript . . . src/limits/B()."),
+        ("src/limits.mjs", "C", "ts-javascript . . . src/limits/C()."),
+        (
+            "other/limits.js",
+            "B",
+            "ts-javascript . . . other/limits/B().",
+        ),
+        (
+            "src/limits.js.cjs",
+            "B",
+            "ts-javascript . . . src/limits.js/B().",
+        ),
+        ("src/limits.ts", "B", "ts-typescript . . . src/limits/B()."),
+    ]);
+}
