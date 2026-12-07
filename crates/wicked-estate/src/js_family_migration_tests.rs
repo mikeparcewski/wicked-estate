@@ -33,6 +33,8 @@ impl Drop for ResetInput {
     fn drop(&mut self) {
         TEST_DATABASE_SQL.with(|input| *input.borrow_mut() = None);
         LEGACY_MODE.with(|mode| mode.set(false));
+        crate::TEST_INDEX_FAIL_AFTER.with(|point| point.set(None));
+        crate::TEST_INDEX_WRITE_HOOK.with(|hook| *hook.borrow_mut() = None);
     }
 }
 
@@ -357,4 +359,185 @@ fn sparse_real_ordinal_64_is_protected_after_63_missing_ids_707() {
     hybrid(&mut store, root.path(), &cfg, SQL_ONE, false);
     assert_held(&store, &before);
     assert_eq!(store.annotations(&last).unwrap(), annotations);
+}
+
+fn protected_singleton_survives_repeated_retries(interrupt: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let db = state.path().join("index.db");
+    let mut store = SqliteStore::open(&db).unwrap();
+    legacy_seed(&mut store, root.path(), &config(state.path()), 1);
+    let old = ordinal(1);
+    store
+        .annotate(
+            &old,
+            Annotation::new("requirement", "survivor", "retain old ordinal"),
+        )
+        .unwrap();
+    let node = store.get_node(&old).unwrap();
+    let annotations = store.annotations(&old).unwrap();
+    let content = store.file_content(FAMILY[1]).unwrap();
+    let digest = store.file_digest(FAMILY[1]).unwrap();
+    std::fs::remove_file(root.path().join(FAMILY[0])).unwrap();
+    if interrupt {
+        let reset = ResetInput;
+        crate::TEST_INDEX_FAIL_AFTER.with(|point| point.set(Some("deletions")));
+        let error =
+            index_path(&mut store, root.path()).expect_err("interrupt after committed deletion");
+        assert!(error.to_string().contains("deletions"));
+        drop(reset);
+    } else {
+        index_path(&mut store, root.path()).unwrap();
+    }
+    drop(store);
+    let mut store = SqliteStore::open(&db).unwrap();
+    for _ in 0..2 {
+        index_path(&mut store, root.path()).unwrap();
+        assert_eq!(
+            store.get_node(&old).unwrap(),
+            node,
+            "the singleton keeps the actual legacy node"
+        );
+        assert_eq!(store.annotations(&old).unwrap(), annotations);
+        assert_eq!(store.file_content(FAMILY[1]).unwrap(), content);
+        assert_eq!(store.file_digest(FAMILY[1]).unwrap(), digest);
+        assert!(
+            store
+                .meta_get_key("unreadable_files")
+                .unwrap()
+                .contains(FAMILY[1])
+        );
+    }
+}
+
+#[test]
+fn protected_legacy_survivor_stays_held_after_representative_deletion_707() {
+    protected_singleton_survives_repeated_retries(false);
+}
+
+#[test]
+fn deletion_checkpoint_retry_keeps_protected_legacy_survivor_707() {
+    protected_singleton_survives_repeated_retries(true);
+}
+
+fn hybrid_fault_holds_without_minting(change_between_reads: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let cfg = config(state.path());
+    let mut store = SqliteStore::in_memory().unwrap();
+    sources(root.path(), 1);
+    hybrid(&mut store, root.path(), &cfg, SQL_ONE, false);
+    assert!(store.get_node(&SymbolId::from(NEW_JS)).unwrap().is_some());
+    let before = family_snapshot(&store);
+    sources(root.path(), 64);
+    let failed = (!change_between_reads).then(|| {
+        crate::semantics_survive_reindex_tests::ReadFailGuard::new(root.path().join(FAMILY[1]))
+    });
+    if change_between_reads {
+        let file = root.path().join(FAMILY[1]);
+        let mut called = false;
+        crate::TEST_INDEX_WRITE_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                if !called {
+                    called = true;
+                    std::fs::write(
+                        &file,
+                        format!("{}\n// saved during extraction\n", SUM.repeat(64)),
+                    )
+                    .unwrap();
+                }
+            }))
+        });
+    }
+    hybrid(&mut store, root.path(), &cfg, SQL_64, false);
+    let after = family_snapshot(&store);
+    assert_eq!(
+        after["nodes"], before["nodes"],
+        "no unmatched hybrid definition may enter held members"
+    );
+    assert_eq!(after["files"], before["files"]);
+    let retry = store.meta_get_key("unreadable_files").unwrap();
+    let paths: BTreeSet<_> = retry
+        .lines()
+        .map(|line| line.split('\t').next().unwrap())
+        .collect();
+    assert_eq!(paths, BTreeSet::from(FAMILY));
+    drop(failed);
+    sources(root.path(), 64);
+    hybrid(&mut store, root.path(), &cfg, SQL_64, false);
+    let count = GraphRead::all_nodes(&store)
+        .unwrap()
+        .iter()
+        .filter(|node| {
+            node.location.file == FAMILY[1]
+                && node.name == "total"
+                && node.kind == NodeKind::Function
+        })
+        .count();
+    assert_eq!(
+        count, 64,
+        "the same recorded input really can mint the missing definitions on healthy retry"
+    );
+}
+
+#[test]
+fn hybrid_read_failure_holds_all_members_and_defers_mints_707() {
+    hybrid_fault_holds_without_minting(false);
+}
+
+#[test]
+fn hybrid_between_read_edit_holds_all_members_and_defers_mints_707() {
+    hybrid_fault_holds_without_minting(true);
+}
+
+#[test]
+fn codegraph_only_fact_change_promotes_the_complete_family_707() {
+    let root = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let cfg = config(state.path());
+    let mut store = SqliteStore::in_memory().unwrap();
+    sources(root.path(), 1);
+    hybrid(&mut store, root.path(), &cfg, SQL_ONE, false);
+    let before = family_snapshot(&store);
+    // Transform one recorded upstream edge's confidence; source bytes and digests do not
+    // change. Only codegraph's per-file fact fingerprint can schedule this re-extraction.
+    let changed = format!(
+        r#"{SQL_ONE}
+UPDATE edges SET metadata='{{"confidence":0.8,"resolvedBy":"parsed"}}'
+WHERE source='file:src/js/sum.js' AND kind='contains';
+"#
+    );
+    let sibling = root.path().join(FAMILY[0]);
+    let mut called = false;
+    crate::TEST_INDEX_WRITE_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            if !called {
+                called = true;
+                std::fs::remove_file(&sibling).unwrap();
+            }
+        }))
+    });
+    hybrid(&mut store, root.path(), &cfg, &changed, false);
+    let after = family_snapshot(&store);
+    assert_eq!(after["nodes"], before["nodes"]);
+    assert_eq!(after["files"], before["files"]);
+    let retry = store.meta_get_key("unreadable_files").unwrap_or_default();
+    let paths: BTreeSet<_> = retry
+        .lines()
+        .map(|line| line.split('\t').next().unwrap())
+        .collect();
+    assert_eq!(
+        paths,
+        BTreeSet::from(FAMILY),
+        "codegraph forcing includes the unchanged sibling"
+    );
+    sources(root.path(), 1);
+    hybrid(&mut store, root.path(), &cfg, &changed, false);
+    assert!(
+        store
+            .meta_get_key("unreadable_files")
+            .unwrap_or_default()
+            .is_empty()
+    );
+    assert!(store.get_node(&SymbolId::from(NEW_JS)).unwrap().is_some());
 }

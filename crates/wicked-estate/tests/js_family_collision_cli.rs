@@ -460,3 +460,63 @@ fn deleting_representative_preserves_bare_claim_and_reports_retired_collision_cl
         "typed annotation content must not be printed"
     );
 }
+
+#[test]
+fn held_singleton_retry_reports_the_hint_only_typed_handoff_707() {
+    let source = "function approvalLimit(x) { const unused = helper(x); }\n";
+    let fixture = Fixture::new(&[
+        (
+            "limits.cjs",
+            "function approvalLimit(other) { return other; }\n",
+        ),
+        ("limits.js", source),
+        ("helper.js", "function helper(x) { return x; }\n"),
+    ]);
+    fixture.index();
+    let old = SymbolId::from(
+        "value synthetic ts-javascript-collision-v1 . . . limits.js/approvalLimit().:local:unused:",
+    );
+    let typed_text = "retain this hint-only annotation";
+    {
+        let mut store = SqliteStore::open(&fixture.db).unwrap();
+        assert!(
+            store.get_node(&old).unwrap().is_some(),
+            "the real resolver minted this slot"
+        );
+        store
+            .annotate(
+                &old,
+                Annotation::new("requirement", "hint-handoff", typed_text),
+            )
+            .unwrap();
+    }
+    let typed = fixture.store().annotations(&old).unwrap();
+    fs::remove_file(fixture.input.join("limits.cjs")).unwrap();
+    fs::write(
+        fixture.input.join("limits.js"),
+        format!("{source}//{}\n", "x".repeat(50_001)),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let output = fixture.run(&["index", "."]);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("JS-ID-PRESERVATION-CONFLICT"));
+        assert!(fixture.store().get_node(&old).unwrap().is_some());
+    }
+    fs::write(fixture.input.join("limits.js"), source).unwrap();
+    let output = fixture.run(&["index", "."]);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.starts_with("JS-ID-HANDOFF") && line.contains(old.as_str())),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(typed_text));
+    let store = fixture.store();
+    assert!(store.get_node(&old).unwrap().is_none());
+    assert_eq!(store.annotations(&old).unwrap(), typed);
+    let promoted =
+        SymbolId::from("value synthetic ts-javascript . . . limits/approvalLimit().:local:unused:");
+    assert!(store.get_node(&promoted).unwrap().is_some());
+    assert!(store.annotations(&promoted).unwrap().is_empty());
+}

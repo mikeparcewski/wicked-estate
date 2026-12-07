@@ -89,6 +89,7 @@ macro_rules! eprintln {
 pub mod codegraph;
 pub mod confined;
 pub mod freshness;
+mod js_family;
 pub mod link;
 pub mod repo_scope;
 pub mod write_batch;
@@ -2278,8 +2279,8 @@ fn index_path_inner(
     }
 
     // Symbol-id scheme gate (ADR-002 amendment): rows minted under an older id scheme must be
-    // fully re-extracted or the graph silently mixes flat and type-nested ids behind unchanged
-    // digests. Fires on ANY previously-indexed repo — `previously_indexed` is label-scoped and is
+    // fully re-extracted or explicitly retained with retry records, rather than silently skipped
+    // behind unchanged digests. Fires on ANY previously-indexed repo — `previously_indexed` is label-scoped and is
     // direct evidence of a prior index, unlike the version key, which pre-version DBs lack (they
     // hold nodes + digests but no `indexed_version`; keying on it would skip exactly the stalest
     // stores). Absent scheme key = scheme "1" (the implicit flat scheme).
@@ -2314,11 +2315,16 @@ fn index_path_inner(
         store.meta_set_key(&digest_key, &format!("{PENDING_FULL_PREFIX}{extra_digest}"));
     }
     let unreadable_key = repo_scope::meta_key(repo, "unreadable_files");
-    let prev_unreadable: HashSet<String> = store
-        .meta_get_key(&unreadable_key)
-        .unwrap_or_default()
+    let prev_retry_record = store.meta_get_key(&unreadable_key).unwrap_or_default();
+    let prev_unreadable: HashSet<String> = prev_retry_record
         .lines()
         .filter_map(|line| line.split_once('\t').map(|(path, _)| path.to_string()))
+        .collect();
+    let pending_family_members: HashSet<String> = prev_retry_record
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .filter(|(_, reason)| reason.starts_with("JavaScript family"))
+        .map(|(path, _)| path.to_string())
         .collect();
     let doc_skips_key = repo_scope::meta_key(repo, "skipped_documents");
     let prev_doc_skips: Vec<(String, String)> = store
@@ -2389,6 +2395,7 @@ fn index_path_inner(
     // ── Classify files: UNCHANGED / CHANGED+NEW ──────────────────────────────────────────────
     // Read and drop source bytes for digest comparison; retain only lightweight work records.
     // Parallelise the read+digest step across all files — I/O-bound, safe to fan out.
+    #[derive(Clone)]
     struct FileWork {
         abs: PathBuf,
         /// Storage identity: repo-relative, and `<label>/`-prefixed under a repo label. Every
@@ -2556,6 +2563,17 @@ fn index_path_inner(
         .iter()
         .map(|(_, r)| repo_scope::namespaced(repo, r))
         .collect();
+    let families = js_family::Families::new(
+        &current_rel_paths,
+        &previously_indexed,
+        &pending_family_members,
+    );
+    #[cfg(test)]
+    let families = if js_family_migration_tests::LEGACY_MODE.with(|mode| mode.get()) {
+        js_family::Families::default()
+    } else {
+        families
+    };
     let document_skip_record = || {
         let mut skips: std::collections::BTreeMap<String, String> = doc_skips
             .lock()
@@ -2692,6 +2710,26 @@ fn index_path_inner(
         }
         stored_digest_by_rel.insert(rel.clone(), stored);
     }
+    // A newly unreadable member is still part of its family even though it has no FileWork.
+    let missing_work: HashSet<String> = current_rel_paths
+        .iter()
+        .filter(|file| !work_by_rel.contains_key(*file))
+        .cloned()
+        .collect();
+    let family_seeds: HashSet<String> = changed_seed
+        .iter()
+        .chain(deleted.iter())
+        .chain(missing_work.iter())
+        .cloned()
+        .collect();
+    let mut family_forced = families.expand(&family_seeds);
+    changed_seed.extend(family_forced.iter().cloned());
+    // Retain lightweight records for complete-family promotion during the second pass.
+    let family_work: HashMap<String, FileWork> = work_by_rel
+        .iter()
+        .filter(|(file, _)| families.key(file).is_some())
+        .map(|(file, work)| (file.clone(), work.clone()))
+        .collect();
 
     // ── CODEGRAPH (the hybrid languages, see `codegraph`) ────────────────────────────────────
     // Runs before the closure computations below, so the files it forces take every path a
@@ -2835,6 +2873,8 @@ fn index_path_inner(
         Some(read)
     };
     changed_seed.extend(codegraph_forced.iter().cloned());
+    family_forced.extend(families.expand(&changed_seed));
+    changed_seed.extend(family_forced.iter().cloned());
 
     // Call-derived value-flow edges can be stored with a changed callee-owned parameter/return
     // endpoint but sourced from an unchanged caller's call-site facts. Re-extract the reverse
@@ -2865,6 +2905,25 @@ fn index_path_inner(
     // the 905-file one). The forced file's extraction is byte-identical, so those edges are
     // still exactly right: they are captured here and restored after the write.
     let mut collateral_edges: Vec<Edge> = Vec::new();
+    // A family can be held only after another chunk has removed its callee's endpoints.
+    // Preserve its existing flow facts now, including on forced-full runs. Only ultimately
+    // held owners are restored, and only when both exact endpoints still exist.
+    let family_flow_edges: Vec<Edge> =
+        if families.groups().is_empty() || (changed_seed.is_empty() && deleted.is_empty()) {
+            Vec::new()
+        } else {
+            store
+                .all_edges()?
+                .into_iter()
+                .filter(|edge| {
+                    is_flow_edge(edge)
+                        && edge
+                            .location
+                            .as_ref()
+                            .is_some_and(|loc| families.key(&loc.file).is_some())
+                })
+                .collect()
+        };
     // #220: an unchanged direct caller whose value-flow call refs are on record is NOT
     // re-extracted. Its recorded refs are re-resolved against the post-write index instead and
     // `call_value_flow` re-derives exactly its sites into the changed callees — the same function
@@ -2950,30 +3009,55 @@ fn index_path_inner(
             // non-UTF-8 or converted-document file): re-extract.
             let new_signature = (|| {
                 let mut signature = ReplaySignature::default();
-                for rel in &changed_seed {
-                    let fw = work_by_rel.get(rel)?;
-                    if extra.as_ref().is_some_and(|x| x.matches_path(&fw.raw))
-                        || doc_convert::is_doc_path(&fw.raw)
-                    {
-                        return None;
+                let mut ordered: Vec<&String> = changed_seed.iter().collect();
+                ordered.sort_by(|a, b| (families.unit(a), *a).cmp(&(families.unit(b), *b)));
+                let mut start = 0;
+                while start < ordered.len() {
+                    let unit = families.unit(ordered[start]);
+                    let mut end = start + 1;
+                    while end < ordered.len() && families.unit(ordered[end]) == unit {
+                        end += 1;
                     }
-                    let source = read_index_source(confined_root.as_ref(), root, &fw.abs, &fw.raw)?;
-                    let text = std::str::from_utf8(&source.bytes).ok()?;
-                    if is_minified_or_huge(text) {
-                        return None;
+                    let mut extractions = Vec::new();
+                    for rel in &ordered[start..end] {
+                        let fw = work_by_rel.get(*rel)?;
+                        if extra.as_ref().is_some_and(|x| x.matches_path(&fw.raw))
+                            || doc_convert::is_doc_path(&fw.raw)
+                        {
+                            return None;
+                        }
+                        let source =
+                            read_index_source(confined_root.as_ref(), root, &fw.abs, &fw.raw)?;
+                        let text = std::str::from_utf8(&source.bytes).ok()?;
+                        if is_minified_or_huge(text) {
+                            return None;
+                        }
+                        // #405: the replay signature must come from the same masked text the write
+                        // below extracts from.
+                        let text = &wicked_estate_extract::redact::redact_source(&fw.raw, text);
+                        let ext = fw
+                            .abs
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        if let Some(extraction) = base_extraction(&fw.rel, &ext, text, &ext_map) {
+                            extractions.push((fw.rel.clone(), extraction, String::new()));
+                        } else {
+                            return None;
+                        }
                     }
-                    // #405: the replay signature must come from the same masked text the write
-                    // below extracts from.
-                    let text = &wicked_estate_extract::redact::redact_source(&fw.raw, text);
-                    let ext = fw
-                        .abs
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    if let Some(extraction) = base_extraction(&fw.rel, &ext, text, &ext_map) {
-                        extraction.nodes.iter().for_each(|n| signature.add(n));
+                    if let Some(key) = families.key(ordered[start]) {
+                        let members = &families.groups()[key];
+                        if extractions.len() != members.len() {
+                            return None;
+                        }
+                        js_family::rewrite(&mut extractions, members).ok()?;
                     }
+                    for (_, extraction, _) in extractions {
+                        extraction.nodes.iter().for_each(|node| signature.add(node));
+                    }
+                    start = end;
                 }
                 Some(signature)
             })();
@@ -2983,6 +3067,23 @@ fn index_path_inner(
                 rederive_refs.clear();
             }
         }
+        // Family promotion must precede collateral-edge capture. Read only the already-known
+        // symbols of newly promoted siblings so the homonym pass can see their retirements.
+        let family_callers = families.expand(&forced_value_flow_callers);
+        for (symbol, file) in &file_by_symbol {
+            if family_callers.contains(file)
+                && !changed_seed.contains(file)
+                && let Some(node) = store.get_node(symbol)?
+            {
+                changed_symbols.insert(symbol.clone());
+                old_candidates.push(node);
+            }
+        }
+        family_forced.extend(family_callers.iter().cloned());
+        changed_seed.extend(family_callers.iter().cloned());
+        rederive_files.retain(|file| !family_callers.contains(file));
+        rederive_refs.retain(|reference| !family_callers.contains(&reference.location.file));
+
         // Files re-extracted with identical content: the forced value-flow callers, plus the
         // Decision-J forced importers whose digest did not change.
         let unchanged_forced: HashSet<&str> = changed_seed
@@ -3019,6 +3120,14 @@ fn index_path_inner(
         }
     }
 
+    let scheduled: HashSet<String> = changed_seed
+        .iter()
+        .chain(forced_importers.iter())
+        .chain(forced_value_flow_callers.iter())
+        .cloned()
+        .collect();
+    family_forced.extend(families.expand(&scheduled));
+    changed_seed.extend(family_forced.iter().cloned());
     let mut changed: Vec<FileWork> = Vec::new();
     let mut unchanged_count: usize = 0;
     let mut unchanged_work: HashMap<String, FileWork> = HashMap::new();
@@ -3036,7 +3145,8 @@ fn index_path_inner(
         let forced = forced_importers.contains(&rel)
             || forced_value_flow_callers.contains(&rel)
             || prev_unreadable.contains(&rel)
-            || codegraph_forced.contains(&rel);
+            || codegraph_forced.contains(&rel)
+            || family_forced.contains(&rel);
         if !force_full && !forced && stored.as_deref() == Some(&fw.digest) {
             // UNCHANGED: skip extraction entirely; its nodes/edges already in the store.
             //
@@ -3060,6 +3170,25 @@ fn index_path_inner(
             changed.push(fw);
         }
     }
+
+    changed.sort_by(|a, b| (families.unit(&a.rel), &a.rel).cmp(&(families.unit(&b.rel), &b.rel)));
+    // A completely unreadable family can have no extraction work at all, but every member
+    // must retain a retry record, including members not indexed before.
+    let mut held_files: HashSet<String> = HashSet::new();
+    for (key, members) in families.groups() {
+        if members.iter().any(|file| missing_work.contains(file)) {
+            eprintln!(
+                "JS-ID-PRESERVATION-CONFLICT {key}: incomplete family; retry when every member is readable"
+            );
+            for member in members {
+                held_files.insert(member.clone());
+                unreadable_files
+                    .push((member.clone(), "JavaScript family member unreadable".into()));
+            }
+        }
+    }
+    unreadable_files.sort();
+    unreadable_files.dedup_by(|a, b| a.0 == b.0);
 
     // If nothing changed AND nothing was deleted, skip all phases. A deletion-only run still has
     // work to do below: it must remove the deleted files inside the write batch and report every
@@ -3141,6 +3270,33 @@ fn index_path_inner(
     // call-derived ids (#470), and are counted as dropped only after the final batch commits.
     let mut all_refs = Vec::new();
 
+    // Retain the family identity across a committed deletion or interrupted extraction.
+    // Reuse the existing retry record; successful final stamping clears pending entries.
+    // Only family-specific records admit a singleton on the next run.
+    if !families.groups().is_empty() {
+        let mut pending: std::collections::BTreeMap<String, String> = prev_retry_record
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .filter(|(path, _)| current_rel_paths.contains(*path))
+            .map(|(path, reason)| (path.to_string(), reason.to_string()))
+            .collect();
+        for file in changed
+            .iter()
+            .map(|file| &file.rel)
+            .chain(held_files.iter())
+        {
+            if families.key(file).is_some() {
+                pending.insert(file.clone(), "JavaScript family pending completion".into());
+            }
+        }
+        let record = pending
+            .into_iter()
+            .map(|(path, reason)| format!("{path}\t{reason}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        store.meta_set_key(&unreadable_key, &record);
+    }
+
     // #438/#463: snapshot semantics inside the batch that removes and restores the rows. Each
     // batch enqueues only its own files' entries; future chunks' entries stay out of pending
     // until their old contributions are removed, so an early restore onto a symbol still in a
@@ -3175,14 +3331,26 @@ fn index_path_inner(
     let mut chunk_start = 0;
     for pass in 0..2 {
         while chunk_start < changed.len() {
-            let mut chunk_end = chunk_start + 1;
-            let mut chunk_bytes = changed[chunk_start].len;
-            while chunk_end < changed.len()
-                && chunk_end - chunk_start < chunk_file_cap
-                && chunk_bytes.saturating_add(changed[chunk_end].len) <= chunk_byte_budget
-            {
-                chunk_bytes = chunk_bytes.saturating_add(changed[chunk_end].len);
-                chunk_end += 1;
+            // Apply both caps between whole units; an oversized family runs alone.
+            let mut chunk_end = chunk_start;
+            let mut chunk_bytes = 0usize;
+            while chunk_end < changed.len() {
+                let unit = families.unit(&changed[chunk_end].rel);
+                let mut unit_end = chunk_end + 1;
+                while unit_end < changed.len() && families.unit(&changed[unit_end].rel) == unit {
+                    unit_end += 1;
+                }
+                let unit_bytes = changed[chunk_end..unit_end]
+                    .iter()
+                    .fold(0usize, |n, file| n.saturating_add(file.len));
+                if chunk_end > chunk_start
+                    && (unit_end - chunk_start > chunk_file_cap
+                        || chunk_bytes.saturating_add(unit_bytes) > chunk_byte_budget)
+                {
+                    break;
+                }
+                chunk_bytes = chunk_bytes.saturating_add(unit_bytes);
+                chunk_end = unit_end;
             }
             let chunk = &changed[chunk_start..chunk_end];
             #[cfg(test)]
@@ -3190,9 +3358,13 @@ fn index_path_inner(
             let read_failures = std::sync::Mutex::new(Vec::new());
             let deferred_now = std::sync::Mutex::new(Vec::new());
             let chunk_digests = std::sync::Mutex::new(Vec::new());
-            let extractions: Vec<(String, wicked_estate_core::Extraction, String)> = chunk
+            let native_participants = std::sync::Mutex::new(HashSet::new());
+            let mut extractions: Vec<(String, wicked_estate_core::Extraction, String)> = chunk
                 .par_iter()
                 .filter_map(|fw| {
+                    if held_files.contains(&fw.rel) {
+                        return None;
+                    }
                     let mut ext = fw
                         .abs
                         .extension()
@@ -3307,12 +3479,17 @@ fn index_path_inner(
                         return None;
                     }
 
-                    let mut extraction = if minified {
-                        Extraction::default()
-                    } else {
-                        // A file with no language extractor still gets the extra-edge pass below.
-                        base_extraction(&fw.rel, &ext, &text, &ext_map).unwrap_or_default()
-                    };
+                    let native = (!minified)
+                        .then(|| base_extraction(&fw.rel, &ext, &text, &ext_map))
+                        .flatten();
+                    if native.is_some() {
+                        native_participants
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(fw.rel.clone());
+                    }
+                    // A file with no language extractor still gets the extra-edge pass below.
+                    let mut extraction = native.unwrap_or_default();
                     if let Some(span) = extraction
                         .nodes
                         .iter()
@@ -3417,9 +3594,90 @@ fn index_path_inner(
                 eprintln!("DEFERRED: {path} changed during the run; indexed next run");
                 deferred.insert(path);
             }
+            let present: HashSet<String> = extractions
+                .iter()
+                .map(|(file, _, _)| file.clone())
+                .collect();
+            let native_participants = native_participants
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner());
+            let late: HashSet<String> = changed_during_run
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .cloned()
+                .collect();
+            let family_keys: std::collections::BTreeSet<&str> = chunk
+                .iter()
+                .filter_map(|file| families.key(&file.rel))
+                .collect();
+            for key in family_keys {
+                let members = &families.groups()[key];
+                if members.iter().any(|file| held_files.contains(file)) {
+                    continue;
+                }
+                let hold = if members.iter().any(|file| {
+                    !present.contains(file)
+                        || !native_participants.contains(file)
+                        || read_failures.contains(file)
+                        || deferred.contains(file)
+                        || late.contains(file)
+                }) {
+                    Some(
+                        "incomplete or changed family; retry with stable readable sources"
+                            .to_string(),
+                    )
+                } else {
+                    match js_family::rewrite(&mut extractions, members) {
+                        Err(reason) => Some(reason),
+                        Ok(plan) => {
+                            let protected = plan.protected_retirements(&*store, members)?;
+                            if protected.is_empty() {
+                                let handoffs = plan.typed_handoffs(&*store)?;
+                                if !handoffs.is_empty() {
+                                    eprintln!(
+                                        "JS-ID-HANDOFF {key}: typed annotations stay on retiring IDs: {}",
+                                        handoffs
+                                            .iter()
+                                            .map(SymbolId::as_str)
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    );
+                                }
+                                None
+                            } else {
+                                Some(format!(
+                                    "protected retiring IDs: {}; existing output retained for retry",
+                                    protected
+                                        .iter()
+                                        .map(SymbolId::as_str)
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                ))
+                            }
+                        }
+                    }
+                };
+                if let Some(reason) = hold {
+                    eprintln!("JS-ID-PRESERVATION-CONFLICT {key}: {reason}");
+                    for file in members {
+                        held_files.insert(file.clone());
+                        unreadable_files.push((
+                            file.clone(),
+                            "JavaScript family held for preservation".into(),
+                        ));
+                    }
+                }
+            }
+            extractions.retain(|(file, _, _)| !held_files.contains(file));
+            read_digests.retain(|(file, _)| !held_files.contains(file));
             let rels: Vec<&str> = chunk
                 .iter()
-                .filter(|fw| !read_failures.contains(&fw.rel) && !deferred.contains(&fw.rel))
+                .filter(|fw| {
+                    !read_failures.contains(&fw.rel)
+                        && !deferred.contains(&fw.rel)
+                        && !held_files.contains(&fw.rel)
+                })
                 .map(|fw| fw.rel.as_str())
                 .collect();
             store.begin_batch()?;
@@ -3463,14 +3721,14 @@ fn index_path_inner(
                 }
                 all_refs.extend(extraction.refs);
             }
-            store.bulk_rebuild_fts_for_files(
-                &chunk.iter().map(|fw| fw.rel.as_str()).collect::<Vec<_>>(),
-            )?;
+            store.bulk_rebuild_fts_for_files(&rels)?;
             // The snapshot is made durable in the batch that removed the rows, then shrinks in the
             // batch that restores entries (#515).
             pending_semantics = restore_pending_semantics(store, pending_semantics)?;
             pending_semantics_save(store, &other_pending_semantics, &pending_semantics)?;
             store.commit_batch()?;
+            #[cfg(test)]
+            test_index_fail_after("extraction chunk")?;
             // The chunk's extractions and source text are dropped before extracting the next one.
             chunk_start = chunk_end;
         }
@@ -3511,7 +3769,9 @@ fn index_path_inner(
             let files: HashSet<String> = changed
                 .iter()
                 .map(|fw| fw.rel.clone())
-                .filter(|rel| !late.contains(rel) && !deferred.contains(rel))
+                .filter(|rel| {
+                    !late.contains(rel) && !deferred.contains(rel) && !held_files.contains(rel)
+                })
                 .collect();
             let mut nodes = Vec::new();
             for symbol in &extracted_symbols {
@@ -3614,6 +3874,8 @@ fn index_path_inner(
                 }
             }
         }
+        rebind_files.extend(families.expand(&rebind_files));
+        rebind_files.retain(|file| !held_files.contains(file));
         if rebind_files.is_empty() {
             break;
         }
@@ -3647,17 +3909,36 @@ fn index_path_inner(
             }
         }
         rederive_refs.retain(|r| !rebind_files.contains(&r.location.file));
-        unchanged_count -= rebind_files.len();
+        // A family sibling already written in pass zero is re-read with the newly scheduled
+        // member. Its previous refs/digests are replaced, not duplicated.
+        all_refs.retain(|r| !rebind_files.contains(&r.location.file));
+        read_digests.retain(|(file, _)| !rebind_files.contains(file));
+        let appended_start = changed.len();
         for file in rebind_files {
             if let Some(fw) = unchanged_work.remove(&file) {
+                unchanged_count -= 1;
                 changed.push(fw);
+            } else if let Some(fw) = family_work.get(&file) {
+                changed.push(fw.clone());
             }
         }
+        changed[appended_start..]
+            .sort_by(|a, b| (families.unit(&a.rel), &a.rel).cmp(&(families.unit(&b.rel), &b.rel)));
         // Identical source cannot introduce another name; pass two never schedules a third.
     }
     // A deferred file was not re-extracted: it counts as unchanged from here on (#671).
-    changed.retain(|fw| !deferred.contains(&fw.rel));
-    unchanged_count += deferred.len();
+    changed.retain(|fw| !deferred.contains(&fw.rel) && !held_files.contains(&fw.rel));
+    let mut accepted_paths = HashSet::new();
+    changed.retain(|fw| accepted_paths.insert(fw.rel.clone()));
+    unchanged_count += deferred.difference(&held_files).count();
+    // A held family never authorizes later codegraph mints or ref/flow updates.
+    all_refs.retain(|r| !held_files.contains(&r.location.file));
+    rederive_refs.retain(|r| !held_files.contains(&r.location.file));
+    collateral_edges.extend(family_flow_edges.into_iter().filter(|edge| {
+        edge.location
+            .as_ref()
+            .is_some_and(|loc| held_files.contains(&loc.file))
+    }));
     drop(deferred);
     // Release the pre-run population before materializing the resolution index.
     drop(pre_run_symbols);
@@ -3666,6 +3947,7 @@ fn index_path_inner(
     drop(unchanged_work);
 
     unreadable_files.sort();
+    unreadable_files.dedup_by(|a, b| a.0 == b.0);
     let skipped_documents = document_skip_record();
     flush_doc_skips(&skipped_documents, &unreadable_files);
     let mut skipped_min = skipped_minified
@@ -3967,6 +4249,7 @@ fn index_path_inner(
         let changed_files: HashSet<&str> = changed.iter().map(|fw| fw.rel.as_str()).collect();
         let admissible = |r: &wicked_estate_core::UnresolvedRef| {
             !changed_files.contains(r.location.file.as_str())
+                && !held_files.contains(&r.location.file)
                 && scope
                     .as_deref()
                     .is_none_or(|p| r.location.file.starts_with(p))

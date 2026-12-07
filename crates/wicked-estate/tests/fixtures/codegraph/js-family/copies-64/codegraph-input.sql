@@ -67,7 +67,7 @@ INSERT INTO "nodes" VALUES('file:src/js/main.js','file','main.js','src/js/main.j
 INSERT INTO "nodes" VALUES('function:92a69299d8ea63e456f0b538dc6b19f8','function','run','run','src/js/main.js','javascript',3,5,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
 INSERT INTO "nodes" VALUES('file:src/js/sum.js','file','sum.js','src/js/sum.js','src/js/sum.js','javascript',1,320,0,0,NULL,NULL,NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
 INSERT INTO "nodes" VALUES('function:abca4f679782194f5335e769ff3b22de','function','total','total','src/js/sum.js','javascript',1,3,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
-INSERT INTO "nodes" VALUES('file:src/js/sum.cjs','file','sum.cjs','src/js/sum.cjs','src/js/sum.cjs','javascript',1,6,0,0,NULL,NULL,NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
+INSERT INTO "nodes" VALUES('file:src/js/sum.cjs','file','sum.cjs','src/js/sum.cjs','src/js/sum.cjs','javascript',1,5,0,0,NULL,NULL,NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
 INSERT INTO "nodes" VALUES('fixture:js-total-cjs','function','total','total','src/js/sum.cjs','javascript',1,3,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
 INSERT INTO "nodes" VALUES('fixture:js-total-copy-2','function','total','total','src/js/sum.js','javascript',6,8,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);
 INSERT INTO "nodes" VALUES('fixture:js-total-copy-3','function','total','total','src/js/sum.js','javascript',11,13,0,1,NULL,'(xs)',NULL,0,0,0,0,NULL,NULL,NULL,1795619179953);

@@ -344,3 +344,60 @@ Existing indexes need full re-extraction to acquire the evidence and changed ove
 ids. The migration losses for changed ids described above still apply. Regression coverage lives
 in `treesitter.rs` and `tests/call_binding_identity.rs`; the latter checks overload call edges and
 merge evidence after SQLite chooses the same-file contribution.
+
+
+## Amendment 2026-12 — JavaScript family collisions (scheme 5, #707)
+
+Same-stem files with extensions in the JavaScript manifest row (`js`, `jsx`, `mjs`,
+`cjs`) are extracted as one unit. The indexer compares complete legacy definition
+IDs after extraction and before a write batch. For each actual collision, a
+definition precedes a declaration, then stored filename order chooses the
+representative. Its existing ID remains unchanged. Each losing definition uses
+`ts-javascript-collision-v1 . . . <complete-filename>/<descriptor>`; its owned
+slots, edges, local bindings and structured value-flow references follow it.
+Distinct definitions and singleton, TypeScript, C/C++ and SCIP identities keep
+their existing literal IDs. Repository labels remain part of the filename.
+
+A family is never divided at a chunk boundary, including when it exceeds either
+existing chunk cap. There is no new hard memory ceiling for one family. Changed,
+deleted, codegraph-forced, importer/value-flow and homonym scheduling all promote
+current siblings. Missing, unreadable or changing current members hold the
+family's current-file writes and digests for retry. The run can stamp scheme 5
+while held families retain earlier output; `unreadable_files` makes those members
+retry even when their source digests are unchanged.
+Pending family entries are saved before a destructive batch can commit. Their
+family-specific reasons retain the same checks for a surviving singleton after
+deletion, including a process restart; ordinary singleton read failures do not
+acquire family migration rules. Final successful marker stamping clears completed
+entries. A skipped native extraction holds the family even when extra rules emit
+output for that file.
+
+Before replacing current members, existing reads protect retiring owner-derived
+slots and all 64 possible codegraph callable ordinals. Any semantic field,
+including a present empty string, or a typed annotation holds the family. Empty
+default semantic records alone do not. The diagnostic names IDs without printing
+annotation content. No annotation is moved, erased or merged, and no new lock is
+added against concurrent annotation writes. A native grammar gap can still need
+a codegraph ordinal. A serialized-ID tripwire holds any family with an unknown
+reference payload left pointing at a renamed ID.
+The guard includes owner-derived slots carried only in call-flow hints and emitted
+later by resolution. Held files are excluded from parked-ref backfill. Existing
+family-owned flow edges removed by another file's refresh are restored only when
+both exact endpoints survive; held refs are not re-resolved. Changed external
+endpoints and the already-committed deletion remain outside that preservation.
+
+The global deletion batch still commits before current-file extraction. Deleting
+the representative can promote a surviving definition onto the bare ID and its
+existing claims. Claims on the survivor's retiring collision ID do not merge
+into that bare ID: semantic fields use the existing dropped-semantics recovery
+output, and typed annotations remain on their original interned ID. A
+`JS-ID-HANDOFF` line names affected typed IDs. They reattach only if the original
+ID returns; stronger preservation requires the explicit follow-up. If deletion
+has already committed and the survivor is then held, the deleted bare ID's
+semantic fields use the same recovery output. Retained survivor output does not
+mean that the complete old family has been restored.
+
+Rust filename ordering determines the representative in this pass. Exact parity
+with historical PostgreSQL representatives under a non-C collation is unverified.
+This amendment does not change the resolver, codegraph writer, public store traits
+or existing literal ID regression fixtures.

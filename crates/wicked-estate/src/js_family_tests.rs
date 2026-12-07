@@ -494,12 +494,24 @@ fn interrupted_committed_family_chunks_plain_retry_matches_fresh_graph_707() {
     let mut store = SqliteStore::open(&db).unwrap();
     let reset = ResetHooks;
     TEST_EXTRACT_CHUNK_LIMITS.with(|limit| limit.set(Some((1, 1))));
-    crate::TEST_INDEX_FAIL_AFTER.with(|point| point.set(Some("digests")));
+    crate::TEST_INDEX_FAIL_AFTER.with(|point| point.set(Some("extraction chunk")));
     let error = index_path(&mut store, root.path()).expect_err("injected post-commit interruption");
-    assert!(error.to_string().contains("interrupted after digests"));
+    assert!(
+        error
+            .to_string()
+            .contains("interrupted after extraction chunk")
+    );
     drop(reset);
     drop(store);
     let mut store = SqliteStore::open(&db).unwrap();
+    assert_ne!(
+        store.meta_get_key("id_scheme").as_deref(),
+        Some(wicked_estate_extract::SYMBOL_ID_SCHEME)
+    );
+    assert!(
+        store.file_content("outside.js").unwrap().is_none(),
+        "later chunk has not written"
+    );
     let definitions = GraphRead::all_nodes(&store)
         .unwrap()
         .into_iter()
@@ -521,4 +533,312 @@ fn interrupted_committed_family_chunks_plain_retry_matches_fresh_graph_707() {
         sorted(store.all_edges().unwrap()),
         sorted(fresh.all_edges().unwrap())
     );
+}
+
+fn hint_only_slot_is_protected(typed: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let source = "function approvalLimit(jsAmount) { const unused = helper(jsAmount); }\n";
+    std::fs::write(root.path().join("limits.js"), source).unwrap();
+    std::fs::write(
+        root.path().join("helper.js"),
+        "function helper(x) { return x; }\n",
+    )
+    .unwrap();
+    let mut store = SqliteStore::in_memory().unwrap();
+    index_path(&mut store, root.path()).unwrap();
+    let slot =
+        SymbolId::from("value synthetic ts-javascript . . . limits/approvalLimit().:local:unused:");
+    assert_eq!(
+        store.get_node(&slot).unwrap().unwrap().location.file,
+        "limits.js",
+        "real resolver emits the unused result slot"
+    );
+    let cache = wicked_estate_extract::treesitter::ExtractorCache::for_extensions(["js"]);
+    let native = crate::base_extraction("limits.js", "js", source, &cache).unwrap();
+    assert!(
+        !native.nodes.iter().any(|n| n.symbol == slot),
+        "this slot exists only in the native hint"
+    );
+    if typed {
+        store
+            .annotate(
+                &slot,
+                Annotation::new("requirement", "hint", "retain hint slot"),
+            )
+            .unwrap();
+    } else {
+        store
+            .set_node_semantics(&slot, Some("retain hint slot"), Some("REQ-HINT"), None)
+            .unwrap();
+    }
+    let before = family_snapshot(&store);
+    let semantics = store.node_semantics(&slot).unwrap();
+    let annotations = store.annotations(&slot).unwrap();
+    std::fs::write(
+        root.path().join("limits.cjs"),
+        "function approvalLimit(other) { return other; }\n",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        index_path(&mut store, root.path()).unwrap();
+        assert_eq!(family_snapshot(&store), before);
+        assert_eq!(store.node_semantics(&slot).unwrap(), semantics);
+        assert_eq!(store.annotations(&slot).unwrap(), annotations);
+        assert!(store.file_digest("limits.cjs").unwrap().is_none());
+    }
+}
+
+#[test]
+fn semantic_claim_on_hint_only_result_holds_family_707() {
+    hint_only_slot_is_protected(false);
+}
+
+#[test]
+fn typed_annotation_on_hint_only_result_holds_family_707() {
+    hint_only_slot_is_protected(true);
+}
+
+fn held_family_keeps_parked_refs_and_flow_edges(full: bool) {
+    let root = tempfile::tempdir().unwrap();
+    for file in FAMILY {
+        std::fs::write(root.path().join(file), "function approvalLimit(x) { const pending = future(x); const out = helper(x); return out; }\n").unwrap();
+    }
+    std::fs::write(
+        root.path().join("helper.js"),
+        "function helper(x) { return x; }\n",
+    )
+    .unwrap();
+    std::fs::write(root.path().join("unchanged.rs"), "fn anchor() {}\n").unwrap();
+    let mut store = SqliteStore::in_memory().unwrap();
+    index_path(&mut store, root.path()).unwrap();
+    let before = family_snapshot(&store);
+    let parked = sorted(store.unresolved_refs_for_name("future").unwrap());
+    assert!(!parked.is_empty(), "real writer parks the future call");
+    assert!(
+        store
+            .all_edges()
+            .unwrap()
+            .iter()
+            .any(|edge| crate::is_flow_edge(edge)
+                && edge
+                    .location
+                    .as_ref()
+                    .is_some_and(|loc| FAMILY.contains(&loc.file.as_str()))
+                && store
+                    .get_node(&edge.source)
+                    .unwrap()
+                    .is_some_and(|node| node.location.file == "helper.js")),
+        "the real writer creates a callee-sourced flow owned by the family"
+    );
+    std::fs::write(
+        root.path().join("helper.js"),
+        "// body-only edit\nfunction helper(x) { return x; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("future.js"),
+        "function future(x) { return x; }\n",
+    )
+    .unwrap();
+    if full {
+        store.meta_set_key("indexed_version", "older");
+    }
+    let _fail = ReadFailGuard::new(root.path().join("limits.js"));
+    index_path(&mut store, root.path()).unwrap();
+    assert_eq!(
+        family_snapshot(&store),
+        before,
+        "other-file refresh retains held-owner flows"
+    );
+    assert_eq!(
+        sorted(store.unresolved_refs_for_name("future").unwrap()),
+        parked,
+        "backfill cannot consume held parked rows"
+    );
+    assert!(
+        store.file_content("future.js").unwrap().is_some(),
+        "unrelated work completes"
+    );
+}
+
+#[test]
+fn incremental_hold_keeps_parked_rows_and_callee_sourced_flow_707() {
+    held_family_keeps_parked_refs_and_flow_edges(false);
+}
+
+#[test]
+fn full_reextract_hold_keeps_parked_rows_and_callee_sourced_flow_707() {
+    held_family_keeps_parked_refs_and_flow_edges(true);
+}
+
+#[test]
+fn body_only_family_edit_replays_callers_without_extracting_them_707() {
+    let root = tempfile::tempdir().unwrap();
+    write_family(root.path(), "");
+    let source = "function approvalLimit(jsAmount) { return jsAmount; }\nexport function utility(x) { return x; }\n";
+    std::fs::write(root.path().join("limits.js"), source).unwrap();
+    std::fs::write(root.path().join("caller.js"), "import { utility } from './limits.js';\nfunction caller(x) { const out = utility(x); return out; }\n").unwrap();
+    let mut store = SqliteStore::in_memory().unwrap();
+    index_path(&mut store, root.path()).unwrap();
+    assert!(
+        store
+            .file_call_refs("caller.js")
+            .unwrap()
+            .is_some_and(|r| r.contains("utility"))
+    );
+    std::fs::write(
+        root.path().join("limits.js"),
+        format!("// body-only edit\n{source}"),
+    )
+    .unwrap();
+    let reset = ResetHooks;
+    TEST_MAX_EXTRACTIONS.with(|count| count.set(0));
+    index_path(&mut store, root.path()).unwrap();
+    TEST_MAX_EXTRACTIONS.with(|count| assert_eq!(count.get(), 2, "only the family is extracted"));
+    drop(reset);
+    let mut fresh = SqliteStore::in_memory().unwrap();
+    index_path(&mut fresh, root.path()).unwrap();
+    assert_eq!(
+        sorted(GraphRead::all_nodes(&store).unwrap()),
+        sorted(GraphRead::all_nodes(&fresh).unwrap())
+    );
+    assert_eq!(
+        sorted(store.all_edges().unwrap()),
+        sorted(fresh.all_edges().unwrap())
+    );
+}
+
+#[test]
+fn extra_rule_output_does_not_admit_a_skipped_native_family_member_707() {
+    let root = tempfile::tempdir().unwrap();
+    let rules = root.path().join(".wicked-estate-extractors");
+    std::fs::create_dir(&rules).unwrap();
+    std::fs::write(
+        rules.join("marker.toml"),
+        r#"[[rule]]
+name = "marker"
+file_glob = "limits.cjs"
+pattern = '(?P<n>approvalLimit)'
+[rule.emit_node]
+id_template = "marker:{n}"
+label_capture = "n"
+kind = "synthetic"
+node_scheme = "marker"
+"#,
+    )
+    .unwrap();
+    let mut store = seeded(root.path());
+    let before = family_snapshot(&store);
+    std::fs::write(
+        root.path().join("limits.cjs"),
+        format!(
+            "function approvalLimit(x) {{ return x; }} //{}\n",
+            "x".repeat(50_001)
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("outside.js"),
+        "function outsideRefreshed() {}\n",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        index_path(&mut store, root.path()).unwrap();
+        assert_eq!(
+            family_snapshot(&store),
+            before,
+            "rules-only output cannot replace the native family"
+        );
+        assert_retry_and_unrelated_progress(&store);
+    }
+}
+
+fn forced_family_membership(route: &str) {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("limits.cjs"),
+        "function approvalLimit(cjsAmount) { return cjsAmount; }\n",
+    )
+    .unwrap();
+    std::fs::write(root.path().join("limits.js"), "import './dependency.js';\nfunction approvalLimit(jsAmount) { const result = target(jsAmount); return result; }\n").unwrap();
+    std::fs::write(
+        root.path().join("dependency.js"),
+        "function target(value) { return value; }\n",
+    )
+    .unwrap();
+    let mut store = SqliteStore::in_memory().unwrap();
+    index_path(&mut store, root.path()).unwrap();
+    match route {
+        "importer" => std::fs::remove_file(root.path().join("dependency.js")).unwrap(),
+        "value-flow" => {
+            // A changed return signature forces extraction rather than recorded-ref replay.
+            std::fs::write(
+                root.path().join("dependency.js"),
+                "function target(value) { return 5; }\n",
+            )
+            .unwrap();
+        }
+        "homonym" => {
+            std::fs::write(
+                root.path().join("other.js"),
+                "function target(value) { return value; }\n",
+            )
+            .unwrap();
+        }
+        _ => panic!("unknown route"),
+    }
+    let before = family_snapshot(&store);
+    // Classification succeeds. The write hook then removes the sibling that is scheduled
+    // only by whole-family promotion; each append path must hold both members.
+    let sibling = root.path().join("limits.cjs");
+    let reset = ResetHooks;
+    let mut called = false;
+    TEST_INDEX_WRITE_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            if !called {
+                called = true;
+                std::fs::remove_file(&sibling).unwrap();
+            }
+        }))
+    });
+    index_path(&mut store, root.path()).unwrap();
+    drop(reset);
+    let retry = store.meta_get_key("unreadable_files").unwrap_or_default();
+    let paths: BTreeSet<_> = retry
+        .lines()
+        .map(|line| line.split('\t').next().unwrap())
+        .collect();
+    assert_eq!(
+        paths,
+        BTreeSet::from(FAMILY),
+        "{route} promotes and retries the complete family"
+    );
+    // The external callee can legitimately change, but held nodes and source records cannot.
+    let after = family_snapshot(&store);
+    assert_eq!(after["nodes"], before["nodes"]);
+    assert_eq!(after["files"], before["files"]);
+    std::fs::write(
+        root.path().join("limits.cjs"),
+        "function approvalLimit(cjsAmount) { return cjsAmount; }\n",
+    )
+    .unwrap();
+    index_path(&mut store, root.path()).unwrap();
+    let mut fresh = SqliteStore::in_memory().unwrap();
+    index_path(&mut fresh, root.path()).unwrap();
+    assert_eq!(family_snapshot(&store), family_snapshot(&fresh));
+}
+
+#[test]
+fn deleted_import_target_promotes_the_importers_complete_family_707() {
+    forced_family_membership("importer");
+}
+
+#[test]
+fn changed_callee_promotes_the_forced_callers_complete_family_707() {
+    forced_family_membership("value-flow");
+}
+
+#[test]
+fn homonym_second_pass_promotes_the_rebound_callers_complete_family_707() {
+    forced_family_membership("homonym");
 }
