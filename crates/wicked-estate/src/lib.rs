@@ -95,6 +95,8 @@ pub mod write_batch;
 pub mod writer_lock;
 
 #[cfg(test)]
+mod js_family_migration_tests;
+#[cfg(test)]
 mod js_family_tests;
 
 use std::collections::{HashMap, HashSet};
