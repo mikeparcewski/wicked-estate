@@ -203,7 +203,9 @@ node decide (`js_local_exports`, `{exported, local}` pairs from `export function
 const f`, `export { g as f }`, `export default function f` (`{default, f}`), with no local for an
 imported binding exported again; not type-only exports): an exported local, including one
 exported as `default`, binds and shadows any wildcard, and an unexported one gives way to the
-routes. An own export of the name that is not a local definition of that name (a rename, an
+routes. A default export whose value is not a plain identifier (`export default (f)`, `(0, f)`,
+`f as any`) is recorded as `{default, "*"}`: it may be the local, so a local of the name stays
+bound, as before #720. An own export of the name that is not a local definition of that name (a rename, an
 imported binding exported again) also shadows the wildcards, but exact traversal does not model
 it, so the lookup falls back. Where that record is absent (a store written before it, a file with
 a syntax error, an export clause naming a type, or a local export form the extractor does not

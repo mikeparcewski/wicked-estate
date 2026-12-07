@@ -904,7 +904,18 @@ impl ImportFiles {
                         && e["local"].as_str() == Some(name.as_str())
                 })
             });
-            if !default_local
+            // A default export the extractor could not read as a plain identifier (`(f)`,
+            // `(0, f)`, `f as any`) may be this local.
+            let opaque_default = !local.is_empty()
+                && exports.is_some_and(|exports| {
+                    exports.iter().any(|e| {
+                        e["exported"].as_str() == Some("default")
+                            && e["local"].as_str() == Some("*")
+                    })
+                });
+            if opaque_default {
+                // The local stays bound, as it was before #720.
+            } else if !default_local
                 && routes.is_some_and(|routes| {
                     routes
                         .iter()
@@ -1107,10 +1118,12 @@ fn normalise_relative_path(path: &str) -> String {
 ///    is. Otherwise the file's recorded `js_local_exports` decide: an exported local `N` (also one
 ///    exported as `default`) binds, an unexported one gives way to the routes, and an own export of
 ///    `N` that is not a local `N` here (a rename, an imported binding) refuses the exact result,
-///    since it shadows the routes but is not modeled. Without that record, a local beside wildcard
-///    routes counts only when they yield no target (with both, step 6 applies), and in a file whose
-///    routes cannot all be read a definition other than a class member still binds. Other specs
-///    retain [`file_matches_module`]'s existing stem/suffix behavior.
+///    since it shadows the routes but is not modeled. A default export that is not a plain
+///    identifier (`(f)`, `(0, f)`, `f as any`) may be the local `N`, so `N` stays bound. Without
+///    that record, a local beside wildcard routes counts only when they yield no target (with
+///    both, step 6 applies), and in a file whose routes cannot all be read a definition other than
+///    a class member still binds. Other specs retain [`file_matches_module`]'s existing stem/suffix
+///    behavior.
 /// 5. If one overload family matches → emit an edge per member at `ImportMap` confidence with
 ///    `metadata["via"] = "import-map"`.
 /// 6. If an explicit file exists but yields zero or multiple overload families, resolve through

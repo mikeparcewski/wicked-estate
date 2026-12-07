@@ -3527,8 +3527,10 @@ fn js_reexport_routes(root: tree_sitter::Node, src: &[u8]) -> JsReexports {
 
 /// (#720) The runtime names a module exports from its own top-level bindings, each as
 /// `{exported, local}`: `export function f` and `export { f }` give `{f, f}`, `export { g as f }`
-/// gives `{f, g}`, `export default function f` and `export default f` give `{default, f}`, and
-/// an imported binding exported again has a null `local`. A resolver needs this to tell a
+/// gives `{f, g}`, `export default function f` and `export default f` give `{default, f}`, a
+/// default export whose value is any other expression (`(f)`, `(0, f)`, `f as any`) gives
+/// `{default, "*"}` because it may be a local, and an imported binding exported again has a null
+/// `local`. A resolver needs this to tell a
 /// re-exporting module's exported local (it binds) from an unexported one (the routes bind), and
 /// to see an own export that shadows a wildcard. Type-only exports are not listed. `None` when
 /// the file has a syntax error, a clause names a type (it may be elided), or a local export form
@@ -3577,6 +3579,10 @@ fn js_local_exports(root: tree_sitter::Node, src: &[u8]) -> Option<Vec<serde_jso
                 let local = js_reexport_name(value, src)?;
                 let local = (!imported.contains(&local)).then_some(local);
                 pairs.push(("default".to_string(), local));
+            } else {
+                // Not a plain identifier: the default may still be a local, so the resolver keeps
+                // a same-named local bound, as it did before #720.
+                pairs.push(("default".to_string(), Some("*".to_string())));
             }
             continue;
         }
@@ -8303,6 +8309,25 @@ mod tests {
                 ])),
                 "{language}"
             );
+        }
+    }
+
+    #[test]
+    fn js_local_exports_mark_a_default_export_that_is_not_a_plain_identifier_720() {
+        let opaque = serde_json::Value::Array(vec![
+            serde_json::json!({"exported": "default", "local": "*"}),
+        ]);
+        let forms = [
+            ("javascript", "src/barrel.js", "export default (f);"),
+            ("javascript", "src/barrel.js", "export default (0, f);"),
+            ("javascript", "src/barrel.js", "export default () => f();"),
+            ("typescript", "src/barrel.ts", "export default f as any;"),
+            ("typescript", "src/barrel.ts", "export default f!;"),
+        ];
+        for (language, path, form) in forms {
+            let code = format!("function f() {{}}\n{form}\nexport * from './impl.mjs';\n");
+            let metadata = extracted_reexport_metadata(path, language, &code);
+            assert_eq!(metadata.get("js_local_exports"), Some(&opaque), "{form}");
         }
     }
 
