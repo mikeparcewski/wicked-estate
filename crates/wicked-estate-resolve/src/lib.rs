@@ -855,8 +855,8 @@ impl ImportFiles {
             std::collections::VecDeque::from([(target.to_string(), name.to_string(), 0)]);
         let mut visited = std::collections::HashSet::new();
         let mut found = std::collections::BTreeMap::new();
-        // (#720) Local definitions of a module that also has wildcard routes for the name: one
-        // wins only if the module exports it, which the index does not record.
+        // (#720) Local definitions of a module whose routes do not name them. Beside a wildcard
+        // route, one wins only if the module exports it, which the index does not record.
         let mut shadowing = std::collections::BTreeMap::new();
         while let Some((file, name, depth)) = pending.pop_front() {
             if !visited.insert((file.clone(), name.clone())) {
@@ -886,8 +886,11 @@ impl ImportFiles {
             let routes = owner
                 .and_then(|o| o.metadata.get("js_reexports"))
                 .and_then(|v| v.as_array());
-            // (#720) A module that re-exports the name binds it through its routes, not through a
-            // same-named definition of its own.
+            // (#720) A module that re-exports names binds them through its routes, not through a
+            // same-named definition of its own, and a class member is never a module binding.
+            if routes.is_some() || incomplete {
+                local.retain(|n| n.kind != NodeKind::Method);
+            }
             if let Some(routes) = routes {
                 if routes
                     .iter()
@@ -896,12 +899,8 @@ impl ImportFiles {
                     // `export { f } from` beside an exported local `f` is a duplicate export, so
                     // a local `f` here is never the module's `f`.
                     local.clear();
-                } else {
-                    // A class member is never a module binding.
-                    local.retain(|n| n.kind != NodeKind::Method);
-                    if !incomplete {
-                        shadowing.extend(local.drain(..).map(|n| (n.symbol.clone(), n)));
-                    }
+                } else if !incomplete {
+                    shadowing.extend(local.drain(..).map(|n| (n.symbol.clone(), n)));
                 }
             }
             if !local.is_empty() {
@@ -1068,7 +1067,8 @@ fn normalise_relative_path(path: &str) -> String {
 ///    one final definition family. A re-exporting file's own definition of `N` is never its
 ///    route's stand-in (#720). Beside a named route for `N` it is not the module's `N`, and a
 ///    class member never is. Beside wildcard routes it counts only when they yield no target;
-///    with both, exportedness is unknown and step 6 applies. Other specs retain
+///    with both, exportedness is unknown and step 6 applies. In a file whose routes cannot all
+///    be read, a definition other than a class member still binds. Other specs retain
 ///    [`file_matches_module`]'s existing stem/suffix behavior.
 /// 5. If one overload family matches → emit an edge per member at `ImportMap` confidence with
 ///    `metadata["via"] = "import-map"`.

@@ -199,7 +199,8 @@ of the name never stands in for its route
 the name, a local is not the module's binding (an exported one would be a duplicate export). A
 class member never is. Beside wildcard routes, a local counts only when the routes yield no
 target. The index does not record which locals are exported, so a local and a routed target
-together fall back to the name tiers. When the explicitly imported file
+together fall back to the name tiers. In a file whose routes cannot all be read, a definition
+other than a class member still binds, as before. When the explicitly imported file
 exists but yields no single definition, resolution falls back to 0.39.1's name resolution
 (`NameResolver` and `ScopedNameResolver`, retaining their provenance and confidence, without
 `InfraResolver`). This preserves released behavior, including its known wrong targets for names
