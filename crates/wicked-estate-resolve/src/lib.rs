@@ -825,13 +825,14 @@ fn explicit_relative_file(
         .find(|candidate| files.contains(candidate))
 }
 
+type BareModuleCandidates = std::collections::HashMap<(String, Option<String>), Vec<String>>;
+
 /// File facts are captured by the actual extractor. A re-export is a route to another file,
 /// never permission to search the whole repository for a matching name.
 struct ImportFiles {
     paths: std::collections::HashSet<String>,
     files: std::collections::HashMap<String, Node>,
-    bare_candidates:
-        std::cell::RefCell<std::collections::HashMap<(String, Option<String>), Vec<String>>>,
+    bare_candidates: std::cell::RefCell<BareModuleCandidates>,
     #[cfg(test)]
     bare_candidate_visits: std::cell::Cell<usize>,
 }

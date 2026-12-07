@@ -1199,3 +1199,110 @@ fn an_observed_older_plain_default_row_stays_parked_instead_of_binding_a_decoy_7
     fixture.run(&["index", ".", "--force"]);
     fixture.assert_bound(CALLER, ACTUAL, &[PICK]);
 }
+
+#[test]
+fn an_observed_older_bare_default_with_recorded_hints_stays_parked_717() {
+    let source = "import pick from 'x';\nexport function run(input) { return pick(input); }\n";
+    let caller = Caller {
+        expression: "pick(input)",
+        ..CALLER
+    };
+    let actual = Target {
+        file: "x.js",
+        ..ACTUAL
+    };
+    let pick = Target {
+        file: "x.js",
+        ..PICK
+    };
+    let fixture = Fixture::new(&[
+        ("main.js", source),
+        ("x.js", "// target not yet available\n"),
+    ]);
+    fixture.index();
+    fixture.assert_parked(caller, &[]);
+    // Exact recorded JSON from published 0.39.1, published-older-bare-recorded-r2 receipt
+    // (binary SHA256 3fcd28d59c040aa4e2d32478bc2451e3d3eae9096bad5375fae77b715afa34a5).
+    // A parameter producer makes the old record nonempty; pick(1) instead records [].
+    let old_recorded = json!([{
+        "from": "ts-javascript . . . main/run().",
+        "raw_name": "pick",
+        "kind": "calls",
+        "location": {
+            "file": "main.js",
+            "span": {
+                "start_byte": 58, "end_byte": 69,
+                "start_line": 1, "start_col": 36, "end_line": 1, "end_col": 47
+            }
+        },
+        "hints": {
+            "imports": {"pick": "x"},
+            "value_flow": {"args": [{
+                "kind": "parameter", "name": "input", "slot": 0,
+                "symbol": "value synthetic ts-javascript . . . main/run().:param:input:"
+            }]}
+        }
+    }]);
+    let old_key;
+    {
+        let mut store = SqliteStore::open(&fixture.db).unwrap();
+        let current = store
+            .unresolved_refs_for_name("import-alias:pick:default")
+            .unwrap();
+        assert_eq!(current.len(), 1);
+        let mut old = current[0].clone();
+        assert_eq!(old.from.as_str(), caller.id);
+        assert_eq!(old.kind, EdgeKind::Calls);
+        assert_eq!(old.location.file, "main.js");
+        assert_eq!(old.location.span.start_line, 1);
+        assert_eq!(old.location.span.start_byte, 58);
+        assert_eq!(old.location.span.end_byte, 69);
+        old.raw_name = "pick".into();
+        old.hints.clear(); // Parked rows have seven columns; the hints live in file_call_refs.
+        let mut recorded: Value =
+            serde_json::from_str(&store.file_call_refs("main.js").unwrap().unwrap()).unwrap();
+        assert_eq!(recorded.as_array().unwrap().len(), 1);
+        assert_eq!(recorded[0]["raw_name"], "import-alias:pick:default");
+        recorded[0]["raw_name"] = json!("pick");
+        assert_eq!(
+            recorded, old_recorded,
+            "the real CLI retains the observed site and hints"
+        );
+        let mut files: Vec<_> = store
+            .all_nodes()
+            .unwrap()
+            .into_iter()
+            .filter(|node| node.kind == NodeKind::File)
+            .collect();
+        for node in &mut files {
+            node.metadata.remove("default_export");
+            node.metadata.remove("default_imports");
+        }
+        store.begin_batch().unwrap();
+        store.upsert_nodes(&files).unwrap();
+        assert_eq!(store.delete_unresolved_refs(&current).unwrap(), 1);
+        store.upsert_unresolved_refs(&[old]).unwrap();
+        store
+            .set_file_call_refs("main.js", &serde_json::to_string(&old_recorded).unwrap())
+            .unwrap();
+        store.commit_batch().unwrap();
+        old_key = serde_json::to_value(store.unresolved_refs_for_name("pick").unwrap()).unwrap();
+    }
+    // Same-version old-field simulation, not execution of an older binary in this test.
+    // Recorded bare scope must trigger fresh binding-kind recovery before plain-name backfill.
+    fixture.write("x.js", EXPORTS);
+    fixture.index();
+    fixture.assert_parked(caller, &[actual, pick]);
+    let store = fixture.store();
+    assert_eq!(
+        serde_json::to_value(store.unresolved_refs_for_name("pick").unwrap()).unwrap(),
+        old_key
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&store.file_call_refs("main.js").unwrap().unwrap()).unwrap(),
+        old_recorded
+    );
+    drop(store);
+    fixture.run(&["index", ".", "--force"]);
+    fixture.assert_bound(caller, actual, &[pick]);
+}

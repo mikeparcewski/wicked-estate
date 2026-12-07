@@ -7103,7 +7103,21 @@ impl TreeSitterExtractor {
         // definition-first preference hold WITHIN a file. Pinned by
         // `same_file_trailing_redeclaration_stays_definition_primary`
         // (crates/wicked-estate/tests/free_proto_emission.rs).
-        def_nodes.sort_by_key(|n| !n.is_declaration());
+        // JS callable/object-local definitions can still share a flat id with a real module
+        // binding (function and Term parents do not add Type descriptors). Both the symbol
+        // index and stores keep the last contribution for that id/file. Keep the canonical
+        // module definition last within the existing declaration/definition preference, so an
+        // unmarked member/local cannot erase its kind, location or module_binding evidence.
+        // This selects the primary record only: ids, refs and File default names are unchanged.
+        def_nodes.sort_by_key(|n| {
+            (
+                !n.is_declaration(),
+                n.metadata
+                    .get("module_binding")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true),
+            )
+        });
 
         // ── File node + Contains edges ────────────────────────────────────
         let file_symbol = Symbol::file(&file.path).id();

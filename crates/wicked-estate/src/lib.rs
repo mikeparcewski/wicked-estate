@@ -1141,14 +1141,13 @@ fn recover_backfill_import_context(
             let Some(matches) = recorded.get(&site(r)) else {
                 return true;
             };
-            index.get(&r.from).is_some_and(|node| {
-                conventions
-                    .for_language(&node.language.0)
-                    .is_some_and(|conv| {
-                        matches
-                            .iter()
-                            .any(|scope| explicit_module(scope, local_name(r), conv).is_some())
-                    })
+            // An old default can use a bare or extensionless module too. Any recorded
+            // local import association needs the fresh binding kind before name backfill.
+            matches.iter().any(|scope| {
+                scope
+                    .as_ref()
+                    .and_then(|imports| imports.get(local_name(r)))
+                    .is_some()
             })
         });
         // One parse at most per candidate file. Only its import association is used; owner IDs,

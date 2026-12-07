@@ -662,3 +662,48 @@ fn embedded_markers_keep_dependencies_without_sharing_export_identity_717() {
     assert_eq!(call.hints.get("imports"), Some(&json!({"pick":"first"})));
     assert_eq!(call.location.file, "host.apx");
 }
+
+/// CLI #717 found that merely emitting a marked node was insufficient: the index/store use
+/// the last contribution when an object method or nested function has the same existing id.
+#[test]
+fn the_final_same_id_contribution_keeps_the_module_default_definition_717() {
+    let source = "export default function actual() { return 1; }\nclass Box { actual() { return 2; } }\nconst object = { actual() { return 3; } };\nfunction outer() { function actual() { return 4; } }\nexport function pick() { return 5; }\n";
+    for language in LANGUAGES {
+        let extraction = extract(language, source);
+        let canonical: Vec<_> = extraction
+            .nodes
+            .iter()
+            .filter(|node| {
+                node.name == "actual" && node.metadata.get("module_binding") == Some(&json!(true))
+            })
+            .collect();
+        assert_eq!(canonical.len(), 1, "{language}");
+        let canonical = canonical[0];
+        let contributions: Vec<_> = extraction
+            .nodes
+            .iter()
+            .filter(|node| node.symbol == canonical.symbol)
+            .collect();
+        assert!(
+            contributions.len() > 1,
+            "fixture must exercise the existing same-id collision: {language}"
+        );
+        let surviving = contributions.last().unwrap();
+        assert_eq!(surviving.kind, NodeKind::Function, "{language}");
+        assert_eq!(surviving.location.span.start_line, 0, "{language}");
+        assert_eq!(surviving.location, canonical.location, "{language}");
+        assert_eq!(
+            surviving.metadata.get("module_binding"),
+            Some(&json!(true)),
+            "{language}"
+        );
+        assert!(
+            !surviving.metadata.contains_key("js_scope"),
+            "nested/local scope must not replace the module contribution: {language}"
+        );
+        assert_eq!(
+            file_metadata(&extraction).get("default_export"),
+            Some(&json!(["actual"]))
+        );
+    }
+}
