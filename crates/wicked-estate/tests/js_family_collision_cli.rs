@@ -9,7 +9,9 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 
 use serde_json::Value;
-use wicked_estate_core::{EdgeKind, GraphRead, NodeKind, SymbolId, edge_tags};
+use wicked_estate_core::{
+    Annotation, EdgeKind, GraphRead, GraphWrite, NodeKind, SymbolId, edge_tags,
+};
 use wicked_estate_store::SqliteStore;
 
 struct Fixture {
@@ -297,4 +299,164 @@ fn distinct_symbols_directories_singletons_and_typescript_keep_literal_ids_707()
         ),
         ("src/limits.ts", "B", "ts-typescript . . . src/limits/B()."),
     ]);
+}
+
+#[test]
+fn edits_and_deletions_reconsider_unchanged_siblings_707() {
+    let fixture = Fixture::new(&[
+        ("src/limits.cjs", "function A() { return 1; }\n"),
+        ("src/limits.js", "function A() { return 2; }\n"),
+    ]);
+    fixture.index();
+    let both = [
+        ("src/limits.cjs", "A", "ts-javascript . . . src/limits/A()."),
+        (
+            "src/limits.js",
+            "A",
+            "ts-javascript-collision-v1 . . . src/limits.js/A().",
+        ),
+    ];
+    fixture.assert_functions(&both);
+    fs::remove_file(fixture.input.join("src/limits.js")).unwrap();
+    fixture.index();
+    fixture.assert_functions(&both[..1]);
+    fs::write(
+        fixture.input.join("src/limits.js"),
+        "function A() { return 2; }\n",
+    )
+    .unwrap();
+    fixture.index();
+    fixture.assert_functions(&both);
+
+    fs::write(
+        fixture.input.join("src/limits.js"),
+        "function B() { return 3; }\n",
+    )
+    .unwrap();
+    fixture.index();
+    fixture.assert_functions(&[
+        ("src/limits.cjs", "A", "ts-javascript . . . src/limits/A()."),
+        ("src/limits.js", "B", "ts-javascript . . . src/limits/B()."),
+    ]);
+    // js is unchanged: changing cjs must still remap js's now-colliding B.
+    fs::write(
+        fixture.input.join("src/limits.cjs"),
+        "function B() { return 4; }\n",
+    )
+    .unwrap();
+    fixture.index();
+    fixture.assert_functions(&[
+        ("src/limits.cjs", "B", "ts-javascript . . . src/limits/B()."),
+        (
+            "src/limits.js",
+            "B",
+            "ts-javascript-collision-v1 . . . src/limits.js/B().",
+        ),
+    ]);
+    fs::remove_file(fixture.input.join("src/limits.cjs")).unwrap();
+    fixture.index();
+    fixture.assert_functions(&[("src/limits.js", "B", "ts-javascript . . . src/limits/B().")]);
+    let store = fixture.store();
+    assert!(
+        store
+            .get_node(&SymbolId::from(
+                "ts-javascript-collision-v1 . . . src/limits.js/B()."
+            ))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn deleting_representative_preserves_bare_claim_and_reports_retired_collision_claim_707() {
+    let fixture = Fixture::new(&[
+        (
+            "src/limits.cjs",
+            "function approvalLimit(cjsAmount) { return cjsAmount; }\n",
+        ),
+        (
+            "src/limits.js",
+            "function approvalLimit(jsAmount) { return jsAmount; }\n",
+        ),
+    ]);
+    fixture.index();
+    let bare = "ts-javascript . . . src/limits/approvalLimit().";
+    let loser = "ts-javascript-collision-v1 . . . src/limits.js/approvalLimit().";
+    fixture.assert_functions(&[
+        ("src/limits.cjs", "approvalLimit", bare),
+        ("src/limits.js", "approvalLimit", loser),
+    ]);
+    fixture.run(&[
+        "semantics",
+        bare,
+        "--requirement",
+        "REQ-BARE",
+        "--description",
+        "bare description",
+        "--validated",
+        "true",
+        "--validated-by",
+        "reviewer",
+    ]);
+    fixture.run(&[
+        "semantics",
+        loser,
+        "--requirement",
+        "REQ-COLLISION",
+        "--description",
+        "collision description",
+        "--validated",
+        "true",
+        "--validated-by",
+        "reviewer",
+    ]);
+    let typed_text = "typed content stays on the retired identity";
+    {
+        let mut store = SqliteStore::open(&fixture.db).unwrap();
+        store
+            .annotate(
+                &SymbolId::from(loser),
+                Annotation::new("requirement", "handoff", typed_text),
+            )
+            .unwrap();
+    }
+    let (bare_fields, typed) = {
+        let store = fixture.store();
+        (
+            store.node_semantics(&SymbolId::from(bare)).unwrap(),
+            store.annotations(&SymbolId::from(loser)).unwrap(),
+        )
+    };
+    fs::remove_file(fixture.input.join("src/limits.cjs")).unwrap();
+    let output = fixture.run(&["index", "."]);
+    fixture.assert_functions(&[("src/limits.js", "approvalLimit", bare)]);
+    let store = fixture.store();
+    assert_eq!(
+        store.node_semantics(&SymbolId::from(bare)).unwrap(),
+        bare_fields
+    );
+    assert!(store.get_node(&SymbolId::from(loser)).unwrap().is_none());
+    assert_eq!(store.annotations(&SymbolId::from(loser)).unwrap(), typed);
+    assert!(
+        store.annotations(&SymbolId::from(bare)).unwrap().is_empty(),
+        "typed claim is not moved to a guessed identity"
+    );
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("SEMANTICS-DROPPED:"), "{stderr}");
+    assert!(
+        stderr.contains(loser)
+            && stderr.contains("REQ-COLLISION")
+            && stderr.contains("collision description"),
+        "{stderr}"
+    );
+    let handoff: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.starts_with("JS-ID-HANDOFF"))
+        .collect();
+    assert_eq!(handoff.len(), 1, "{stderr}");
+    assert!(handoff[0].contains(loser), "{stderr}");
+    assert!(
+        !stderr.contains(typed_text),
+        "typed annotation content must not be printed"
+    );
 }

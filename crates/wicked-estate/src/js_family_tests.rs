@@ -18,6 +18,7 @@ impl Drop for ResetHooks {
         TEST_INDEX_WRITE_HOOK.with(|hook| *hook.borrow_mut() = None);
         TEST_EXTRACT_CHUNK_LIMITS.with(|limit| limit.set(None));
         TEST_MAX_EXTRACTIONS.with(|count| count.set(0));
+        crate::TEST_INDEX_FAIL_AFTER.with(|point| point.set(None));
     }
 }
 
@@ -364,4 +365,160 @@ fn adding_earlier_sibling_moves_unprotected_slots_but_preserves_bare_claim_707()
         "limits.js"
     );
     assert_eq!(store.meta_get_key("unreadable_files").as_deref(), Some(""));
+}
+
+#[test]
+fn two_repository_labels_keep_their_families_separate_707() {
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    write_family(first.path(), " + 1");
+    write_family(second.path(), " + 2");
+    let mut store = SqliteStore::in_memory().unwrap();
+    for (root, label) in [(first.path(), "first"), (second.path(), "second")] {
+        crate::index_path_as(&mut store, root, Some(label)).unwrap();
+    }
+    let actual: BTreeSet<_> = GraphRead::all_nodes(&store)
+        .unwrap()
+        .into_iter()
+        .filter(|node| node.kind == NodeKind::Function && node.name == "approvalLimit")
+        .map(|node| (node.location.file, node.symbol.0))
+        .collect();
+    let expected: BTreeSet<_> = ["first", "second"]
+        .into_iter()
+        .flat_map(|label| {
+            [
+                (
+                    format!("{label}/limits.cjs"),
+                    format!("ts-javascript . . . {label}/limits/approvalLimit()."),
+                ),
+                (
+                    format!("{label}/limits.js"),
+                    format!("ts-javascript-collision-v1 . . . {label}/limits.js/approvalLimit()."),
+                ),
+            ]
+        })
+        .collect();
+    assert_eq!(actual, expected);
+    crate::index_path_as(&mut store, first.path(), Some("first")).unwrap();
+    let again: BTreeSet<_> = GraphRead::all_nodes(&store)
+        .unwrap()
+        .into_iter()
+        .filter(|node| node.kind == NodeKind::Function && node.name == "approvalLimit")
+        .map(|node| (node.location.file, node.symbol.0))
+        .collect();
+    assert_eq!(again, expected);
+}
+
+#[test]
+fn committed_representative_deletion_and_survivor_hold_use_drop_recovery_707() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = seeded(root.path());
+    let bare = SymbolId::from("ts-javascript . . . limits/approvalLimit().");
+    let loser = SymbolId::from("ts-javascript-collision-v1 . . . limits.js/approvalLimit().");
+    assert_eq!(
+        store.get_node(&loser).unwrap().unwrap().location.file,
+        "limits.js"
+    );
+    store
+        .set_node_semantics(
+            &bare,
+            Some("recover bare description"),
+            Some("REQ-DELETED"),
+            Some(&ValidationClaim::new(true, "reviewer").unwrap()),
+        )
+        .unwrap();
+    for id in [&bare, &loser] {
+        store
+            .annotate(
+                id,
+                Annotation::new("requirement", "deletion", "keep on this identity"),
+            )
+            .unwrap();
+    }
+    let bare_typed = store.annotations(&bare).unwrap();
+    let loser_typed = store.annotations(&loser).unwrap();
+    let survivor_nodes = |store: &SqliteStore| {
+        sorted(
+            GraphRead::all_nodes(store)
+                .unwrap()
+                .into_iter()
+                .filter(|node| node.location.file == "limits.js"),
+        )
+    };
+    let before = survivor_nodes(&store);
+    let digest = store.file_digest("limits.js").unwrap();
+    let content = store.file_content("limits.js").unwrap();
+    crate::SEMANTICS_DROPS.with(|notes| notes.borrow_mut().clear());
+    std::fs::remove_file(root.path().join("limits.cjs")).unwrap();
+    let _blocked = ReadFailGuard::new(root.path().join("limits.js"));
+    index_path(&mut store, root.path()).unwrap();
+    assert_eq!(survivor_nodes(&store), before);
+    assert_eq!(store.file_digest("limits.js").unwrap(), digest);
+    assert_eq!(store.file_content("limits.js").unwrap(), content);
+    assert!(
+        store.get_node(&bare).unwrap().is_none(),
+        "the earlier committed deletion is not rolled back"
+    );
+    assert_eq!(store.annotations(&bare).unwrap(), bare_typed);
+    assert_eq!(store.annotations(&loser).unwrap(), loser_typed);
+    let retry = store.meta_get_key("unreadable_files").unwrap();
+    assert_eq!(
+        retry
+            .lines()
+            .map(|line| line.split('\t').next().unwrap())
+            .collect::<Vec<_>>(),
+        ["limits.js"]
+    );
+    crate::SEMANTICS_DROPS.with(|notes| {
+        assert_eq!(
+            &*notes.borrow(),
+            &["SEMANTICS-DROPPED: 1 symbol(s) in limits.cjs"]
+        );
+        notes.borrow_mut().clear();
+    });
+    // This existing hook captures the actual drop-count line. The shared recovery
+    // record's full stderr fields are independently pinned by semantics_dropped_cli.
+}
+
+#[test]
+fn interrupted_committed_family_chunks_plain_retry_matches_fresh_graph_707() {
+    let root = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let db = state.path().join("index.db");
+    write_family(root.path(), " + 1");
+    std::fs::write(
+        root.path().join("outside.js"),
+        "function outsideRefreshed() {}\n",
+    )
+    .unwrap();
+    let mut store = SqliteStore::open(&db).unwrap();
+    let reset = ResetHooks;
+    TEST_EXTRACT_CHUNK_LIMITS.with(|limit| limit.set(Some((1, 1))));
+    crate::TEST_INDEX_FAIL_AFTER.with(|point| point.set(Some("digests")));
+    let error = index_path(&mut store, root.path()).expect_err("injected post-commit interruption");
+    assert!(error.to_string().contains("interrupted after digests"));
+    drop(reset);
+    drop(store);
+    let mut store = SqliteStore::open(&db).unwrap();
+    let definitions = GraphRead::all_nodes(&store)
+        .unwrap()
+        .into_iter()
+        .filter(|node| node.kind == NodeKind::Function && node.name == "approvalLimit")
+        .count();
+    assert_eq!(
+        definitions, 2,
+        "the complete family was committed before interruption"
+    );
+    assert_healthy_retry(&mut store, root.path());
+    let mut fresh = SqliteStore::in_memory().unwrap();
+    index_path(&mut fresh, root.path()).unwrap();
+    assert_eq!(family_snapshot(&store), family_snapshot(&fresh));
+    assert_eq!(
+        sorted(GraphRead::all_nodes(&store).unwrap()),
+        sorted(GraphRead::all_nodes(&fresh).unwrap())
+    );
+    assert_eq!(
+        sorted(store.all_edges().unwrap()),
+        sorted(fresh.all_edges().unwrap())
+    );
 }
