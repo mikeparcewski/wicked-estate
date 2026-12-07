@@ -186,16 +186,35 @@ the production resolver slice — guarded against drift by
 | `Lsp` (`lsp.rs`) | `Lsp` | 1.0 | no production path | client library by design (locked: on-demand only, never bulk); no `Resolver` impl, no edge emission; consumer = W3.6 follow-up |
 | `ast-synth-method` | `Heuristic` | 0.5 | retired 2026-08-28 | emit set ⊂ `scoped-name-resolver`; never in any production slice (ADR-007 superseding note) |
 
-JavaScript-family re-export calls use the actual File node's `js_reexports` evidence from
+Ordinary named-root JavaScript-family re-export calls use the actual File node's `js_reexports` evidence from
 `export { f } from './impl.mjs'` and `export * from './impl.mjs'`. Each hop uses the exporting
 file's language conventions and repository root guard. Named routes take precedence over
 wildcards, wildcard routes never forward `default`, and all final targets must form one
 logical definition family. Traversal is limited to 32 hops and 256 distinct states; exhaustion,
 unavailable routes or incomplete syntax evidence yield no exact result from the partial search.
 Namespace exports block a matching name in that traversal without treating the namespace as
-callable; renamed forms are not modeled by exact traversal. When the explicitly imported file
-exists but yields no single definition, resolution falls back to 0.39.1's name resolution
-(`NameResolver` and `ScopedNameResolver`, retaining their provenance and confidence, without
+callable; renamed forms are not modeled by exact traversal. A re-exporting file's own definition
+of the name never stands in for its route
+([#720](https://github.com/mikeparcewski/wicked-estate/issues/720)). Beside a named route for the
+name, a local is not the module's binding (an exported one would be a duplicate export), unless
+it is the module's default export, which a default import looks up by the local's name. A class
+member never is. Otherwise the runtime local exports the extractor records on a re-exporting File
+node decide (`js_local_exports`, `{exported, local}` pairs from `export function f`, `export
+const f`, `export { g as f }`, `export default function f` (`{default, f}`), with no local for an
+imported binding exported again; not type-only exports): an exported local, including one
+exported as `default`, binds and shadows any wildcard, and an unexported one gives way to the
+routes. A default export whose value is not a plain identifier (`export default (f)`, `(0, f)`,
+`f as any`) is recorded as `{default, "*"}`: it may be the local, so a local of the name stays
+bound, as before #720. An own export of the name that is not a local definition of that name (a rename, an
+imported binding exported again) also shadows the wildcards, but exact traversal does not model
+it, so the lookup falls back. Where that record is absent (a store written before it, a file with
+a syntax error, an export clause naming a type, or a local export form the extractor does not
+read, such as a destructuring pattern), a local beside wildcard routes counts only when the
+routes yield no target, a local and a routed target together fall back to the name tiers, and in
+a file whose routes cannot all be read a definition other than a class member still binds. When
+the explicitly imported file exists but yields no single definition, resolution falls back to
+0.39.1's name resolution (`NameResolver` and `ScopedNameResolver`, retaining their provenance and
+confidence, without
 `InfraResolver`). This preserves released behavior, including its known wrong targets for names
 a barrel does not export, cyclic barrels and renamed re-exports whose aliases name unrelated
 definitions (Known limit W5). Missing or root-escaping files never take this fallback.
@@ -209,9 +228,14 @@ unsupported or conflicting evidence stays unresolved without guessing from the i
 local spelling. Type-only exports do not designate runtime values.
 
 An explicit default request can follow `js_reexports` routes, including renamed routes and an
-imported binding forwarded as a default. The same rooted file selection, family checks and
-bounded traversal apply at every hop. Ordinary named-import fallback behavior above is
-unchanged. Relative defaults use configured extensionless and directory-index probes; `.` and
+imported binding forwarded as a default. A hop requesting `default` uses the explicit designation
+without treating it as a named export. After a forward changes the requested name, the named-route
+and local-export shadowing rules apply, but a default-only local or opaque `{default, "*"}` entry
+is not evidence of that named export. Canonical module-binding checks remain in force throughout
+the default-origin walk. The same rooted file selection, family checks and bounded traversal
+apply at every hop. Ordinary named-root lookup retains the compatibility behavior above: a
+default-local or opaque-default record can still make a same-named local shadow a named or wildcard
+route (Known limit W5). That named-import behavior is preserved, not corrected by #717. Relative defaults use configured extensionless and directory-index probes; `.` and
 `..` are directory requests. Bare modules retain heuristic file matching, restricted to the
 current repository scope, with converging targets deduplicated. This is not a complete
 ECMAScript or package export table.

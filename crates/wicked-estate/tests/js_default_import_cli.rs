@@ -1306,3 +1306,118 @@ fn an_observed_older_bare_default_with_recorded_hints_stays_parked_717() {
     fixture.run(&["index", ".", "--force"]);
     fixture.assert_bound(caller, actual, &[pick]);
 }
+
+#[test]
+fn a_default_forwarded_named_export_ignores_private_and_default_only_locals_717() {
+    for bridge in [
+        "function actual() { return 2; }\nexport { actual } from './impl.mjs';\n",
+        "function actual() { return 2; }\nexport * from './impl.mjs';\n",
+        "export default function actual() { return 2; }\nexport * from './impl.mjs';\n",
+    ] {
+        let fixture = Fixture::new(&[
+            (
+                "main.js",
+                "import pick from './entry.mjs';\nexport function run() { return pick(); }\n",
+            ),
+            (
+                "entry.mjs",
+                "export { actual as default } from './bridge.mjs';\nexport function pick() { return 4; }\n",
+            ),
+            ("bridge.mjs", bridge),
+            ("impl.mjs", "export function actual() { return 1; }\n"),
+        ]);
+        fixture.index();
+        fixture.assert_repeat_and_force(
+            CALLER,
+            Target {
+                file: "impl.mjs",
+                name: "actual",
+                id: "ts-javascript . . . impl/actual().",
+            },
+            &[
+                Target {
+                    file: "entry.mjs",
+                    name: "pick",
+                    id: "ts-javascript . . . entry/pick().",
+                },
+                Target {
+                    file: "bridge.mjs",
+                    name: "actual",
+                    id: "ts-javascript . . . bridge/actual().",
+                },
+            ],
+        );
+    }
+}
+
+#[test]
+fn named_imports_preserve_the_accepted_default_local_and_opaque_default_limits_717() {
+    let caller = Caller {
+        expression: "actual()",
+        ..CALLER
+    };
+    let retained_local = Target {
+        file: "bridge.mjs",
+        name: "actual",
+        id: "ts-javascript . . . bridge/actual().",
+    };
+    let javascript_named_target = Target {
+        file: "impl.mjs",
+        name: "actual",
+        id: "ts-javascript . . . impl/actual().",
+    };
+    for bridge in [
+        // W5 default-local collision: the local default and forwarded named actual differ.
+        "export default function actual() { return 2; }\nexport { actual } from './impl.mjs';\n",
+        // W5 opaque-default limit: {} is not the local actual, but the opaque marker keeps it.
+        "function actual() { return 2; }\nexport default {};\nexport * from './impl.mjs';\n",
+    ] {
+        let fixture = Fixture::new(&[
+            (
+                "main.js",
+                "import { actual } from './bridge.mjs';\nexport function run() { return actual(); }\n",
+            ),
+            ("bridge.mjs", bridge),
+            ("impl.mjs", "export function actual() { return 1; }\n"),
+        ]);
+        fixture.index();
+        fixture.assert_repeat_and_force(caller, retained_local, &[javascript_named_target]);
+    }
+}
+
+// Coordinator 18:44 compatibility rule: undesignatable direct defaults retain #721's
+// opaque-default/main fallback unless an accepted #717 row already requires unresolved.
+// Both defaults below evaluate to objects, so this local Calls edge is a preserved W5
+// limitation, not a claim that JavaScript calls the private actual function.
+#[test]
+fn a_direct_opaque_default_preserves_the_accepted_local_fallback_717() {
+    let caller = Caller {
+        expression: "actual()",
+        ..CALLER
+    };
+    let retained_local = Target {
+        file: "bridge.mjs",
+        name: "actual",
+        id: "ts-javascript . . . bridge/actual().",
+    };
+    let named_route = Target {
+        file: "impl.mjs",
+        name: "actual",
+        id: "ts-javascript . . . impl/actual().",
+    };
+    for bridge in [
+        "function actual() { return 2; }\nexport default {};\nexport * from './impl.mjs';\n",
+        "function actual() { return 2; }\nexport default (0, {});\nexport * from './impl.mjs';\n",
+    ] {
+        let fixture = Fixture::new(&[
+            (
+                "main.js",
+                "import actual from './bridge.mjs';\nexport function run() { return actual(); }\n",
+            ),
+            ("bridge.mjs", bridge),
+            ("impl.mjs", "export function actual() { return 1; }\n"),
+        ]);
+        fixture.index();
+        fixture.assert_repeat_and_force(caller, retained_local, &[named_route]);
+    }
+}

@@ -707,3 +707,56 @@ fn the_final_same_id_contribution_keeps_the_module_default_definition_717() {
         );
     }
 }
+
+/// Accepted #721's sequence default must retain its value identity under #722's strict reader.
+#[test]
+fn sequence_default_values_designate_only_a_plain_final_identifier_717() {
+    for language in LANGUAGES {
+        for expression in [
+            "(0, actual)",
+            "(0, 1, actual)",
+            "(((0, actual)))",
+            "(/* prefix */ 0, /* last */ actual /* trailing */)",
+        ] {
+            let source = format!(
+                "function actual() {{}}\nexport default {expression};\nexport * from './impl.mjs';\n"
+            );
+            let extraction = extract(language, &source);
+            assert_eq!(
+                file_metadata(&extraction).get("default_export"),
+                Some(&json!(["actual"])),
+                "{language}: {expression} must retain the plain final identifier's default identity"
+            );
+        }
+        // Existing unsupported-default metadata remains null. These assertions do NOT pin
+        // Calls unresolved: the accepted #721 opaque-default fallback is a resolver contract.
+        // In particular the sequence's final element is not itself transparently unwrapped.
+        for expression in [
+            "(actual, 42)",
+            "(actual, () => 1)",
+            "(actual, actual())",
+            "(actual, { actual })",
+            "(0, (actual))",
+        ] {
+            let source = format!(
+                "function actual() {{}}\nexport default {expression};\nexport * from './impl.mjs';\n"
+            );
+            let extraction = extract(language, &source);
+            assert_eq!(
+                file_metadata(&extraction).get("default_export"),
+                Some(&json!([null])),
+                "{language}: {expression} retains unsupported designation metadata"
+            );
+        }
+        // Exhaustion likewise supplies no new designation; it does not suppress legacy fallback.
+        let expression = format!("{}0, actual{}", "(".repeat(80), ")".repeat(80));
+        let source = format!(
+            "function actual() {{}}\nexport default {expression};\nexport * from './impl.mjs';\n"
+        );
+        assert_eq!(
+            file_metadata(&extract(language, &source)).get("default_export"),
+            Some(&json!([null])),
+            "{language}: exhausted designation walk supplies no name"
+        );
+    }
+}
