@@ -8637,12 +8637,14 @@ pattern = "(?P<k>\\{)"
                 let id: &str = match name {
                     "NameResolver" => NameResolver.id(),
                     "ScopedNameResolver" => ScopedNameResolver.id(),
-                    "ImportMapResolver" => ImportMapResolver.id(),
                     "InfraResolver" => InfraResolver.id(),
                     "RulesBridgeResolver" => RulesBridgeResolver.id(),
                     "DynamicCallResolver" => DynamicCallResolver.id(),
                     "ApexlangRefResolver" => ApexlangRefResolver.id(),
-                    // let-bound in the slice (needs the repo scope at construction time)
+                    // Let-bound scoped adapters use the real instance's ID, like the slice.
+                    "import_map" => {
+                        return ImportMapResolver::with_scope(None).id().to_string();
+                    }
                     "relative" => {
                         return wicked_estate_resolve::RelativeImportResolver::new(None)
                             .id()
