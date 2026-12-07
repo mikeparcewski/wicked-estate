@@ -175,3 +175,7 @@ fn estate_readers_answer_on_the_recorded_codegraph_store() {
         "{content}"
     );
 }
+
+// #711: share the existing recorded-SQL feature CI target.
+#[path = "support/codegraph_explicit_import_backfill_cli.rs"]
+mod explicit_import_backfill;

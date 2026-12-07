@@ -93,17 +93,38 @@ all documented:
    exact `raw_name` are re-resolved (indexed lookup per name); when a run indexes a NEW file
    path, parked relative-import refs are re-resolved against the File map. A re-resolved row is
    deleted in the same batch that writes its edge; a still-parked row stays put, never
-   re-inserted. Residual (the module-doc Known Limitations of `wicked-estate/src/lib.rs`): a
-   ref parked for AMBIGUITY is re-checked only when a same-name definition is (re-)extracted —
-   a deletion that makes the name unique does not trigger it — and back-fill resolves without
-   hints (`ImportMapResolver` never fires on stored rows). Those refs still wait for their
-   file to change or a full re-index.
+   re-inserted. Extracted and lost structural names both trigger the name lane. For discovered
+   plain or `codegraph:` Calls, explicit-relative import scope can be recovered from stored
+   source. Recorded explicit scope is validated against the current binding capture because
+   older records also attached imports to same-named member calls. Ambiguous or unverifiable
+   recorded scopes stay parked with their original deletion key. Only the relevant imports
+   entry is recovered; owner IDs, local binding identities and value-flow hints are not copied.
+   Exact-name probes do not discover `import-alias:<local>:<original>` solely from a new plain
+   export name; those callers still need an edit or full re-index. If both recorded context and
+   parseable source are absent, the seven columns cannot recover scope and legacy hintless
+   behavior remains. Store read errors propagate. A newly added alternative extension also
+   forces direct importers of an existing configured alternative, even without a shared name,
+   so incremental Calls and derived flow obey the same file priority as a full index.
 2. **`scip` ingest does not prune** — SCIP edges land, but existing `unresolved_refs` rows are
    pruned only on the next re-index of their file. Deferred, not impossible: a Calls-only prune
    by `(from_sym, kind, target.name == raw_name)` is the named follow-up; a general prune fails
    on Imports (quoted specifier vs canonical node name).
 3. **`tfstate` ingest** persists collector refs without a resolve pass — by design (no resolvers
    exist for them).
+
+**Explicit call imports (#711).** Only binding calls inherit the extractor's import association;
+member calls such as `this.pick()` do not inherit an unrelated file-level `pick` import. For
+recognized explicit relative extensions, Name/ScopedName/Infra do not compete with import-map
+selection. An alias requires the original requested name in the selected file; its local name
+alone is not export-alias evidence. Class and function-valued Constant/Variable targets retain
+shared Calls admissibility, visibility, family and ambiguity checks. Bare, extensionless and
+unknown-extension specs retain their earlier behavior. This is symbol matching in an indexed
+file, not complete ECMAScript export-table validation.
+
+The exact-file decision requires `SymbolIndex::all_nodes` to enumerate nonempty paths on File
+nodes or structural definitions. File nodes preserve priority for empty/exportless files.
+An implementation using the default empty enumeration cannot provide this evidence. Missing
+selected files or names remain unresolved; no name-only fallback substitutes another file.
 
 **Re-index across versions.** A version bump forces full re-extraction on the next `index` (the
 per-repo `indexed_version` meta key is compared to the binary version), so stored graphs
@@ -150,7 +171,7 @@ the production resolver slice — guarded against drift by
 | call-derived value flow (back-fill) | inherited from resolved `Calls` edge | inherited from resolved `Calls` edge | yes (parked-ref back-fill, same index run) | when a previously parked call binds after another file appears, re-extracts call-site hints from stored source text and emits the same exact-site call-argument/call-result `flows_to` edges before deleting the parked ref |
 | `name-resolver` | `ImportMap` | 0.60 | yes (slice) | unique-name binding; kind deny-list runs pre-uniqueness (for `Calls` and `References` it also denies the mainframe shared-id tags `jcl_proc`/`copybook`/`db2_table`/`cics_map`/`bms_map`/`bms_mapset`/`dd_binding`/`dataset`), cross-family guard post-uniqueness; skips `local-binding:` refs (#486) |
 | `scoped-name-resolver` | `ImportMap` | 0.60 / 0.62 / 0.65 | yes (slice) | callable-only for Calls; same-file / same-dir / cross-file ranking; family guard pre-ranking. A `local-binding:<name>:<symbol>` ref (a JS/TS callee bound to a definition of the calling file) binds exactly `<symbol>` at 0.65, `scope=local-binding`; `local-binding:<name>` (a parameter, a prop, a local value) never binds (#486) |
-| `import-map-resolver` | `ImportMap` | 0.63 | yes (slice) | `hints["imports"]`-scoped binding, `via=import-map` |
+| `import-map-resolver` | `ImportMap` | 0.63 | yes (slice) | `hints["imports"]` binding, `via=import-map`; recognized explicit relative extensions select the first existing indexed path in the importer's configured order, with repository root guarding, then match admissible Calls targets only in that file (#711) |
 | `relative-import` | `ImportMap` | 0.9 (per-edge override) | yes (slice) | quoted relative JS/TS specifiers → target File node; exact joined-path match, root-guarded; ambiguity parks (see the override note above §3.1) |
 | `infra-resolver` | `Parsed` | 1.0 | yes (slice) | IaC resource refs only (resource-to-resource, or exclusively-resource names) |
 | `rules-bridge-resolver` | `Heuristic` | 0.5 | yes (slice) | `rules-engine:*` refs → every `RuleSet` node (N×M by design; no engine-scheme match yet). Overwrites the extractor's own synthetic-RuleSet `InvokedBy` edge on equal confidence (sqlite upsert `>=`) — asserted by `tests/rules_bridge_index.rs` |

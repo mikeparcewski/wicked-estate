@@ -1,7 +1,7 @@
 //! Explicit-import calls through the real extractor, indexer and SQLite writer (#711).
 
 use std::collections::BTreeMap;
-use wicked_estate_core::{EdgeKind, GraphRead, NodeKind, UnresolvedRef};
+use wicked_estate_core::{Edge, EdgeKind, GraphRead, NodeKind, Provenance, UnresolvedRef};
 use wicked_estate_store::SqliteStore;
 
 fn indexed(files: &[(&str, &str)]) -> (tempfile::TempDir, SqliteStore) {
@@ -16,39 +16,86 @@ fn indexed(files: &[(&str, &str)]) -> (tempfile::TempDir, SqliteStore) {
     (root, store)
 }
 
-fn call_targets(store: &SqliteStore, file: &str, caller: &str) -> Vec<String> {
-    let nodes: BTreeMap<_, _> = store
+fn call_targets(store: &SqliteStore, file: &str, caller: &str) -> Vec<Edge> {
+    let callers: Vec<_> = store
         .all_nodes()
         .unwrap()
         .into_iter()
-        .map(|node| (node.symbol.clone(), node))
-        .collect();
-    let caller = nodes
-        .values()
-        .find(|node| {
+        .filter(|node| {
             node.kind == NodeKind::Function && node.location.file == file && node.name == caller
         })
-        .expect("the production extractor emitted the caller");
-    let stored = store.file_call_refs(file).unwrap().unwrap();
-    let refs: Vec<UnresolvedRef> = serde_json::from_str(&stored).unwrap();
-    assert!(refs.iter().any(|reference| reference.from == caller.symbol));
-    let mut targets: Vec<_> = store
+        .collect();
+    assert_eq!(callers.len(), 1, "one exact caller definition");
+    store
         .all_edges()
         .unwrap()
         .into_iter()
-        .filter(|edge| edge.kind == EdgeKind::Calls && edge.source == caller.symbol)
-        .map(|edge| nodes.get(&edge.target).unwrap().location.file.clone())
-        .collect();
-    targets.sort();
-    targets.dedup();
-    targets
+        .filter(|edge| edge.kind == EdgeKind::Calls && edge.source == callers[0].symbol)
+        .collect()
 }
 
-fn assert_target(store: &SqliteStore, file: &str, caller: &str, expected: &str) {
+fn assert_target(
+    store: &SqliteStore,
+    file: &str,
+    caller: &str,
+    expected: (&str, &str),
+    expression: &str,
+) {
+    let targets: Vec<_> = store
+        .all_nodes()
+        .unwrap()
+        .into_iter()
+        .filter(|node| {
+            node.kind == NodeKind::Function
+                && node.location.file == expected.0
+                && node.name == expected.1
+        })
+        .collect();
+    assert_eq!(targets.len(), 1, "one exact target function");
+    let calls = call_targets(store, file, caller);
     assert_eq!(
-        call_targets(store, file, caller),
-        [expected],
-        "explicit import must choose only its target"
+        calls.len(),
+        1,
+        "one Calls edge, without target-file deduplication: {calls:?}"
+    );
+    let edge = &calls[0];
+    assert_eq!(edge.target, targets[0].symbol);
+    let target = store.get_node(&edge.target).unwrap().unwrap();
+    assert_eq!(target.name, expected.1);
+    assert_eq!(target.kind, NodeKind::Function);
+    assert_eq!(target.location.file, expected.0);
+    assert_call_site(store, edge, file, expression);
+    assert_eq!(edge.provenance, Provenance::ImportMap);
+    if expected.0 == file {
+        assert_eq!(edge.resolved_by, "scoped-name-resolver");
+        assert_eq!(edge.confidence.get(), 0.65);
+        assert_eq!(
+            edge.metadata.get("scope").and_then(|v| v.as_str()),
+            Some("local-binding")
+        );
+    } else {
+        assert_eq!(edge.resolved_by, "import-map-resolver");
+        assert_eq!(edge.confidence.get(), 0.63);
+        assert_eq!(
+            edge.metadata.get("via").and_then(|v| v.as_str()),
+            Some("import-map")
+        );
+    }
+}
+
+fn assert_call_site(store: &SqliteStore, edge: &Edge, file: &str, expression: &str) {
+    let source = store.file_content(file).unwrap().unwrap();
+    assert_eq!(source.match_indices(expression).count(), 1);
+    let start = source.find(expression).unwrap();
+    let end = start + expression.len();
+    let location = edge.location.as_ref().expect("Calls retain their site");
+    assert_eq!(location.file, file);
+    // Backfilled edges retain the seven-column parked site; nonpersisted columns are zero.
+    assert_eq!(location.span.start_byte as usize, start);
+    assert_eq!(location.span.end_byte as usize, end);
+    assert_eq!(
+        location.span.start_line as usize,
+        source[..start].bytes().filter(|b| *b == b'\n').count()
     );
 }
 
@@ -68,7 +115,13 @@ fn explicit_js_import_beats_a_homonym_in_the_callers_directory_711() {
             "export function pick(value) { return value + 1; }\n",
         ),
     ]);
-    assert_target(&store, "main.js", "usePick", "lib/x.js");
+    assert_target(
+        &store,
+        "main.js",
+        "usePick",
+        ("lib/x.js", "pick"),
+        "pick(input)",
+    );
 }
 
 #[test]
@@ -80,7 +133,13 @@ fn aliased_explicit_js_import_binds_its_real_export_711() {
         ),
         ("x.js", "export function pick(value) { return value; }\n"),
     ]);
-    assert_target(&store, "main.js", "useAlias", "x.js");
+    assert_target(
+        &store,
+        "main.js",
+        "useAlias",
+        ("x.js", "pick"),
+        "choose(input)",
+    );
 }
 
 #[test]
@@ -99,7 +158,13 @@ fn typescript_explicit_js_import_uses_the_configured_ts_remap_711() {
             "export function pick(value: number) { return value + 1; }\n",
         ),
     ]);
-    assert_target(&store, "main.ts", "useTyped", "x.ts");
+    assert_target(
+        &store,
+        "main.ts",
+        "useTyped",
+        ("x.ts", "pick"),
+        "pick(input)",
+    );
 }
 
 #[test]
@@ -123,8 +188,20 @@ fn explicit_js_and_cjs_imports_choose_their_own_same_stem_file_711() {
             "export function pickCjs(value) { return value + 1; }\n",
         ),
     ]);
-    assert_target(&store, "main-js.js", "useJs", "limits.js");
-    assert_target(&store, "main-cjs.js", "useCjs", "limits.cjs");
+    assert_target(
+        &store,
+        "main-js.js",
+        "useJs",
+        ("limits.js", "pickJs"),
+        "pickJs(input)",
+    );
+    assert_target(
+        &store,
+        "main-cjs.js",
+        "useCjs",
+        ("limits.cjs", "pickCjs"),
+        "pickCjs(input)",
+    );
 }
 
 #[test]
@@ -143,7 +220,13 @@ fn explicit_directory_index_js_keeps_the_index_path_711() {
             "export function pick(value) { return value + 1; }\n",
         ),
     ]);
-    assert_target(&store, "main.js", "useIndex", "dir/index.js");
+    assert_target(
+        &store,
+        "main.js",
+        "useIndex",
+        ("dir/index.js", "pick"),
+        "pick(input)",
+    );
 }
 
 #[test]
@@ -155,7 +238,13 @@ fn a_local_binding_shadowing_an_explicit_import_keeps_its_target_711() {
         ),
         ("x.js", "export function pick(value) { return value; }\n"),
     ]);
-    assert_target(&store, "main.js", "useLocal", "main.js");
+    assert_target(
+        &store,
+        "main.js",
+        "useLocal",
+        ("main.js", "pick"),
+        "pick(input)",
+    );
 }
 
 #[test]
@@ -199,7 +288,17 @@ fn a_parked_explicit_import_does_not_bind_a_new_unrelated_homonym_711() {
     )
     .unwrap();
     wicked_estate::index_path(&mut store, root.path()).unwrap();
-    assert_target(&store, "main.js", "useMissing", "lib/missing.js");
+    assert_target(
+        &store,
+        "main.js",
+        "useMissing",
+        ("lib/missing.js", "pick"),
+        "pick(input)",
+    );
+    assert!(
+        parked_call_rows_711(&store, "main.js").is_empty(),
+        "the late target deletes its bound parked row"
+    );
 }
 
 #[test]
@@ -219,8 +318,14 @@ fn explicit_imports_use_the_importers_configured_extension_priority_711() {
             "export function pick(value: number) { return value + 1; }\n",
         ),
     ]);
-    assert_target(&store, "main.js", "useJs", "x.js");
-    assert_target(&store, "main.ts", "useTyped", "x.ts");
+    assert_target(&store, "main.js", "useJs", ("x.js", "pick"), "pick(input)");
+    assert_target(
+        &store,
+        "main.ts",
+        "useTyped",
+        ("x.ts", "pick"),
+        "pick(input)",
+    );
 }
 
 #[test]
@@ -372,10 +477,16 @@ fn no_value_flow_import_recovers_scope_from_real_empty_record_711() {
     )
     .unwrap();
     wicked_estate::index_path(&mut store, root.path()).unwrap();
-    for _ in 0..3 {
-        assert_eq!(
-            raw_call_targets_711(&store, "main.js", "useMissing"),
-            ["lib/missing.js"]
+    for replay in 0..=3 {
+        if replay > 0 {
+            wicked_estate::index_path(&mut store, root.path()).unwrap();
+        }
+        assert_target(
+            &store,
+            "main.js",
+            "useMissing",
+            ("lib/missing.js", "pick"),
+            "pick()",
         );
         assert!(
             parked_call_rows_711(&store, "main.js").is_empty(),
@@ -389,6 +500,5 @@ fn no_value_flow_import_recovers_scope_from_real_empty_record_711() {
         assert!(raw_call_targets_711(&store, "sentinel.js", "keepMissing").is_empty());
         no_flow_record_711(&store, "main.js", source);
         assert_eq!(store.file_digest("main.js").unwrap(), digest);
-        wicked_estate::index_path(&mut store, root.path()).unwrap();
     }
 }

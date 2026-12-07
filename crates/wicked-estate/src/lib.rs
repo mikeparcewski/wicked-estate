@@ -22,6 +22,10 @@
 //!   refs re-park honestly instead of silently losing the edge to `prune_dangling_edges`.
 //!   The importer set is collected BEFORE the removal batch (the batch destroys the very edges
 //!   the discovery walks) and only from the original deleted list — no transitive cascade.
+//! - **NEW alternative path**: direct importers of an existing path in the same configured
+//!   extension-remap list are forced once, even if the new file lacks the requested name.
+//!   Resolution selects the first existing file before looking for that name, so an old
+//!   lower-priority binding cannot survive merely because its target name did not change.
 //! - **MODIFIED file**: nothing is forced. The importer's `File → File` edge survives
 //!   `remove_file` by store semantics (the DELETE matches `file = ?1 OR source IN
 //!   nodes-of-file`; the importer's edge has `file = importer`), and the target's File node is
@@ -57,10 +61,12 @@
 //!
 //! ### Known limitations (still true)
 //!
-//! Stored parked rows carry no hints (only the 7 site columns persist), so hint-driven
-//! resolution (`ImportMapResolver`) never fires on back-fill. Those refs self-heal when their
-//! file changes or a full re-index runs (#141). This holds for a row the codegraph fall-through
-//! parked (`codegraph:<name>`, estate#596) as for any other.
+//! Stored parked rows carry no hints (only the 7 site columns persist). For discovered plain
+//! or codegraph-prefixed Calls, back-fill can recover explicit-relative binding scope from
+//! stored source, validating any recorded explicit scope (#711). Ambiguous or unverifiable
+//! recorded scopes stay parked. Exact-name discovery does not find an old import-alias row
+//! solely from a new export name; edit its caller or force a re-index. With neither usable
+//! record nor source, import scope is unknowable and legacy hintless behavior remains.
 //!
 //! ## Many repos, one graph
 //!
@@ -1033,6 +1039,217 @@ fn recorded_call_refs(
     Ok(store
         .file_call_refs(file)?
         .and_then(|json| serde_json::from_str(&json).ok()))
+}
+
+/// Recover explicit-relative call scope without changing a parked row's stored identity (#711).
+/// Older records associated imports with member names too, so a recorded explicit scope must
+/// agree with the current extractor's binding capture before it can justify an import edge.
+fn recover_backfill_import_context(
+    store: &dyn GraphRead,
+    candidates: &mut Vec<wicked_estate_core::UnresolvedRef>,
+    index: &InMemoryIndex,
+    ext_map: &ExtractorCache,
+) -> Result<Vec<wicked_estate_core::UnresolvedRef>> {
+    use wicked_estate_core::refs::{
+        CODEGRAPH_REF_PREFIX, IMPORT_ALIAS_PREFIX, LOCAL_BINDING_PREFIX,
+    };
+    use wicked_estate_resolve::relative_import::{
+        ImportConventions, LanguageConventions, SpecExt, parse_spec_ext,
+    };
+
+    type Site = (String, u32, u32, u32);
+    type Scopes = HashMap<Site, Vec<Option<serde_json::Value>>>;
+    fn plain_name(r: &wicked_estate_core::UnresolvedRef) -> &str {
+        r.raw_name
+            .strip_prefix(CODEGRAPH_REF_PREFIX)
+            .unwrap_or(&r.raw_name)
+    }
+    fn local_name(r: &wicked_estate_core::UnresolvedRef) -> &str {
+        let name = plain_name(r);
+        // Defensive for an already-discovered encoded alias; ordinary name probes do not
+        // discover a parked alias solely from a new export's plain name.
+        name.strip_prefix(IMPORT_ALIAS_PREFIX)
+            .map_or(name, |alias| {
+                alias.split_once(':').map_or("", |(local, _)| local)
+            })
+    }
+    fn site(r: &wicked_estate_core::UnresolvedRef) -> Site {
+        (
+            plain_name(r).to_string(),
+            r.location.span.start_line,
+            r.location.span.start_byte,
+            r.location.span.end_byte,
+        )
+    }
+    fn scopes(refs: Vec<wicked_estate_core::UnresolvedRef>, file: &str) -> Scopes {
+        let mut scopes = Scopes::new();
+        for mut r in refs {
+            if r.kind == EdgeKind::Calls && r.location.file == file {
+                scopes
+                    .entry(site(&r))
+                    .or_default()
+                    .push(r.hints.remove("imports"));
+            }
+        }
+        scopes
+    }
+    fn explicit_module<'a>(
+        scope: &'a Option<serde_json::Value>,
+        local: &str,
+        conventions: &LanguageConventions,
+    ) -> Option<&'a str> {
+        let module = scope.as_ref()?.get(local)?.as_str()?;
+        ((module.starts_with("./") || module.starts_with("../"))
+            && matches!(parse_spec_ext(module, conventions).1, SpecExt::Known(_)))
+        .then_some(module)
+    }
+
+    static CONVENTIONS: std::sync::OnceLock<ImportConventions> = std::sync::OnceLock::new();
+    let conventions = CONVENTIONS.get_or_init(ImportConventions::embedded);
+    let mut by_file: std::collections::BTreeMap<String, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (position, r) in candidates.iter().enumerate() {
+        if r.kind == EdgeKind::Calls
+            && !plain_name(r).starts_with(LOCAL_BINDING_PREFIX)
+            && index
+                .get(&r.from)
+                .is_some_and(|node| conventions.for_language(&node.language.0).is_some())
+        {
+            by_file
+                .entry(r.location.file.clone())
+                .or_default()
+                .push(position);
+        }
+    }
+    let mut deferred = HashSet::new();
+    for (file, positions) in by_file {
+        let recorded = scopes(recorded_call_refs(store, &file)?.unwrap_or_default(), &file);
+        let needs_source = positions.iter().any(|position| {
+            let r = &candidates[*position];
+            let Some(matches) = recorded.get(&site(r)) else {
+                return true;
+            };
+            index.get(&r.from).is_some_and(|node| {
+                conventions
+                    .for_language(&node.language.0)
+                    .is_some_and(|conv| {
+                        matches
+                            .iter()
+                            .any(|scope| explicit_module(scope, local_name(r), conv).is_some())
+                    })
+            })
+        });
+        // One parse at most per candidate file. Only its import association is used; owner IDs,
+        // local-binding identities and value-flow facts from the auxiliary parse are discarded.
+        let parsed = if needs_source {
+            let ext = Path::new(&file)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            store.file_content(&file)?.and_then(|text| {
+                base_extraction(&file, &ext, &text, ext_map)
+                    .map(|extraction| scopes(extraction.refs, &file))
+            })
+        } else {
+            None
+        };
+        for position in positions {
+            let r = &candidates[position];
+            let local = local_name(r);
+            let Some(node) = index.get(&r.from) else {
+                continue;
+            };
+            let Some(conv) = conventions.for_language(&node.language.0) else {
+                continue;
+            };
+            let key = site(r);
+            let recorded_match = recorded.get(&key).map(Vec::as_slice);
+            let parsed_match = parsed.as_ref().and_then(|m| m.get(&key)).map(Vec::as_slice);
+            let mut clear_stale_import = false;
+            let selected = match recorded_match {
+                Some([scope]) => {
+                    if let Some(recorded_module) = explicit_module(scope, local, conv) {
+                        match parsed_match {
+                            Some([fresh]) => match explicit_module(fresh, local, conv) {
+                                Some(module) if module == recorded_module => Some(module),
+                                None if fresh.as_ref().and_then(|m| m.get(local)).is_none() => {
+                                    // A fresh matching member-call capture has no import binding.
+                                    // Do not revive the old record's erroneous import association.
+                                    clear_stale_import = true;
+                                    None
+                                }
+                                _ => {
+                                    deferred.insert(position);
+                                    continue;
+                                }
+                            },
+                            _ => {
+                                // Missing source, mismatched sites and old member-alias encodings
+                                // cannot establish a binding. Preserve the exact stored row.
+                                deferred.insert(position);
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                }
+                Some(matches)
+                    if matches
+                        .iter()
+                        .any(|scope| explicit_module(scope, local, conv).is_some()) =>
+                {
+                    deferred.insert(position);
+                    continue;
+                }
+                None => match parsed_match {
+                    Some([scope]) => explicit_module(scope, local, conv),
+                    Some(matches)
+                        if matches
+                            .iter()
+                            .any(|scope| explicit_module(scope, local, conv).is_some()) =>
+                    {
+                        deferred.insert(position);
+                        continue;
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(module) = selected {
+                let mut imports = serde_json::Map::new();
+                imports.insert(
+                    local.to_string(),
+                    serde_json::Value::String(module.to_string()),
+                );
+                candidates[position]
+                    .hints
+                    .insert("imports".into(), serde_json::Value::Object(imports));
+            } else if clear_stale_import {
+                let local = local.to_string();
+                if let Some(imports) = candidates[position]
+                    .hints
+                    .get_mut("imports")
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    imports.remove(&local);
+                }
+            }
+        }
+    }
+    let mut still_parked = Vec::new();
+    if !deferred.is_empty() {
+        let all = std::mem::take(candidates);
+        for (position, r) in all.into_iter().enumerate() {
+            if deferred.contains(&position) {
+                still_parked.push(r);
+            } else {
+                candidates.push(r);
+            }
+        }
+    }
+    Ok(still_parked)
 }
 
 fn call_value_ref_hints_from_files(
@@ -2665,6 +2882,59 @@ fn index_path_inner(
             }
         }
     }
+    // A newly available path can supersede a configured fallback even when it exports none
+    // of the requested names (#711). Re-extract direct importers of existing alternatives;
+    // the normal resolver then applies the actual importer's file priority before exports.
+    // Every matching suffix matters: x.d.ts can be x + d.ts or x.d + ts.
+    if !force_full {
+        let conventions = wicked_estate_resolve::relative_import::ImportConventions::embedded();
+        let mut alternatives = std::collections::BTreeSet::new();
+        for path in current_rel_paths.difference(&previously_indexed) {
+            for language in conventions.language_names() {
+                let conv = conventions
+                    .for_language(language)
+                    .expect("enumerated above");
+                for remap in conv.remap.values() {
+                    for extension in remap {
+                        let suffix = format!(".{extension}");
+                        let Some(stem) = path.strip_suffix(&suffix) else {
+                            continue;
+                        };
+                        if stem.is_empty() || stem.ends_with('/') {
+                            continue;
+                        }
+                        for alternative in remap {
+                            let candidate = format!("{stem}.{alternative}");
+                            if previously_indexed.contains(&candidate)
+                                && current_rel_paths.contains(&candidate)
+                            {
+                                alternatives.insert(candidate);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for path in alternatives {
+            let target = Symbol::file(path).id();
+            for edge in store.neighbors(&target, wicked_estate_core::Direction::Dependents)? {
+                if edge.kind != EdgeKind::Imports {
+                    continue;
+                }
+                if let Some(owner) = store.get_node(&edge.source)? {
+                    if owner.kind == NodeKind::File
+                        && current_rel_paths.contains(&owner.location.file)
+                        && scope
+                            .as_deref()
+                            .is_none_or(|prefix| owner.location.file.starts_with(prefix))
+                    {
+                        forced_importers.insert(owner.location.file);
+                    }
+                }
+            }
+        }
+    }
+
     for d in &deleted {
         forced_importers.remove(d); // a deleted importer is gone, not re-extracted
     }
@@ -3098,10 +3368,11 @@ fn index_path_inner(
     // RelativeImportResolver binds relative JS/TS Imports refs to their target File node
     // (exact-path, root-guarded against the repo/label root; lane relative-imports).
     let relative = wicked_estate_resolve::RelativeImportResolver::new(scope.as_deref());
+    let import_map = ImportMapResolver::with_scope(scope.as_deref());
     let resolvers: &[&dyn Resolver] = &[
         &NameResolver,
         &ScopedNameResolver,
-        &ImportMapResolver,
+        &import_map,
         &relative,
         &InfraResolver,
         &RulesBridgeResolver,
@@ -3949,9 +4220,10 @@ fn index_path_inner(
     // the main pass), and — on a labelled run — refs outside this repo's scope (edges must not
     // resolve across repos). Idempotent by construction: a re-resolved row is DELETED in the
     // same batch that writes its edge (edge upsert dedups by key, so a replay is a no-op); a
-    // still-parked candidate is left in place, NEVER re-inserted. Stored rows carry no hints,
-    // so hint-driven resolution (ImportMapResolver) does not fire here — same as a full
-    // re-index would do for a hint-less ref, and strictly more than the pre-#141 behaviour.
+    // still-parked candidate is left in place, NEVER re-inserted. Stored rows carry no hints;
+    // recover recognized explicit-relative binding scope for discovered rows, validating
+    // recorded scope against stored source. Exact-name alias discovery and stores with no
+    // usable context retain the capability limits documented above.
     //
     // Skipped under force_full (everything was just re-resolved) and when no file is unchanged
     // (a surviving candidate can only live in an unchanged file) — so a first index and a full
@@ -4006,7 +4278,10 @@ fn index_path_inner(
             }
         }
         if !candidates.is_empty() {
-            let backfill = resolve_backfill(resolvers, &candidates, &index, codegraph_pair)?;
+            let deferred =
+                recover_backfill_import_context(&*store, &mut candidates, &index, &ext_map)?;
+            let mut backfill = resolve_backfill(resolvers, &candidates, &index, codegraph_pair)?;
+            backfill.unresolved.extend(deferred);
             let still: HashSet<_> = backfill.unresolved.iter().map(site_key).collect();
             let bound: Vec<wicked_estate_core::UnresolvedRef> = candidates
                 .iter()

@@ -5726,6 +5726,8 @@ impl TreeSitterExtractor {
         // Built from @import/@import.source pairs during the match loop.
         let mut file_import_map: HashMap<String, String> = HashMap::new();
         let mut file_import_aliases: HashMap<String, String> = HashMap::new();
+        // Only @call.function invokes a binding; a same-named @call.method property does not.
+        let mut binding_call_sites: HashSet<Span> = HashSet::new();
         // Call sites whose callee is a local binding (param, destructured prop, local declaration),
         // keyed by the ref's site span -> the declaring nodes' start bytes (wicked-estate#486).
         // JS/TS/TSX only.
@@ -6059,6 +6061,7 @@ impl TreeSitterExtractor {
             // to the program named SUB; identifier calls are unaffected (no quotes to strip).
             if let Some((name, pos, span)) = call_fn {
                 let site_span = call_value_span.unwrap_or(span);
+                binding_call_sites.insert(site_span);
                 if js_family {
                     if let Some(binding) = call_fn_node
                         .and_then(|n| js_local_binding(n, &name, src, &js_vars, &mut js_scopes))
@@ -7009,6 +7012,7 @@ impl TreeSitterExtractor {
             enclosing_defs(&defs, &at)
         };
         for ((name, ek, _pos, span), enclosing_ref) in raw_refs.into_iter().zip(ref_defs) {
+            let binding_call = ek == EdgeKind::Calls && binding_call_sites.contains(&span);
             // Import refs don't need enclosing attribution — attributed to file.
             // Heritage refs: attributed to the enclosing type (or file if none).
             let from = if ek == EdgeKind::Imports {
@@ -7053,9 +7057,7 @@ impl TreeSitterExtractor {
                         Some(JsBindingTarget::Module(name)) => name,
                         _ => name,
                     };
-                    if let Some(original) = file_import_aliases
-                        .get(&name)
-                        .filter(|_| ek == EdgeKind::Calls)
+                    if let Some(original) = file_import_aliases.get(&name).filter(|_| binding_call)
                     {
                         format!("{IMPORT_ALIAS_PREFIX}{name}:{original}")
                     } else {
@@ -7064,7 +7066,7 @@ impl TreeSitterExtractor {
                 }
             };
             let mut r = UnresolvedRef::new(from, name, ek.clone(), Location::new(&file.path, span));
-            // Attach import hints to Calls refs so the ImportMapResolver can use them.
+            // Only binding calls inherit import scope; all Calls retain their value-flow facts.
             if ek == EdgeKind::Calls {
                 // ImportMapResolver reads only the final ref name's local key. Keep that
                 // one entry per site instead of cloning a file-sized map for every call (#422).
@@ -7075,7 +7077,7 @@ impl TreeSitterExtractor {
                     .unwrap_or(&r.raw_name);
                 if let Some(module) = file_import_map
                     .get(key)
-                    .filter(|_| !key.starts_with(LOCAL_BINDING_PREFIX))
+                    .filter(|_| binding_call && !key.starts_with(LOCAL_BINDING_PREFIX))
                 {
                     let mut imports = serde_json::Map::new();
                     imports.insert(key.to_string(), serde_json::Value::String(module.clone()));
@@ -7929,6 +7931,81 @@ mod tests {
                     .unwrap(),
                 value,
             );
+        }
+    }
+
+    /// #711: import association follows binding captures, never a same-named property.
+    #[test]
+    fn member_calls_do_not_inherit_same_named_import_bindings_711() {
+        let code = r#"import { pick, actual as choose, Widget } from './x.js';
+    function Direct(input) {
+        const a = pick(input);
+        const b = choose(input);
+        const c = new Widget(input);
+    }
+    function Members(input, receiver) {
+        const a = receiver.pick(input);
+        const b = receiver.choose(input);
+        const c = new receiver.Widget(input);
+    }
+    function Shadow(pick) { return pick(); }
+    class C {
+        pick(input) { return input; }
+        run(input) { const out = this.pick(input); return out; }
+    }
+    "#;
+        for (language, path) in [
+            ("javascript", "src/main.js"),
+            ("typescript", "src/main.ts"),
+            ("tsx", "src/main.tsx"),
+        ] {
+            let extraction = TreeSitterExtractor::for_language(language)
+                .unwrap()
+                .extract(&sf(path, language, code))
+                .unwrap();
+            let calls: Vec<_> = extraction
+                .refs
+                .iter()
+                .filter(|r| r.kind == EdgeKind::Calls)
+                .collect();
+            assert_eq!(calls.len(), 8, "{language}: {calls:?}");
+            let at = |text: &str| {
+                let found: Vec<_> = calls
+                    .iter()
+                    .copied()
+                    .filter(|r| {
+                        let span = r.location.span;
+                        &code[span.start_byte as usize..span.end_byte as usize] == text
+                    })
+                    .collect();
+                assert_eq!(found.len(), 1, "{language}: {text}: {found:?}");
+                found[0]
+            };
+            for (site, name, local) in [
+                ("pick(input)", "pick", "pick"),
+                ("choose(input)", "import-alias:choose:actual", "choose"),
+                ("new Widget(input)", "Widget", "Widget"),
+            ] {
+                let r = at(site);
+                assert_eq!(r.raw_name, name, "{language}: {site}");
+                assert_eq!(r.hints["imports"][local].as_str(), Some("./x.js"));
+            }
+            for (site, name) in [
+                ("receiver.pick(input)", "pick"),
+                ("receiver.choose(input)", "choose"),
+                ("new receiver.Widget(input)", "Widget"),
+                ("this.pick(input)", "pick"),
+            ] {
+                let r = at(site);
+                assert_eq!(r.raw_name, name, "{language}: {site}");
+                assert!(!r.hints.contains_key("imports"), "{language}: {r:?}");
+                if !site.starts_with("new ") {
+                    assert!(r.hints.contains_key("value_flow"), "{language}: {r:?}");
+                }
+            }
+            let shadowed = at("pick()");
+            assert_eq!(shadowed.raw_name, "local-binding:pick");
+            assert!(!shadowed.hints.contains_key("imports"));
         }
     }
 
