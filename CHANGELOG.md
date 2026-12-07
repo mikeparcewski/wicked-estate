@@ -2,21 +2,21 @@
 
 ## [Unreleased]
 
+## [0.39.1] — 2026-12-07
+
 ### Fixed
 
-- When re-indexing removes annotated symbols, print each dropped symbol id and its complete
-  requirement and description below the existing `SEMANTICS-DROPPED` count. Fields use quoted, escaped
-  text for whitespace, quotes and backslashes; absent fields say `(none)`, so the text can be recovered without
-  recreating removed nodes. Surviving symbols retain their validation fields and original time (#705).
+- IBM ODM BAL `.brl` files use the existing BAL extractor when no Blaze rule is recognized, retaining their rules instead of silently returning an empty rule set. Unsupported empty results emit a bounded `RULES-PARSE` diagnostic. README and FEATURES describe the same supported formats (#702).
+- Rule-like comments and quoted text do not override BRL format selection. English possessives and escaped Unicode remain intact, and fallback RuleSet identifiers for uppercase `.BRL` filenames stay unchanged when those RuleSets remain (#702).
+- Re-indexing prints each dropped annotated symbol's identifier, requirement and description beneath the unchanged `SEMANTICS-DROPPED` count. Quoted text preserves whitespace, quotes and backslashes, distinguishes absent (`(none)`) from empty values, and is not truncated. Surviving symbols keep their stored semantics and validation time (#705).
 
-- Index IBM ODM BAL `.brl` files with the existing BAL extractor when Blaze finds no rules, instead
-  of silently recording only an empty Blaze rule set. Preserve recognized Blaze files, ignore
-  BAL headers inside comments and strings, and report `RULES-PARSE` if neither format yields a rule.
-  BAL remains a heuristic structural map with up to five condition/action lines per block and
-  ungrouped rules; README and FEATURES now describe the same supported rules formats (#702).
+### Known limits
 
-  Existing unchanged files are re-extracted when the next release changes the binary version.
-  A same-version development binary can use `index --force` or a fresh database to observe this correction.
+- BAL extraction is a heuristic structural map with up to five condition/action lines per block. Its rules are ungrouped; mixed Blaze/BAL files are not combined. Recognized Blaze rules take precedence.
+- An unrecognized BRL file retains its existing empty Blaze RuleSet and File node with a `RULES-PARSE` diagnostic. Unchanged files re-extract after the release version changes; a same-version development build needs a fresh database or a forced index.
+- A BAL file indexed by 0.39 or earlier can carry an empty Blaze RuleSet. The first re-extract replaces it with the real BAL rule nodes; annotations on the old empty node must be re-attached to the appropriate new rules (#705).
+- Recovery is printed to stderr; it is not a persistent archive or automatic reassignment to replacement symbols. A process crash after the database commit but before the print can lose that recovery text. Validation metadata on a removed node is not restored. Emitted annotations can also appear in caller stderr logs or transcripts. Large-drop performance is unverified.
+- Matching symbols in same-directory JS-family files that share a filename stem can still collapse to one node, leaving only one representative definition visible (#707). This correction is not included in 0.39.1.
 
 ## [0.39.0] — 2026-12-05
 
