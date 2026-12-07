@@ -344,7 +344,22 @@ fn a_missing_export_does_not_fall_through_to_a_later_extension_twin_711() {
             "export function pick(value: number) { return value + 1; }\n",
         ),
     ]);
-    assert!(call_targets(&store, "main.js", "useMissing").is_empty());
+    // 0.39.1 parity, Known limit W5: an existing exportless file retains name-tier fallback.
+    let calls = call_targets(&store, "main.js", "useMissing");
+    assert_eq!(calls.len(), 1, "one published-baseline call: {calls:?}");
+    let edge = &calls[0];
+    let target = store.get_node(&edge.target).unwrap().unwrap();
+    assert_eq!(target.location.file, "x.ts");
+    assert_eq!(target.name, "pick");
+    assert_eq!(target.kind, NodeKind::Function);
+    assert_call_site(&store, edge, "main.js", "pick(input)");
+    assert_eq!(edge.resolved_by, "scoped-name-resolver");
+    assert_eq!(edge.provenance, Provenance::ImportMap);
+    assert_eq!(edge.confidence.get(), 0.62);
+    assert_eq!(
+        edge.metadata.get("scope").and_then(|value| value.as_str()),
+        Some("same-dir")
+    );
 }
 
 #[test]

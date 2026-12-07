@@ -152,8 +152,9 @@ fn record_overloads(edge: &mut Edge, count: usize) {
 /// A `local-binding:` ref (wicked-estate#486) is skipped too: a local's name is not a global
 /// name. `ScopedNameResolver` binds its `<symbol>` form through [`bind_local`] before this check.
 /// An `import-alias:` ref likewise belongs only to `ImportMapResolver`, within its hinted module.
-/// A recognized explicit relative import likewise belongs to `ImportMapResolver`, even when
-/// its target is missing: a homonym elsewhere cannot satisfy it (#711).
+/// A recognized explicit relative import belongs to `ImportMapResolver`. It hands the ref to
+/// the name tiers only when the named file exists but yields no single definition. A missing
+/// or root-escaping target cannot be satisfied by a homonym elsewhere (#711).
 /// A `codegraph:` ref is one codegraph left unresolved in a file it owns; nothing here binds it.
 fn routed_elsewhere(r: &UnresolvedRef, index: &dyn SymbolIndex) -> bool {
     use wicked_estate_core::refs::apexlang_ref::{CONTAINER_PREFIX, PREFIX};
@@ -1038,7 +1039,10 @@ fn normalise_relative_path(path: &str) -> String {
 ///    stem/suffix behavior.
 /// 5. If one overload family matches → emit an edge per member at `ImportMap` confidence with
 ///    `metadata["via"] = "import-map"`.
-/// 6. If zero or multiple overload families match → skip (leave for precise tiers).
+/// 6. If an explicit file exists but yields zero or multiple overload families, resolve through
+///    the released name tiers (`NameResolver` and `ScopedNameResolver`), preserving their
+///    provenance and confidence. Missing/root-escaping files never take this fallback. Other
+///    specifiers with no single family are skipped (left for precise tiers).
 ///
 /// For `import-alias:<local>:<original>`, look up the module by `<local>` and search for
 /// `<original>` only within that module. Recognized explicit paths require that original name:
@@ -1051,8 +1055,11 @@ fn normalise_relative_path(path: &str) -> String {
 /// on File nodes or structural symbols establish the indexed file set. File nodes retain
 /// priority for empty/exportless files; an index using the default empty enumeration cannot
 /// supply this evidence. Re-export metadata comes from actual JS/TS export-from syntax on
-/// File nodes. Missing/unsupported routes never permit a global name guess. Direct-file names
-/// still do not model a complete ECMAScript export table (including default imports).
+/// File nodes. When the named file exists but yields no single definition, resolution falls
+/// back to 0.39.1's name resolution, including its known wrong targets for unexported names,
+/// cyclic barrels and renamed re-exports whose aliases name unrelated definitions. The fallback
+/// does not invoke `InfraResolver`. Direct-file names still do not model a complete ECMAScript
+/// export table (including default imports).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ImportMapResolver;
 
@@ -1152,6 +1159,17 @@ impl ImportMapResolver {
 
             // Emit every overload when import-scoping leaves one logical definition (#377).
             if !one_overload_family(matched.iter()) {
+                // The named file exists but yields no single definition: an export form this
+                // lookup does not model, or one it refuses. Resolve exactly as 0.39.1 did, through
+                // the name tiers, so no released edge is lost (#715). A missing or root-escaping
+                // file never reaches this point (`explicit_relative_file` returned None above).
+                if explicit_file.is_some() {
+                    let mut released = r.clone();
+                    released.hints.remove("imports");
+                    let one = std::slice::from_ref(&released);
+                    out.extend(NameResolver.resolve(one, index)?);
+                    out.extend(ScopedNameResolver.resolve(one, index)?);
+                }
                 continue;
             }
 
@@ -2306,13 +2324,30 @@ mod tests {
             Language::new("javascript"),
             Location::new("src/target.js", Span::ZERO),
         ));
-        assert!(
-            ImportMapResolver
-                .resolve(&[reference], &index)
-                .unwrap()
-                .is_empty(),
-            "the higher-priority exportless file must block fallback to the structural TS path"
-        );
+        // 0.39.1 parity, Known limit W5: the existing exportless file allows name-tier fallback.
+        // This raw resolver seam returns both tiers; the production pipeline deduplicates them.
+        let fallback = ImportMapResolver
+            .resolve(std::slice::from_ref(&reference), &index)
+            .unwrap();
+        assert_eq!(fallback.len(), 2, "both released name tiers: {fallback:?}");
+        for (resolver, confidence, scope) in [
+            ("name-resolver", 0.6, None),
+            ("scoped-name-resolver", 0.62, Some("same-dir")),
+        ] {
+            let matched: Vec<_> = fallback
+                .iter()
+                .filter(|edge| edge.resolved_by == resolver)
+                .collect();
+            assert_eq!(matched.len(), 1);
+            let edge = matched[0];
+            assert_eq!(edge.source, reference.from);
+            assert_eq!(edge.target, target.symbol);
+            assert_eq!(edge.kind, EdgeKind::Calls);
+            assert_eq!(edge.location.as_ref(), Some(&reference.location));
+            assert_eq!(edge.provenance, wicked_estate_core::Provenance::ImportMap);
+            assert_eq!(edge.confidence, Confidence::new(confidence));
+            assert_eq!(edge.metadata.get("scope").and_then(|v| v.as_str()), scope);
+        }
     }
 
     #[test]

@@ -251,6 +251,57 @@ impl Fixture {
         }
     }
 
+    fn assert_released_bound(
+        &self,
+        expression: &str,
+        raw_name: &str,
+        expected: Expected,
+        wrong: &[Expected],
+    ) -> Value {
+        // 0.39.1 parity, Known limit W5: preserve the released name-tier result.
+        self.assert_target_node(expected);
+        let calls = self.calls();
+        assert_eq!(calls.len(), 1, "one exact released Calls edge: {calls:?}");
+        let edge = &calls[0];
+        assert_eq!(edge.source.as_str(), CALLER);
+        assert_eq!(edge.target.as_str(), expected.id);
+        let location = edge.location.as_ref().unwrap();
+        self.assert_site(location, expression);
+        let source = fs::read_to_string(self.input.join("main.js")).unwrap();
+        let start = source.find(expression).unwrap();
+        let end = start + expression.len();
+        assert_eq!(
+            location.span.start_col as usize,
+            source[..start].rsplit('\n').next().unwrap().len()
+        );
+        assert_eq!(
+            location.span.end_col as usize,
+            source[..end].rsplit('\n').next().unwrap().len()
+        );
+        assert_eq!(
+            location.span.end_line as usize,
+            source[..end].bytes().filter(|b| *b == b'\n').count()
+        );
+        assert_eq!(edge.provenance, Provenance::ImportMap);
+        assert_eq!(edge.resolved_by, "scoped-name-resolver");
+        assert_eq!(edge.confidence.get(), 0.62);
+        assert_eq!(
+            serde_json::to_value(&edge.metadata).unwrap(),
+            serde_json::json!({"scope": "same-dir"})
+        );
+        let parked = self.store().unresolved_refs_for_name(raw_name).unwrap();
+        assert!(
+            !parked
+                .iter()
+                .any(|r| r.kind == EdgeKind::Calls && r.from.as_str() == CALLER)
+        );
+        self.assert_blast(expected, true);
+        for target in wrong {
+            self.assert_blast(*target, false);
+        }
+        serde_json::to_value(calls).unwrap()
+    }
+
     fn assert_parked(&self, expression: &str, raw_name: &str, wrong: &[Expected]) -> Vec<String> {
         assert!(
             self.calls().is_empty(),
@@ -529,75 +580,33 @@ fn renamed_chain_with_homonyms_stays_parked_without_guessing_711() {
         ),
     ]);
     fixture.index();
-    let original = fixture.assert_parked(
-        "g(value)",
-        "g",
-        &[
-            Expected {
-                file: "deep/impl.mjs",
-                name: "f",
-                id: "ts-javascript . . . deep/impl/f().",
-            },
-            Expected {
-                file: "other.js",
-                name: "g",
-                id: "ts-javascript . . . other/g().",
-            },
-            Expected {
-                file: "otherimpl.js",
-                name: "f",
-                id: "ts-javascript . . . otherimpl/f().",
-            },
-        ],
-    );
+    // 0.39.1 parity, Known limit W5: the existing barrel falls back to name resolution.
+    let expected = Expected {
+        file: "other.js",
+        name: "g",
+        id: "ts-javascript . . . other/g().",
+    };
+    let wrong = &[
+        Expected {
+            file: "deep/impl.mjs",
+            name: "f",
+            id: "ts-javascript . . . deep/impl/f().",
+        },
+        Expected {
+            file: "otherimpl.js",
+            name: "f",
+            id: "ts-javascript . . . otherimpl/f().",
+        },
+    ];
+    let original = fixture.assert_released_bound("g(value)", "g", expected, wrong);
     fixture.index();
     assert_eq!(
-        fixture.assert_parked(
-            "g(value)",
-            "g",
-            &[
-                Expected {
-                    file: "deep/impl.mjs",
-                    name: "f",
-                    id: "ts-javascript . . . deep/impl/f()."
-                },
-                Expected {
-                    file: "other.js",
-                    name: "g",
-                    id: "ts-javascript . . . other/g()."
-                },
-                Expected {
-                    file: "otherimpl.js",
-                    name: "f",
-                    id: "ts-javascript . . . otherimpl/f()."
-                }
-            ]
-        ),
+        fixture.assert_released_bound("g(value)", "g", expected, wrong),
         original
     );
     fixture.run(&["index", ".", "--force"]);
     assert_eq!(
-        fixture.assert_parked(
-            "g(value)",
-            "g",
-            &[
-                Expected {
-                    file: "deep/impl.mjs",
-                    name: "f",
-                    id: "ts-javascript . . . deep/impl/f()."
-                },
-                Expected {
-                    file: "other.js",
-                    name: "g",
-                    id: "ts-javascript . . . other/g()."
-                },
-                Expected {
-                    file: "otherimpl.js",
-                    name: "f",
-                    id: "ts-javascript . . . otherimpl/f()."
-                }
-            ]
-        ),
+        fixture.assert_released_bound("g(value)", "g", expected, wrong),
         original
     );
 }
@@ -679,39 +688,22 @@ fn cyclic_barrels_keeps_exact_cli_call_and_blast_semantics_711() {
         ("other.js", "export function f(value) { return value; }\n"),
     ]);
     fixture.index();
-    let original = fixture.assert_parked(
-        "f(value)",
-        "f",
-        &[Expected {
-            file: "other.js",
-            name: "f",
-            id: "ts-javascript . . . other/f().",
-        }],
-    );
+    // 0.39.1 parity, Known limit W5: the existing barrel falls back to name resolution.
+    let expected = Expected {
+        file: "other.js",
+        name: "f",
+        id: "ts-javascript . . . other/f().",
+    };
+    let wrong = &[];
+    let original = fixture.assert_released_bound("f(value)", "f", expected, wrong);
     fixture.index();
     assert_eq!(
-        fixture.assert_parked(
-            "f(value)",
-            "f",
-            &[Expected {
-                file: "other.js",
-                name: "f",
-                id: "ts-javascript . . . other/f()."
-            }]
-        ),
+        fixture.assert_released_bound("f(value)", "f", expected, wrong),
         original
     );
     fixture.run(&["index", ".", "--force"]);
     assert_eq!(
-        fixture.assert_parked(
-            "f(value)",
-            "f",
-            &[Expected {
-                file: "other.js",
-                name: "f",
-                id: "ts-javascript . . . other/f()."
-            }]
-        ),
+        fixture.assert_released_bound("f(value)", "f", expected, wrong),
         original
     );
 }
@@ -730,39 +722,22 @@ fn missing_export_keeps_exact_cli_call_and_blast_semantics_711() {
         ),
     ]);
     fixture.index();
-    let original = fixture.assert_parked(
-        "f(value)",
-        "f",
-        &[Expected {
-            file: "impl.mjs",
-            name: "f",
-            id: "ts-javascript . . . impl/f().",
-        }],
-    );
+    // 0.39.1 parity, Known limit W5: the existing barrel falls back to name resolution.
+    let expected = Expected {
+        file: "impl.mjs",
+        name: "f",
+        id: "ts-javascript . . . impl/f().",
+    };
+    let wrong = &[];
+    let original = fixture.assert_released_bound("f(value)", "f", expected, wrong);
     fixture.index();
     assert_eq!(
-        fixture.assert_parked(
-            "f(value)",
-            "f",
-            &[Expected {
-                file: "impl.mjs",
-                name: "f",
-                id: "ts-javascript . . . impl/f()."
-            }]
-        ),
+        fixture.assert_released_bound("f(value)", "f", expected, wrong),
         original
     );
     fixture.run(&["index", ".", "--force"]);
     assert_eq!(
-        fixture.assert_parked(
-            "f(value)",
-            "f",
-            &[Expected {
-                file: "impl.mjs",
-                name: "f",
-                id: "ts-javascript . . . impl/f()."
-            }]
-        ),
+        fixture.assert_released_bound("f(value)", "f", expected, wrong),
         original
     );
 }

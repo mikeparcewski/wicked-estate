@@ -172,7 +172,7 @@ the production resolver slice — guarded against drift by
 | call-derived value flow (back-fill) | inherited from resolved `Calls` edge | inherited from resolved `Calls` edge | yes (parked-ref back-fill, same index run) | when a previously parked call binds after another file appears, re-extracts call-site hints from stored source text and emits the same exact-site call-argument/call-result `flows_to` edges before deleting the parked ref |
 | `name-resolver` | `ImportMap` | 0.60 | yes (slice) | unique-name binding; kind deny-list runs pre-uniqueness (for `Calls` and `References` it also denies the mainframe shared-id tags `jcl_proc`/`copybook`/`db2_table`/`cics_map`/`bms_map`/`bms_mapset`/`dd_binding`/`dataset`), cross-family guard post-uniqueness; skips `local-binding:` refs (#486) |
 | `scoped-name-resolver` | `ImportMap` | 0.60 / 0.62 / 0.65 | yes (slice) | callable-only for Calls; same-file / same-dir / cross-file ranking; family guard pre-ranking. A `local-binding:<name>:<symbol>` ref (a JS/TS callee bound to a definition of the calling file) binds exactly `<symbol>` at 0.65, `scope=local-binding`; `local-binding:<name>` (a parameter, a prop, a local value) never binds (#486) |
-| `import-map-resolver` | `ImportMap` | 0.63 | yes (slice) | `hints["imports"]` binding, `via=import-map`; recognized explicit relative extensions select the first existing indexed path in the importer's configured order, with repository root guarding, then match admissible Calls targets in that file or its parsed unchanged-name/wildcard export-from routes; ambiguous or unsupported routes stay unresolved (#711) |
+| `import-map-resolver` | `ImportMap` | 0.63 | yes (slice) | `hints["imports"]` binding, `via=import-map`; recognized explicit relative extensions select the first existing indexed path in the importer's configured order, with repository root guarding, then match admissible Calls targets in that file or its parsed unchanged-name/wildcard export-from routes; an existing file with no single definition falls back to the released name tiers with their own provenance/confidence, while missing/root-escaping files stay unresolved (#711) |
 | `relative-import` | `ImportMap` | 0.9 (per-edge override) | yes (slice) | quoted relative JS/TS specifiers → target File node; exact joined-path match, root-guarded; ambiguity parks (see the override note above §3.1) |
 | `infra-resolver` | `Parsed` | 1.0 | yes (slice) | IaC resource refs only (resource-to-resource, or exclusively-resource names) |
 | `rules-bridge-resolver` | `Heuristic` | 0.5 | yes (slice) | `rules-engine:*` refs → every `RuleSet` node (N×M by design; no engine-scheme match yet). Overwrites the extractor's own synthetic-RuleSet `InvokedBy` edge on equal confidence (sqlite upsert `>=`) — asserted by `tests/rules_bridge_index.rs` |
@@ -191,10 +191,14 @@ JavaScript-family re-export calls use the actual File node's `js_reexports` evid
 file's language conventions and repository root guard. Named routes take precedence over
 wildcards, wildcard routes never forward `default`, and all final targets must form one
 logical definition family. Traversal is limited to 32 hops and 256 distinct states; exhaustion,
-unavailable routes or incomplete syntax evidence refuse the result rather than choosing from
-a partial search. A cycle cannot authorize a global homonym. Namespace exports block a matching
-name without treating the namespace as callable. Renamed re-exports remain unsupported by this
-bounded correction; use a direct import from the defining module or an unchanged export name.
+unavailable routes or incomplete syntax evidence yield no exact result from the partial search.
+Namespace exports block a matching name in that traversal without treating the namespace as
+callable; renamed forms are not modeled by exact traversal. When the explicitly imported file
+exists but yields no single definition, resolution falls back to 0.39.1's name resolution
+(`NameResolver` and `ScopedNameResolver`, retaining their provenance and confidence, without
+`InfraResolver`). This preserves released behavior, including its known wrong targets for names
+a barrel does not export, cyclic barrels and renamed re-exports whose aliases name unrelated
+definitions (Known limit W5). Missing or root-escaping files never take this fallback.
 This is not a complete ECMAScript export table: default imports can still bind a colliding
 named export ([#717](https://github.com/mikeparcewski/wicked-estate/issues/717)).
 

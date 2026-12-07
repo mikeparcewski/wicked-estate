@@ -84,27 +84,52 @@ fn assert_bound(store: &SqliteStore, caller_name: &str, target_file: &str, name:
     );
 }
 
-fn assert_pick_parked(store: &SqliteStore) {
+fn assert_released_pick(store: &SqliteStore, target_file: &str) {
+    // 0.39.1 parity, Known limit W5: the bounded route miss retains released name resolution.
     let caller = function(store, "main.mjs", "run");
-    assert!(calls(store, &caller).is_empty(), "no guessed call target");
-    let parked: Vec<_> = store
-        .unresolved_refs_for_name("pick")
-        .unwrap()
-        .into_iter()
-        .filter(|reference| reference.from == caller.symbol && reference.kind == EdgeKind::Calls)
-        .collect();
+    let target = function(store, target_file, "pick");
+    let edges = calls(store, &caller);
+    assert_eq!(edges.len(), 1, "one exact released Calls edge");
+    let edge = &edges[0];
+    assert_eq!(edge.source, caller.symbol);
+    assert_eq!(edge.target, target.symbol);
+    assert_eq!(edge.resolved_by, "scoped-name-resolver");
+    assert_eq!(edge.provenance, Provenance::ImportMap);
+    assert_eq!(edge.confidence.get(), 0.62);
     assert_eq!(
-        parked.len(),
-        1,
-        "the actual call remains parked exactly once"
+        serde_json::to_value(&edge.metadata).unwrap(),
+        serde_json::json!({"scope": "same-dir"})
     );
     let source = store.file_content("main.mjs").unwrap().unwrap();
     let start = source.find("pick()").unwrap();
-    assert_eq!(parked[0].location.file, "main.mjs");
-    assert_eq!(parked[0].location.span.start_byte as usize, start);
+    assert_eq!(source.match_indices("pick()").count(), 1);
+    let end = start + "pick()".len();
+    let location = edge.location.as_ref().unwrap();
+    assert_eq!(location.file, "main.mjs");
+    assert_eq!(location.span.start_byte as usize, start);
+    assert_eq!(location.span.end_byte as usize, end);
     assert_eq!(
-        parked[0].location.span.end_byte as usize,
-        start + "pick()".len()
+        location.span.start_line as usize,
+        source[..start].bytes().filter(|b| *b == b'\n').count()
+    );
+    assert_eq!(
+        location.span.end_line as usize,
+        source[..end].bytes().filter(|b| *b == b'\n').count()
+    );
+    assert_eq!(
+        location.span.start_col as usize,
+        source[..start].rsplit('\n').next().unwrap().len()
+    );
+    assert_eq!(
+        location.span.end_col as usize,
+        source[..end].rsplit('\n').next().unwrap().len()
+    );
+    assert!(
+        store
+            .unresolved_refs_for_name("pick")
+            .unwrap()
+            .iter()
+            .all(|r| r.from != caller.symbol || r.kind != EdgeKind::Calls)
     );
 }
 
@@ -158,7 +183,8 @@ fn reexport_depth_limit_refuses_long_chain_and_keeps_short_chain_715() {
         if should_bind {
             assert_bound(&fixture.store, "run", "leaf.mjs", "pick");
         } else {
-            assert_pick_parked(&fixture.store);
+            // 0.39.1 parity, Known limit W5.
+            assert_released_pick(&fixture.store, "leaf.mjs");
         }
     }
 }
@@ -189,7 +215,8 @@ fn namespace_reexport_shadows_only_its_name_in_a_wildcard_barrel_715() {
         ]))
     );
     assert!(!barrel.metadata.contains_key("js_reexports_incomplete"));
-    assert_pick_parked(&fixture.store);
+    // 0.39.1 parity, Known limit W5.
+    assert_released_pick(&fixture.store, "values.mjs");
     assert_bound(&fixture.store, "ok", "values.mjs", "good");
 }
 
@@ -218,7 +245,8 @@ fn escaped_runtime_reexport_blocks_wildcard_traversal_but_keeps_direct_target_71
             { "exported": "*", "imported": "*", "module": "./values.mjs" }
         ]))
     );
-    assert_pick_parked(&fixture.store);
+    // 0.39.1 parity, Known limit W5.
+    assert_released_pick(&fixture.store, "values.mjs");
     assert_bound(&fixture.store, "ok", "barrel.mjs", "local");
 }
 
@@ -261,7 +289,8 @@ fn unavailable_wildcard_branch_prevents_a_unique_target_guess_715() {
                     .iter()
                     .all(|node| node.location.file != "other.mjs")
             );
-            assert_pick_parked(&fixture.store);
+            // 0.39.1 parity, Known limit W5.
+            assert_released_pick(&fixture.store, "available.mjs");
         }
     }
 }
@@ -330,7 +359,8 @@ fn reexport_state_limit_refuses_wide_same_leaf_graph_and_keeps_narrow_graph_715(
         if should_bind {
             assert_bound(&fixture.store, "run", "leaf.mjs", "pick");
         } else {
-            assert_pick_parked(&fixture.store);
+            // 0.39.1 parity, Known limit W5.
+            assert_released_pick(&fixture.store, "leaf.mjs");
         }
     }
 }

@@ -367,53 +367,81 @@ fn a_new_higher_priority_file_without_the_export_invalidates_the_fallback_call_7
     let recorded = fixture.store.file_call_refs("main.js").unwrap();
     fixture.write("x.js", HIGHER);
     fixture.index();
-    assert!(
-        calls(&fixture.store, &caller.symbol).is_empty(),
-        "file priority changes must invalidate the lower-priority call"
-    );
-    let incremental = parked_keys(parked(&fixture.store, &caller.symbol, "pick"));
-    assert_eq!(incremental.len(), 1);
+    // 0.39.1 parity, Known limit W5: the exportless higher-priority file triggers
+    // the released name tiers, including their exact call-derived argument/result flows.
+    let assert_released = |store: &SqliteStore| {
+        let edges = calls(store, &caller.symbol);
+        assert_eq!(edges.len(), 1, "one published-baseline call: {edges:?}");
+        let edge = &edges[0];
+        assert_eq!(edge.source, caller.symbol);
+        assert_eq!(edge.target, target.symbol);
+        assert_call_site(store, edge, "main.js", "pick(input)");
+        assert_eq!(edge.resolved_by, "scoped-name-resolver");
+        assert_eq!(edge.provenance, Provenance::ImportMap);
+        assert_eq!(edge.confidence.get(), 0.62);
+        assert_eq!(
+            edge.metadata.get("scope").and_then(|value| value.as_str()),
+            Some("same-dir")
+        );
+        assert!(parked(store, &caller.symbol, "pick").is_empty());
+        let mut flows: Vec<_> = store
+            .all_edges()
+            .unwrap()
+            .into_iter()
+            .filter(|flow| {
+                flow.kind == EdgeKind::Other("flows_to".into()) && flow.location == edge.location
+            })
+            .collect();
+        assert_eq!(
+            flows.len(),
+            2,
+            "published call argument and result: {flows:?}"
+        );
+        for (construct, source, target) in [
+            (
+                "call_argument",
+                format!("value synthetic {}:param:value:", target.symbol),
+                format!("value synthetic {}:param:input:", caller.symbol),
+            ),
+            (
+                "call_result",
+                format!("value synthetic {}:local:out:", caller.symbol),
+                format!("value synthetic {}:return:value:", target.symbol),
+            ),
+        ] {
+            let matching: Vec<_> = flows
+                .iter()
+                .filter(|flow| flow.source.as_str() == source && flow.target.as_str() == target)
+                .collect();
+            assert_eq!(matching.len(), 1, "one exact {construct} flow");
+            let flow = matching[0];
+            assert_eq!(flow.resolved_by, "scoped-name-resolver");
+            assert_eq!(flow.provenance, Provenance::ImportMap);
+            assert_eq!(flow.confidence.get(), 0.62);
+            assert_eq!(flow.metadata["constructs"], serde_json::json!([construct]));
+            assert_eq!(
+                flow.metadata["flow_evidence"],
+                serde_json::json!(["call_derived"])
+            );
+            assert_eq!(
+                flow.metadata["flow_semantics"],
+                serde_json::json!(["value_preserving"])
+            );
+        }
+        flows.sort_by(|a, b| (&a.source, &a.target).cmp(&(&b.source, &b.target)));
+        (edges, flows)
+    };
+    let incremental = assert_released(&fixture.store);
     assert_eq!(fixture.store.file_digest("main.js").unwrap(), digest);
     assert_eq!(fixture.store.file_call_refs("main.js").unwrap(), recorded);
-    let stale_flow: Vec<_> = fixture
-        .store
-        .all_edges()
-        .unwrap()
-        .into_iter()
-        .filter(|edge| {
-            edge.kind == EdgeKind::Other("flows_to".into())
-                && edge
-                    .location
-                    .as_ref()
-                    .is_some_and(|location| location.file == "main.js")
-                && (edge.source.0.starts_with(target.symbol.as_str())
-                    || edge.target.0.starts_with(target.symbol.as_str()))
-        })
-        .collect();
-    assert!(
-        stale_flow.is_empty(),
-        "derived fallback flow must also disappear: {stale_flow:?}"
-    );
     let mut full = SqliteStore::in_memory().unwrap();
     wicked_estate::index_path(&mut full, fixture.root.path()).unwrap();
-    assert!(calls(&full, &caller.symbol).is_empty());
-    assert_eq!(
-        parked_keys(parked(&full, &caller.symbol, "pick")),
-        incremental
-    );
+    assert_eq!(assert_released(&full), incremental);
     fixture.index();
-    assert!(calls(&fixture.store, &caller.symbol).is_empty());
-    assert_eq!(
-        parked_keys(parked(&fixture.store, &caller.symbol, "pick")),
-        incremental
-    );
+    assert_eq!(assert_released(&fixture.store), incremental);
     fixture.store.clear_file_digests().unwrap();
     fixture.index();
-    assert!(calls(&fixture.store, &caller.symbol).is_empty());
-    assert_eq!(
-        parked_keys(parked(&fixture.store, &caller.symbol, "pick")),
-        incremental
-    );
+    assert_eq!(assert_released(&fixture.store), incremental);
 }
 
 #[test]
