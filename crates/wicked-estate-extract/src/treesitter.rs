@@ -2813,8 +2813,10 @@ fn module_path(path: &str) -> String {
 /// `docs/adr/ADR-002-stable-symbol-identity.md`. Scheme "4" (#216) gives value slots their binding
 /// scope: a callable's parameter is `{owner}:param:{name}` (was `:local:`), and a binding of a
 /// nested block or callback is `{owner}:local:{name}@{n}`. Stored per repo as the `id_scheme`
-/// meta key; a mismatch forces a full re-extraction so a DB never mixes schemes.
-pub const SYMBOL_ID_SCHEME: &str = "4";
+/// meta key; a mismatch forces a full re-extraction. Scheme "5" (#707) splits actual same-stem
+/// JavaScript collisions in the indexer's complete-family pass. Protected or unreadable families
+/// retain old output with per-file retry records even after the run stamps the current scheme.
+pub const SYMBOL_ID_SCHEME: &str = "5";
 
 fn def_suffix(kind: &str) -> Suffix {
     match kind {
