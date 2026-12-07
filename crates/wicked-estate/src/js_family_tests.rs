@@ -1524,9 +1524,9 @@ fn explicit_import_of_same_stem_javascript_exports_remains_unresolved_711() {
     );
     assert!(store.get_node(&caller).unwrap().is_some());
     assert!(
-        store
-            .file_call_refs("main.js")
+        crate::recorded_call_refs(&store, "main.js")
             .unwrap()
+            .expect("the real writer stores readable call refs")
             .iter()
             .any(|reference| { reference.from == caller && reference.raw_name == "approvalLimit" }),
         "the real extractor retains the call to resolve"
