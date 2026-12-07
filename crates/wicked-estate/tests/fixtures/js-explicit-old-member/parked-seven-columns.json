@@ -1,0 +1,29 @@
+[
+  {
+    "from": "file . main.js:",
+    "raw_name": "'./lib/target.js'",
+    "kind": "\"imports\"",
+    "file": "main.js",
+    "line": 0,
+    "start_byte": 39,
+    "end_byte": 56
+  },
+  {
+    "from": "ts-javascript . . . main/Caller#run().",
+    "raw_name": "pick",
+    "kind": "\"calls\"",
+    "file": "main.js",
+    "line": 3,
+    "start_byte": 119,
+    "end_byte": 135
+  },
+  {
+    "from": "ts-javascript . . . main/Caller#run().",
+    "raw_name": "import-alias:choose:actual",
+    "kind": "\"calls\"",
+    "file": "main.js",
+    "line": 4,
+    "start_byte": 160,
+    "end_byte": 178
+  }
+]

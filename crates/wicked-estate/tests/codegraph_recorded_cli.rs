@@ -579,3 +579,7 @@ fn two_ambiguous_legacy_claims_report_the_bounded_ordinal_capacity_loss_707() {
         );
     }
 }
+
+// #711: share the existing recorded-SQL feature CI target.
+#[path = "support/codegraph_explicit_import_backfill_cli.rs"]
+mod explicit_import_backfill;

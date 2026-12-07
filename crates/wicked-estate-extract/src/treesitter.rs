@@ -3371,6 +3371,160 @@ fn strip_def_name(raw: &str) -> String {
 
 // ── Import-map extraction helpers ────────────────────────────────────────────
 
+/// Plain JS string literals have their value in string_fragment children. Escapes and
+/// character-reference forms require decoding; do not turn their source spelling into a route.
+fn js_reexport_string(node: tree_sitter::Node, src: &[u8]) -> Option<String> {
+    if node.kind() != "string" || node.has_error() || node.is_missing() {
+        return None;
+    }
+    let mut value = String::new();
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if child.kind() != "string_fragment" {
+            return None;
+        }
+        value.push_str(child.utf8_text(src).ok()?);
+    }
+    Some(value)
+}
+
+fn js_reexport_name(node: tree_sitter::Node, src: &[u8]) -> Option<String> {
+    let name = match node.kind() {
+        "identifier" if !node.is_missing() => {
+            let name = node.utf8_text(src).ok()?;
+            if name.contains('\\') {
+                return None;
+            }
+            name.to_string()
+        }
+        "string" => js_reexport_string(node, src)?,
+        _ => return None,
+    };
+    // The metadata's `*` is a wildcard sentinel, never a literal export name.
+    (!name.is_empty() && name != "*").then_some(name)
+}
+
+fn js_reexport_is_type_only(node: tree_sitter::Node) -> bool {
+    let mut cursor = node.walk();
+    node.children(&mut cursor)
+        .any(|child| !child.is_named() && matches!(child.kind(), "type" | "typeof"))
+}
+
+#[derive(Default)]
+struct JsReexports {
+    routes: Vec<serde_json::Value>,
+    incomplete: bool,
+}
+
+/// Routes declared by top-level `export ... from` statements, in source/specifier order.
+/// Namespace exports block their exported name without claiming a callable target. Unknown
+/// runtime routes mark the file incomplete so a wildcard cannot guess around a hidden shadow.
+/// Duplicate declarations are preserved for the resolver's ambiguity decision.
+fn js_reexport_routes(root: tree_sitter::Node, src: &[u8]) -> JsReexports {
+    let mut reexports = JsReexports::default();
+    let mut root_cursor = root.walk();
+    for statement in root.named_children(&mut root_cursor) {
+        if statement.kind() != "export_statement" || js_reexport_is_type_only(statement) {
+            continue;
+        }
+        let Some(source) = statement.child_by_field_name("source") else {
+            // A missing source normally means a local export, not an export-from route.
+            // If the parsed statement carries `from` but no readable source node, refuse.
+            let mut cursor = statement.walk();
+            reexports.incomplete |= statement
+                .children(&mut cursor)
+                .any(|child| !child.is_named() && child.kind() == "from");
+            continue;
+        };
+        if statement.has_error() {
+            reexports.incomplete = true;
+            continue;
+        }
+        let mut cursor = statement.walk();
+        let clause = statement
+            .named_children(&mut cursor)
+            .find(|child| child.kind() == "export_clause");
+        let specifiers: Vec<_> = clause
+            .map(|clause| {
+                let mut cursor = clause.walk();
+                clause
+                    .named_children(&mut cursor)
+                    .filter(|child| {
+                        child.kind() == "export_specifier" && !js_reexport_is_type_only(*child)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        // A clause containing only type-only specifiers (or {}) exports no runtime names.
+        // Its module spelling cannot hide a runtime shadow, so no incomplete marker is needed.
+        if clause.is_some() && specifiers.is_empty() {
+            continue;
+        }
+        let Some(module) = js_reexport_string(source, src).filter(|module| !module.is_empty())
+        else {
+            reexports.incomplete = true;
+            continue;
+        };
+        if clause.is_some() {
+            for specifier in specifiers {
+                let Some(imported) = specifier
+                    .child_by_field_name("name")
+                    .and_then(|name| js_reexport_name(name, src))
+                else {
+                    reexports.incomplete = true;
+                    continue;
+                };
+                let exported = match specifier.child_by_field_name("alias") {
+                    Some(alias) => match js_reexport_name(alias, src) {
+                        Some(name) => name,
+                        None => {
+                            reexports.incomplete = true;
+                            continue;
+                        }
+                    },
+                    None => imported.clone(),
+                };
+                reexports.routes.push(serde_json::json!({
+                    "exported": exported, "imported": imported, "module": module
+                }));
+            }
+            continue;
+        }
+        let mut cursor = statement.walk();
+        if let Some(namespace) = statement
+            .named_children(&mut cursor)
+            .find(|child| child.kind() == "namespace_export")
+        {
+            let mut cursor = namespace.walk();
+            let exported = namespace
+                .named_children(&mut cursor)
+                .find(|child| child.kind() != "comment")
+                .and_then(|name| js_reexport_name(name, src));
+            match exported {
+                Some(exported) => reexports.routes.push(serde_json::json!({
+                    "exported": exported, "imported": null, "module": module
+                })),
+                None => reexports.incomplete = true,
+            }
+            continue;
+        }
+        // A namespace_export contains its own nested `*`; only a direct star is a wildcard.
+        // Comments containing `*`, `type`, or `as` have no effect on this AST check.
+        let mut cursor = statement.walk();
+        if statement
+            .children(&mut cursor)
+            .any(|child| !child.is_named() && child.kind() == "*")
+        {
+            reexports.routes.push(serde_json::json!({
+                "exported": "*", "imported": "*", "module": module
+            }));
+        } else {
+            reexports.incomplete = true;
+        }
+    }
+    reexports
+}
+
 /// The JS/TS node kinds that open a function scope (their parameters and `var`s live there).
 const JS_FUNCTION_KINDS: &[&str] = &[
     "function_declaration",
@@ -5728,6 +5882,8 @@ impl TreeSitterExtractor {
         // Built from @import/@import.source pairs during the match loop.
         let mut file_import_map: HashMap<String, String> = HashMap::new();
         let mut file_import_aliases: HashMap<String, String> = HashMap::new();
+        // Only @call.function invokes a binding; a same-named @call.method property does not.
+        let mut binding_call_sites: HashSet<Span> = HashSet::new();
         // Call sites whose callee is a local binding (param, destructured prop, local declaration),
         // keyed by the ref's site span -> the declaring nodes' start bytes (wicked-estate#486).
         // JS/TS/TSX only.
@@ -6061,6 +6217,7 @@ impl TreeSitterExtractor {
             // to the program named SUB; identifier calls are unaffected (no quotes to strip).
             if let Some((name, pos, span)) = call_fn {
                 let site_span = call_value_span.unwrap_or(span);
+                binding_call_sites.insert(site_span);
                 if js_family {
                     if let Some(binding) = call_fn_node
                         .and_then(|n| js_local_binding(n, &name, src, &js_vars, &mut js_scopes))
@@ -6734,6 +6891,20 @@ impl TreeSitterExtractor {
             file.language.clone(),
             Location::new(&file.path, Span::ZERO),
         );
+        if js_family {
+            let JsReexports { routes, incomplete } = js_reexport_routes(tree.root_node(), src);
+            if !routes.is_empty() {
+                file_node
+                    .metadata
+                    .insert("js_reexports".to_string(), serde_json::Value::Array(routes));
+            }
+            if incomplete {
+                file_node.metadata.insert(
+                    "js_reexports_incomplete".to_string(),
+                    serde_json::Value::Bool(true),
+                );
+            }
+        }
         if let Some(span) = cobol_unparsed {
             file_node.metadata.insert(
                 COBOL_UNPARSED_SPAN.to_string(),
@@ -7011,6 +7182,7 @@ impl TreeSitterExtractor {
             enclosing_defs(&defs, &at)
         };
         for ((name, ek, _pos, span), enclosing_ref) in raw_refs.into_iter().zip(ref_defs) {
+            let binding_call = ek == EdgeKind::Calls && binding_call_sites.contains(&span);
             // Import refs don't need enclosing attribution — attributed to file.
             // Heritage refs: attributed to the enclosing type (or file if none).
             let from = if ek == EdgeKind::Imports {
@@ -7055,9 +7227,7 @@ impl TreeSitterExtractor {
                         Some(JsBindingTarget::Module(name)) => name,
                         _ => name,
                     };
-                    if let Some(original) = file_import_aliases
-                        .get(&name)
-                        .filter(|_| ek == EdgeKind::Calls)
+                    if let Some(original) = file_import_aliases.get(&name).filter(|_| binding_call)
                     {
                         format!("{IMPORT_ALIAS_PREFIX}{name}:{original}")
                     } else {
@@ -7066,7 +7236,7 @@ impl TreeSitterExtractor {
                 }
             };
             let mut r = UnresolvedRef::new(from, name, ek.clone(), Location::new(&file.path, span));
-            // Attach import hints to Calls refs so the ImportMapResolver can use them.
+            // Only binding calls inherit import scope; all Calls retain their value-flow facts.
             if ek == EdgeKind::Calls {
                 // ImportMapResolver reads only the final ref name's local key. Keep that
                 // one entry per site instead of cloning a file-sized map for every call (#422).
@@ -7077,7 +7247,7 @@ impl TreeSitterExtractor {
                     .unwrap_or(&r.raw_name);
                 if let Some(module) = file_import_map
                     .get(key)
-                    .filter(|_| !key.starts_with(LOCAL_BINDING_PREFIX))
+                    .filter(|_| binding_call && !key.starts_with(LOCAL_BINDING_PREFIX))
                 {
                     let mut imports = serde_json::Map::new();
                     imports.insert(key.to_string(), serde_json::Value::String(module.clone()));
@@ -7801,6 +7971,205 @@ mod tests {
         }
     }
 
+    fn extracted_reexport_metadata(
+        path: &str,
+        language: &str,
+        code: &str,
+    ) -> wicked_estate_core::Metadata {
+        let extraction = TreeSitterExtractor::for_language(language)
+            .unwrap()
+            .extract(&sf(path, language, code))
+            .unwrap();
+        assert!(
+            extraction.nodes.iter().all(|node| {
+                node.kind == NodeKind::File
+                    || (!node.metadata.contains_key("js_reexports")
+                        && !node.metadata.contains_key("js_reexports_incomplete"))
+            }),
+            "re-export routes and completeness belong to the File node"
+        );
+        let file = extraction
+            .nodes
+            .iter()
+            .find(|node| node.kind == NodeKind::File && node.location.file == path)
+            .unwrap();
+        file.metadata.clone()
+    }
+
+    #[test]
+    fn js_reexports_record_named_renamed_wildcard_literal_and_duplicate_routes_715() {
+        let code = r#"
+            export { f } from './named.mjs';
+            export { g as renamed, h } from "./mixed.js";
+            export /* type */ * /* as ignored */ from './all.mjs';
+            export { "literal-name" as "literal-export" } from './literal.mjs';
+            export { i /* type */ as j } from './commented.mjs';
+            export { f } from './named.mjs';
+        "#;
+        let expected = serde_json::json!([
+            { "exported": "f", "imported": "f", "module": "./named.mjs" },
+            { "exported": "renamed", "imported": "g", "module": "./mixed.js" },
+            { "exported": "h", "imported": "h", "module": "./mixed.js" },
+            { "exported": "*", "imported": "*", "module": "./all.mjs" },
+            { "exported": "literal-export", "imported": "literal-name", "module": "./literal.mjs" },
+            { "exported": "j", "imported": "i", "module": "./commented.mjs" },
+            { "exported": "f", "imported": "f", "module": "./named.mjs" }
+        ]);
+        for (language, path) in [
+            ("javascript", "src/barrel.js"),
+            ("typescript", "src/barrel.ts"),
+            ("tsx", "src/barrel.tsx"),
+        ] {
+            let first = extracted_reexport_metadata(path, language, code);
+            assert_eq!(first.get("js_reexports"), Some(&expected), "{language}");
+            assert!(!first.contains_key("js_reexports_incomplete"), "{language}");
+            assert_eq!(
+                extracted_reexport_metadata(path, language, code),
+                first,
+                "repeated extraction must preserve route order and duplicates: {language}"
+            );
+        }
+    }
+
+    #[test]
+    fn js_reexports_ignore_imports_local_exports_comments_and_strings_715() {
+        let code = r#"
+            // export { fake } from './comment.mjs';
+            /* export * from './block-comment.mjs'; */
+            const text = "export { fake } from './string.mjs';";
+            const template = `export * from './template.mjs';`;
+            import { f } from './import.mjs';
+            import Default from './default.mjs';
+            export { f };
+            export function local() {}
+            export default function LocalDefault() {}
+        "#;
+        for (language, path) in [
+            ("javascript", "src/control.js"),
+            ("typescript", "src/control.ts"),
+            ("tsx", "src/control.tsx"),
+        ] {
+            let metadata = extracted_reexport_metadata(path, language, code);
+            assert!(!metadata.contains_key("js_reexports"), "{language}");
+            assert!(
+                !metadata.contains_key("js_reexports_incomplete"),
+                "{language}"
+            );
+        }
+    }
+
+    #[test]
+    fn ts_reexports_exclude_type_only_and_nested_routes_without_marking_incomplete_715() {
+        let code = r#"
+            export type { T } from './types.mjs';
+            export { type U, typeof V, f as g } from './mixed.mjs';
+            export { "type" as value } from './value.mjs';
+            export type { X } from './es\u0063aped-type.mjs';
+            export { type Y } from './es\u0063aped-type-only-specifier.mjs';
+            declare module "ambient" {
+                export { hidden } from './nested.mjs';
+            }
+        "#;
+        let expected = serde_json::json!([
+            { "exported": "g", "imported": "f", "module": "./mixed.mjs" },
+            { "exported": "value", "imported": "type", "module": "./value.mjs" }
+        ]);
+        for (language, path) in [("typescript", "src/types.ts"), ("tsx", "src/types.tsx")] {
+            let metadata = extracted_reexport_metadata(path, language, code);
+            assert_eq!(metadata.get("js_reexports"), Some(&expected), "{language}");
+            assert!(
+                !metadata.contains_key("js_reexports_incomplete"),
+                "{language}"
+            );
+            // The pinned TS grammar rejects these keyword-name forms. Retain their
+            // real parser errors as incomplete runtime routes, not as type-only exports.
+            for unsupported in [
+                "export { type as value } from './value.mjs';",
+                "export { type } from './value.mjs';",
+            ] {
+                let code = format!("export * from './fallback.mjs';\n{unsupported}");
+                let incomplete = extracted_reexport_metadata(path, language, &code);
+                assert_eq!(
+                    incomplete.get("js_reexports"),
+                    Some(&serde_json::json!([
+                        { "exported": "*", "imported": "*", "module": "./fallback.mjs" }
+                    ])),
+                    "{language}: {unsupported}"
+                );
+                assert_eq!(
+                    incomplete.get("js_reexports_incomplete"),
+                    Some(&serde_json::Value::Bool(true)),
+                    "a coexisting wildcard must not bypass the parser error: {language}: {unsupported}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn js_namespace_reexports_block_their_names_alongside_wildcards_715() {
+        let code = r#"
+            export * from './all.mjs';
+            export * as ns from './namespace.mjs';
+            export * as "literal-ns" from './literal-namespace.mjs';
+            export { f } from './named.mjs';
+        "#;
+        let expected = serde_json::json!([
+            { "exported": "*", "imported": "*", "module": "./all.mjs" },
+            { "exported": "ns", "imported": null, "module": "./namespace.mjs" },
+            { "exported": "literal-ns", "imported": null, "module": "./literal-namespace.mjs" },
+            { "exported": "f", "imported": "f", "module": "./named.mjs" }
+        ]);
+        for (language, path) in [
+            ("javascript", "src/namespace.js"),
+            ("typescript", "src/namespace.ts"),
+            ("tsx", "src/namespace.tsx"),
+        ] {
+            let metadata = extracted_reexport_metadata(path, language, code);
+            assert_eq!(metadata.get("js_reexports"), Some(&expected), "{language}");
+            assert!(
+                !metadata.contains_key("js_reexports_incomplete"),
+                "{language}"
+            );
+        }
+    }
+
+    #[test]
+    fn unreadable_runtime_reexports_mark_coexisting_wildcards_incomplete_715() {
+        for unknown in [
+            r#"export { f as "\u0067" } from './escaped-name.mjs';"#,
+            r#"export { "\u0066" as g } from './escaped-original.mjs';"#,
+            r#"export { f } from './es\u0063aped-module.mjs';"#,
+            r#"export * from './es\u0063aped-wildcard.mjs';"#,
+            r#"export * as "\u006e\u0073" from './namespace.mjs';"#,
+            r#"export { f as "*" } from './literal-star.mjs';"#,
+        ] {
+            let code = format!(
+                "export * from './all.mjs';\n{unknown}\nexport {{ good }} from './good.mjs';\n"
+            );
+            let expected = serde_json::json!([
+                { "exported": "*", "imported": "*", "module": "./all.mjs" },
+                { "exported": "good", "imported": "good", "module": "./good.mjs" }
+            ]);
+            for (language, path) in [
+                ("javascript", "src/incomplete.js"),
+                ("typescript", "src/incomplete.ts"),
+                ("tsx", "src/incomplete.tsx"),
+            ] {
+                let metadata = extracted_reexport_metadata(path, language, &code);
+                assert_eq!(
+                    metadata.get("js_reexports"),
+                    Some(&expected),
+                    "{language}: {unknown}"
+                );
+                assert_eq!(
+                    metadata.get("js_reexports_incomplete"),
+                    Some(&serde_json::Value::Bool(true)),
+                    "a wildcard must not guess past an unreadable runtime route: {language}: {unknown}"
+                );
+            }
+        }
+    }
+
     /// #501: N nested functions calling a name hoisted N times read the declarations once per
     /// file: the work is linear in N, counted, not timed (a wall-clock ratio on a shared runner
     /// failed main at 2.1x). Before #501 each call copied and joined the whole list: N x N.
@@ -7931,6 +8300,81 @@ mod tests {
                     .unwrap(),
                 value,
             );
+        }
+    }
+
+    /// #711: import association follows binding captures, never a same-named property.
+    #[test]
+    fn member_calls_do_not_inherit_same_named_import_bindings_711() {
+        let code = r#"import { pick, actual as choose, Widget } from './x.js';
+    function Direct(input) {
+        const a = pick(input);
+        const b = choose(input);
+        const c = new Widget(input);
+    }
+    function Members(input, receiver) {
+        const a = receiver.pick(input);
+        const b = receiver.choose(input);
+        const c = new receiver.Widget(input);
+    }
+    function Shadow(pick) { return pick(); }
+    class C {
+        pick(input) { return input; }
+        run(input) { const out = this.pick(input); return out; }
+    }
+    "#;
+        for (language, path) in [
+            ("javascript", "src/main.js"),
+            ("typescript", "src/main.ts"),
+            ("tsx", "src/main.tsx"),
+        ] {
+            let extraction = TreeSitterExtractor::for_language(language)
+                .unwrap()
+                .extract(&sf(path, language, code))
+                .unwrap();
+            let calls: Vec<_> = extraction
+                .refs
+                .iter()
+                .filter(|r| r.kind == EdgeKind::Calls)
+                .collect();
+            assert_eq!(calls.len(), 8, "{language}: {calls:?}");
+            let at = |text: &str| {
+                let found: Vec<_> = calls
+                    .iter()
+                    .copied()
+                    .filter(|r| {
+                        let span = r.location.span;
+                        &code[span.start_byte as usize..span.end_byte as usize] == text
+                    })
+                    .collect();
+                assert_eq!(found.len(), 1, "{language}: {text}: {found:?}");
+                found[0]
+            };
+            for (site, name, local) in [
+                ("pick(input)", "pick", "pick"),
+                ("choose(input)", "import-alias:choose:actual", "choose"),
+                ("new Widget(input)", "Widget", "Widget"),
+            ] {
+                let r = at(site);
+                assert_eq!(r.raw_name, name, "{language}: {site}");
+                assert_eq!(r.hints["imports"][local].as_str(), Some("./x.js"));
+            }
+            for (site, name) in [
+                ("receiver.pick(input)", "pick"),
+                ("receiver.choose(input)", "choose"),
+                ("new receiver.Widget(input)", "Widget"),
+                ("this.pick(input)", "pick"),
+            ] {
+                let r = at(site);
+                assert_eq!(r.raw_name, name, "{language}: {site}");
+                assert!(!r.hints.contains_key("imports"), "{language}: {r:?}");
+                if !site.starts_with("new ") {
+                    assert!(r.hints.contains_key("value_flow"), "{language}: {r:?}");
+                }
+            }
+            let shadowed = at("pick()");
+            assert_eq!(shadowed.raw_name, "local-binding:pick");
+            assert!(!shadowed.hints.contains_key("imports"));
         }
     }
 
