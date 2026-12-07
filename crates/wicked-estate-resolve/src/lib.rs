@@ -855,6 +855,9 @@ impl ImportFiles {
             std::collections::VecDeque::from([(target.to_string(), name.to_string(), 0)]);
         let mut visited = std::collections::HashSet::new();
         let mut found = std::collections::BTreeMap::new();
+        // (#720) Local definitions of a module that also has wildcard routes for the name: one
+        // wins only if the module exports it, which the index does not record.
+        let mut shadowing = std::collections::BTreeMap::new();
         while let Some((file, name, depth)) = pending.pop_front() {
             if !visited.insert((file.clone(), name.clone())) {
                 continue;
@@ -864,7 +867,7 @@ impl ImportFiles {
             if depth > MAX_DEPTH || visited.len() > MAX_STATES {
                 return Vec::new();
             }
-            let local: Vec<_> = index
+            let mut local: Vec<_> = index
                 .by_name(&name)
                 .into_iter()
                 .filter(|n| {
@@ -875,28 +878,45 @@ impl ImportFiles {
                         && relative_import::normalise_seps(&n.location.file) == file
                 })
                 .collect();
+            let owner = self.files.get(&file);
+            let incomplete = owner
+                .and_then(|o| o.metadata.get("js_reexports_incomplete"))
+                .and_then(|v| v.as_bool())
+                == Some(true);
+            let routes = owner
+                .and_then(|o| o.metadata.get("js_reexports"))
+                .and_then(|v| v.as_array());
+            // (#720) A module that re-exports the name binds it through its routes, not through a
+            // same-named definition of its own.
+            if let Some(routes) = routes {
+                if routes
+                    .iter()
+                    .any(|route| route["exported"].as_str() == Some(name.as_str()))
+                {
+                    // `export { f } from` beside an exported local `f` is a duplicate export, so
+                    // a local `f` here is never the module's `f`.
+                    local.clear();
+                } else {
+                    // A class member is never a module binding.
+                    local.retain(|n| n.kind != NodeKind::Method);
+                    if !incomplete {
+                        shadowing.extend(local.drain(..).map(|n| (n.symbol.clone(), n)));
+                    }
+                }
+            }
             if !local.is_empty() {
                 for node in local {
                     found.insert(node.symbol.clone(), node);
                 }
                 continue;
             }
-            let Some(owner) = self.files.get(&file) else {
+            let Some(owner) = owner else {
                 continue;
             };
-            if owner
-                .metadata
-                .get("js_reexports_incomplete")
-                .and_then(|v| v.as_bool())
-                == Some(true)
-            {
+            if incomplete {
                 return Vec::new();
             }
-            let Some(routes) = owner
-                .metadata
-                .get("js_reexports")
-                .and_then(|v| v.as_array())
-            else {
+            let Some(routes) = routes else {
                 continue;
             };
             let Some(conv) = conventions.for_language(owner.language.as_str()) else {
@@ -950,6 +970,16 @@ impl ImportFiles {
                     return Vec::new();
                 }
             }
+        }
+        // (#720) An unexported local loses to `export *`, an exported one wins, and the index
+        // cannot tell them apart: with both a local and a routed target, the caller falls back to
+        // the name tiers (#715). A local with no routed rival is the only binding there is.
+        if !shadowing.is_empty() {
+            return if found.is_empty() {
+                shadowing.into_values().collect()
+            } else {
+                Vec::new()
+            };
         }
         found.into_values().collect()
     }
@@ -1035,8 +1065,11 @@ fn normalise_relative_path(path: &str) -> String {
 /// 4. Recognized explicit relative extensions select the first existing full path from the
 ///    importer's configured extension order. Follow the selected file's parsed named or
 ///    wildcard re-exports through exact rooted paths (32 hops/256 states maximum), and require
-///    one final definition family. Other specs retain [`file_matches_module`]'s existing
-///    stem/suffix behavior.
+///    one final definition family. A re-exporting file's own definition of `N` is never its
+///    route's stand-in (#720). Beside a named route for `N` it is not the module's `N`, and a
+///    class member never is. Beside wildcard routes it counts only when they yield no target;
+///    with both, exportedness is unknown and step 6 applies. Other specs retain
+///    [`file_matches_module`]'s existing stem/suffix behavior.
 /// 5. If one overload family matches → emit an edge per member at `ImportMap` confidence with
 ///    `metadata["via"] = "import-map"`.
 /// 6. If an explicit file exists but yields zero or multiple overload families, resolve through

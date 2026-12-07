@@ -193,7 +193,13 @@ wildcards, wildcard routes never forward `default`, and all final targets must f
 logical definition family. Traversal is limited to 32 hops and 256 distinct states; exhaustion,
 unavailable routes or incomplete syntax evidence yield no exact result from the partial search.
 Namespace exports block a matching name in that traversal without treating the namespace as
-callable; renamed forms are not modeled by exact traversal. When the explicitly imported file
+callable; renamed forms are not modeled by exact traversal. A re-exporting file's own definition
+of the name never stands in for its route
+([#720](https://github.com/mikeparcewski/wicked-estate/issues/720)). Beside a named route for
+the name, a local is not the module's binding (an exported one would be a duplicate export). A
+class member never is. Beside wildcard routes, a local counts only when the routes yield no
+target. The index does not record which locals are exported, so a local and a routed target
+together fall back to the name tiers. When the explicitly imported file
 exists but yields no single definition, resolution falls back to 0.39.1's name resolution
 (`NameResolver` and `ScopedNameResolver`, retaining their provenance and confidence, without
 `InfraResolver`). This preserves released behavior, including its known wrong targets for names
