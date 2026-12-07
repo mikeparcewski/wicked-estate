@@ -234,7 +234,7 @@ impl RelativeImportResolver {
             if r.kind != EdgeKind::Imports {
                 continue;
             }
-            let spec = dequote(&r.raw_name);
+            let spec = directory_spec(dequote(&r.raw_name));
             if !(spec.starts_with("./") || spec.starts_with("../")) {
                 continue; // bare / alias specifiers are out of scope (Decision D)
             }
@@ -299,10 +299,10 @@ impl RelativeImportResolver {
             // `join_with_root_guard` erases the trailing slash, so it must be read off the
             // spec BEFORE joining).
             let mut probes: Vec<(String, &'static str)> = Vec::new();
-            if spec.ends_with('/') {
+            if spec.ends_with('/') || joined.is_empty() {
                 for ix in &conv.index_names {
                     for pe in &conv.probe_exts {
-                        probes.push((format!("{joined}/{ix}.{pe}"), "index"));
+                        probes.push((index_path(&joined, ix, pe), "index"));
                     }
                 }
             } else {
@@ -324,7 +324,7 @@ impl RelativeImportResolver {
                         }
                         for ix in &conv.index_names {
                             for pe in &conv.probe_exts {
-                                probes.push((format!("{joined}/{ix}.{pe}"), "index"));
+                                probes.push((index_path(&joined, ix, pe), "index"));
                             }
                         }
                     }
@@ -408,9 +408,27 @@ pub(crate) fn normalise_seps(path: &str) -> String {
     }
 }
 
+/// Dot-only specifiers name directories just like their trailing-slash spellings.
+pub(crate) fn directory_spec(spec: &str) -> &str {
+    match spec {
+        "." => "./",
+        ".." => "../",
+        other => other,
+    }
+}
+
+/// A repository-root index has no leading slash; labelled roots keep their prefix.
+pub(crate) fn index_path(dir: &str, base: &str, extension: &str) -> String {
+    let dir = dir.trim_end_matches('/');
+    if dir.is_empty() {
+        format!("{base}.{extension}")
+    } else {
+        format!("{dir}/{base}.{extension}")
+    }
+}
+
 /// Parent directory of a repo-relative file path: `""` for a root-level file, `"a"` for
-/// `"a/b.ts"`. (The existing `dir_of` returns the FILENAME for a root-level file — the inverted
-/// root behaviour in review doc 01.)
+/// `"a/b.ts"`.
 fn parent_dir(path: &str) -> &str {
     match path.rfind('/') {
         Some(pos) => &path[..pos],
@@ -420,7 +438,7 @@ fn parent_dir(path: &str) -> &str {
 
 /// Join `dir` + `spec` segment-wise. Returns `None` (PARK) when a `..` would pop below the
 /// repo root — the silent-pop underflow in `normalise_relative_path` is the false-bind class
-/// this replaces (D01-1) — or when the spec resolves to the root itself.
+/// this replaces (D01-1). An empty result denotes the root directory and may probe its index.
 pub(crate) fn join_with_root_guard(dir: &str, spec: &str) -> Option<String> {
     let mut parts: Vec<&str> = dir
         .split('/')
@@ -434,9 +452,6 @@ pub(crate) fn join_with_root_guard(dir: &str, spec: &str) -> Option<String> {
             }
             other => parts.push(other),
         }
-    }
-    if parts.is_empty() {
-        return None;
     }
     Some(parts.join("/"))
 }
@@ -756,8 +771,7 @@ mod resolver_tests {
 
     #[test]
     fn parent_dir_trailing_slash_spec_binds_parent_index() {
-        // '../' from src/sub/a.ts is src/index.ts; from a depth-1 importer it would
-        // resolve to the repo root, which the root guard parks (recorded in the recon doc).
+        // '../' resolves to the parent's index, including a repository-root index.
         let index = VecIndex(vec![
             file_node("src/sub/a.ts", "typescript"),
             file_node("src/index.ts", "typescript"),
@@ -770,10 +784,81 @@ mod resolver_tests {
             file_node("src/a.ts", "typescript"),
             file_node("index.ts", "typescript"),
         ]);
-        assert!(
-            targets_of(&root_index, rel_ref("src/a.ts", "../")).is_empty(),
-            "'../' resolving to the repo root parks (root guard), never binds"
+        assert_eq!(
+            targets_of(&root_index, rel_ref("src/a.ts", "../")),
+            vec!["index.ts"]
         );
+    }
+
+    #[test]
+    fn dot_directory_spellings_use_index_probes_including_root_717() {
+        for (importer, spec, expected) in [
+            ("main.ts", ".", "index.ts"),
+            ("main.ts", "./", "index.ts"),
+            ("src/main.ts", "..", "index.ts"),
+            ("src/main.ts", "../", "index.ts"),
+            ("src/main.ts", ".", "src/index.ts"),
+            ("src/sub/main.ts", "..", "src/index.ts"),
+        ] {
+            let index = VecIndex(vec![
+                file_node(importer, "typescript"),
+                file_node("src.ts", "typescript"),
+                file_node(expected, "typescript"),
+            ]);
+            assert_eq!(targets_of(&index, rel_ref(importer, spec)), vec![expected]);
+        }
+    }
+
+    #[test]
+    fn dot_directories_without_indexes_never_bind_same_stem_files_717() {
+        let index = VecIndex(vec![
+            file_node("src/sub/main.ts", "typescript"),
+            file_node("src.ts", "typescript"),
+            file_node("src/sub.ts", "typescript"),
+        ]);
+        for spec in [".", "./", "..", "../"] {
+            assert!(targets_of(&index, rel_ref("src/sub/main.ts", spec)).is_empty());
+        }
+    }
+
+    #[test]
+    fn dot_directory_label_root_binds_but_escape_and_outside_caller_refuse_717() {
+        let index = VecIndex(vec![
+            file_node("one/src/main.ts", "typescript"),
+            file_node("one/main.ts", "typescript"),
+            file_node("one/index.ts", "typescript"),
+            file_node("two/main.ts", "typescript"),
+            file_node("index.ts", "typescript"),
+        ]);
+        let resolver = RelativeImportResolver::new(Some("one/"));
+        let edges = resolver
+            .resolve(&[rel_ref("one/src/main.ts", "..")], &index)
+            .unwrap();
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].target, Symbol::file("one/index.ts").id());
+        for (path, spec) in [
+            ("one/main.ts", ".."),
+            ("one/src/main.ts", "../.."),
+            ("two/main.ts", "."),
+        ] {
+            assert!(
+                resolver
+                    .resolve(&[rel_ref(path, spec)], &index)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn dot_directory_windows_importer_uses_normalized_root_index_717() {
+        let index = VecIndex(vec![
+            file_node("src/main.ts", "typescript"),
+            file_node("index.ts", "typescript"),
+        ]);
+        let mut reference = rel_ref("src/main.ts", "..");
+        reference.location.file = "src\\main.ts".into();
+        assert_eq!(targets_of(&index, reference), vec!["index.ts"]);
     }
 
     #[test]

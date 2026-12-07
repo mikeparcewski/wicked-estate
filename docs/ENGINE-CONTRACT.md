@@ -199,8 +199,40 @@ exists but yields no single definition, resolution falls back to 0.39.1's name r
 `InfraResolver`). This preserves released behavior, including its known wrong targets for names
 a barrel does not export, cyclic barrels and renamed re-exports whose aliases name unrelated
 definitions (Known limit W5). Missing or root-escaping files never take this fallback.
-This is not a complete ECMAScript export table: default imports can still bind a colliding
-named export ([#717](https://github.com/mikeparcewski/wicked-estate/issues/717)).
+Default imports preserve the requested export name as `import-alias:<local>:default` (#717).
+The File node's `default_export` array records local default designations. Only a canonical
+module binding carrying `module_binding: true` can satisfy one: class/object/namespace members
+and nested bindings cannot substitute for a module binding, and multiple captures of one
+arrow binding do not manufacture ambiguity. The resolver strictly validates the complete
+local designation and explicit default-forwarding evidence before lookup. Missing, malformed,
+unsupported or conflicting evidence stays unresolved without guessing from the importer's
+local spelling. Type-only exports do not designate runtime values.
+
+An explicit default request can follow `js_reexports` routes, including renamed routes and an
+imported binding forwarded as a default. The same rooted file selection, family checks and
+bounded traversal apply at every hop. Ordinary named-import fallback behavior above is
+unchanged. Relative defaults use configured extensionless and directory-index probes; `.` and
+`..` are directory requests. Bare modules retain heuristic file matching, restricted to the
+current repository scope, with converging targets deduplicated. This is not a complete
+ECMAScript or package export table.
+
+The File node's `default_imports` array lists modules used by default bindings. Embedded regions
+retain their own dependency list on their region marker; their export designations are never
+merged into a host's File node. When a module appears, disappears or changes, the indexer
+resolves persisted dependencies against both the old and current File inventories. It follows
+forwarding dependencies backwards and refreshes their default consumers, including an unchanged
+embedded host. This handles a parked call and a designation-only change without depending on a
+changed declaration signature. The walk is bounded at 32 hops and 4096 visited paths; exceeding
+that bound refreshes the finite readable inventory instead of keeping a partial stale graph.
+Only File and embedded-region records are fetched, and repeated bare-module matching is grouped
+by module for the pass.
+
+These fields contain names, module paths and booleans, not symbol IDs; identity rewriting leaves
+them unchanged. Older rows acquire them through the release-version re-extraction gate. After
+replacing a same-version development binary, run `index --force` once. If backfill discovers an
+older plain-name parked call that fresh source identifies as a default alias, it preserves that
+exact parked row until re-extraction instead of binding a same-named decoy. An already-resolved
+old edge likewise needs re-extraction; a same-version binary replacement alone is not a migration.
 
 Changing a recorded barrel can redirect a call without changing the old callee's symbol.
 Before removing old output, the indexer follows its reverse Imports links through recorded

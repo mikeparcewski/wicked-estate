@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! #715: preserve released Calls and blast-radius for seven explicit-import export forms.
 //! The first assertion in each row requires the missing edge before repeat/force checks.
-//! Published 0.39.1 on these exact sources uses scoped-name-resolver at 0.62, same-dir.
+//! Published 0.39.1 uses scoped-name-resolver at 0.62, same-dir. Only the default-forward
+//! row now has explicit default-import evidence at 0.63; the other rows retain that fallback.
 
 use serde_json::Value;
 use std::fs;
@@ -19,6 +20,12 @@ struct Case {
     target_name: &'static str,
     target_id: &'static str,
     expression: &'static str,
+}
+
+#[derive(Clone, Copy)]
+enum Evidence {
+    ReleasedFallback,
+    DefaultImport,
 }
 
 struct Fixture {
@@ -126,7 +133,7 @@ impl Fixture {
         SqliteStore::open_readonly(self.db.to_str().unwrap()).expect("actual CLI-created store")
     }
 
-    fn assert_bound(&self, case: &Case) -> Edge {
+    fn assert_bound(&self, case: &Case, evidence: Evidence) -> Edge {
         let output = self.run(&["export", "--edges-only", "--format", "json"]);
         let exported: Value =
             serde_json::from_slice(&output.stdout).expect("actual CLI edge export");
@@ -167,15 +174,27 @@ impl Fixture {
             column + case.expression.len()
         );
 
-        // Released name-tier provenance is preserved; this is not the direct import-map tier.
         assert_eq!(edge.provenance, Provenance::ImportMap);
-        assert_eq!(edge.resolved_by, "scoped-name-resolver");
-        assert_eq!(edge.confidence.get(), 0.62);
-        assert_eq!(
-            edge.metadata.get("scope").and_then(Value::as_str),
-            Some("same-dir")
-        );
-        assert!(!edge.metadata.contains_key("via"));
+        match evidence {
+            Evidence::ReleasedFallback => {
+                assert_eq!(edge.resolved_by, "scoped-name-resolver");
+                assert_eq!(edge.confidence.get(), 0.62);
+                assert_eq!(
+                    edge.metadata.get("scope").and_then(Value::as_str),
+                    Some("same-dir")
+                );
+                assert!(!edge.metadata.contains_key("via"));
+            }
+            Evidence::DefaultImport => {
+                assert_eq!(edge.resolved_by, "import-map-resolver");
+                assert_eq!(edge.confidence.get(), 0.63);
+                assert_eq!(
+                    edge.metadata.get("via").and_then(Value::as_str),
+                    Some("import-map")
+                );
+                assert!(!edge.metadata.contains_key("scope"));
+            }
+        }
 
         {
             let store = self.store();
@@ -249,14 +268,18 @@ impl Fixture {
 }
 
 fn check_released_case(case: Case) {
+    check_case(case, Evidence::ReleasedFallback);
+}
+
+fn check_case(case: Case, evidence: Evidence) {
     let fixture = Fixture::new(case.files);
     fixture.index();
-    let initial = fixture.assert_bound(&case);
+    let initial = fixture.assert_bound(&case, evidence);
     // Every CLI command reopens the actual store. Digest-skipped and forced indexing retain it.
     fixture.index();
-    assert_eq!(fixture.assert_bound(&case), initial);
+    assert_eq!(fixture.assert_bound(&case, evidence), initial);
     fixture.run(&["index", ".", "--force"]);
-    assert_eq!(fixture.assert_bound(&case), initial);
+    assert_eq!(fixture.assert_bound(&case, evidence), initial);
 }
 
 #[test]
@@ -285,26 +308,29 @@ fn local_export_restores_released_cli_call_and_blast_715() {
 
 #[test]
 fn default_forward_restores_released_cli_call_and_blast_715() {
-    check_released_case(Case {
-        row: "R2",
-        files: &[
-            (
-                "impl.mjs",
-                "export default function f(value) { return value; }\n",
-            ),
-            ("barrel.mjs", "export { default } from './impl.mjs';\n"),
-            (
-                "main.mjs",
-                "import f from './barrel.mjs';\nexport function run(value) { const out = f(value); return out; }\n",
-            ),
-        ],
-        caller_file: "main.mjs",
-        caller_id: "ts-javascript . . . main/run().",
-        target_file: "impl.mjs",
-        target_name: "f",
-        target_id: "ts-javascript . . . impl/f().",
-        expression: "f(value)",
-    });
+    check_case(
+        Case {
+            row: "R2",
+            files: &[
+                (
+                    "impl.mjs",
+                    "export default function f(value) { return value; }\n",
+                ),
+                ("barrel.mjs", "export { default } from './impl.mjs';\n"),
+                (
+                    "main.mjs",
+                    "import f from './barrel.mjs';\nexport function run(value) { const out = f(value); return out; }\n",
+                ),
+            ],
+            caller_file: "main.mjs",
+            caller_id: "ts-javascript . . . main/run().",
+            target_file: "impl.mjs",
+            target_name: "f",
+            target_id: "ts-javascript . . . impl/f().",
+            expression: "f(value)",
+        },
+        Evidence::DefaultImport,
+    );
 }
 
 #[test]
