@@ -1031,3 +1031,461 @@ fn changed_callee_promotes_the_forced_callers_complete_family_707() {
 fn homonym_second_pass_promotes_the_rebound_callers_complete_family_707() {
     forced_family_membership("homonym");
 }
+
+#[test]
+fn conflicting_legacy_owner_claims_recover_loudly_without_freezing_call_flow_707() {
+    use wicked_estate_core::flow::{
+        FLOW_CONSTRUCTS_KEY, FlowEvidence, FlowSemantics, flow_evidence_of, flow_semantics_of,
+    };
+
+    struct LegacyModeReset;
+    impl Drop for LegacyModeReset {
+        fn drop(&mut self) {
+            crate::js_family_migration_tests::LEGACY_MODE.with(|mode| mode.set(false));
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let cjs_source = "export function approvalLimit(cjsAmount) { return cjsAmount; }\n";
+    let js_source = "export function approvalLimit(jsAmount) { return jsAmount; }\n";
+    for (file, source) in [("limits.cjs", cjs_source), ("limits.js", js_source)] {
+        std::fs::write(root.path().join(file), source).unwrap();
+    }
+    let state = tempfile::tempdir().unwrap();
+    let db = state.path().join("index.db");
+    let mut store = SqliteStore::open(&db).unwrap();
+    {
+        let _reset = LegacyModeReset;
+        crate::js_family_migration_tests::LEGACY_MODE.with(|mode| mode.set(true));
+        index_path(&mut store, root.path()).unwrap();
+    }
+
+    let bare = SymbolId::from("ts-javascript . . . limits/approvalLimit().");
+    let observed_owner = store.get_node(&bare).unwrap().unwrap();
+    assert_eq!(observed_owner.kind, NodeKind::Function);
+    // Observe the winner; do not rely on the current batch's encounter order.
+    let (other_file, other_parameter, other_source) = match observed_owner.location.file.as_str() {
+        "limits.cjs" => ("limits.js", "jsAmount", js_source),
+        "limits.js" => ("limits.cjs", "cjsAmount", cjs_source),
+        file => panic!("unexpected legacy representative: {file}"),
+    };
+    let protected_parameter = crate::value_symbol(&bare, "param", other_parameter);
+    let observed_parameter = store.get_node(&protected_parameter).unwrap().unwrap();
+    assert_eq!(observed_parameter.location.file, other_file);
+    assert_ne!(
+        observed_parameter.location.file,
+        observed_owner.location.file
+    );
+    assert_eq!(
+        GraphRead::all_nodes(&store)
+            .unwrap()
+            .iter()
+            .filter(|node| node.kind == NodeKind::Function && node.name == "approvalLimit")
+            .count(),
+        1,
+        "the real legacy writer must produce the collapsed definition shape"
+    );
+    // The two real claim owners disagree about the shared prefix: the Function belongs to A,
+    // but the distinct parameter suffix makes B's actual value slot survive beside it.
+    for (id, requirement, description) in [
+        (
+            &bare,
+            "REQ-FUNCTION-A",
+            "belongs to the observed function owner",
+        ),
+        (
+            &protected_parameter,
+            "REQ-PARAMETER-B",
+            "belongs to the other file's parameter",
+        ),
+    ] {
+        store
+            .set_node_semantics(
+                id,
+                Some(description),
+                Some(requirement),
+                Some(&ValidationClaim::new(true, "reviewer").unwrap()),
+            )
+            .unwrap();
+        store
+            .annotate(id, Annotation::new("requirement", requirement, description))
+            .unwrap();
+    }
+    let function_fields = store.node_semantics(&bare).unwrap();
+    let function_annotations = store.annotations(&bare).unwrap();
+    let parameter_fields = store.node_semantics(&protected_parameter).unwrap();
+    let parameter_annotations = store.annotations(&protected_parameter).unwrap();
+    assert!(function_fields.is_some() && parameter_fields.is_some());
+    assert!(!function_annotations.is_empty() && !parameter_annotations.is_empty());
+
+    let caller_source = format!(
+        "import {{ approvalLimit }} from './{other_file}';\nexport function useOther(input) {{ const out = approvalLimit(input); return out; }}\n"
+    );
+    std::fs::write(root.path().join("main.js"), &caller_source).unwrap();
+    let other_function = SymbolId::from(format!(
+        "ts-javascript-collision-v1 . . . {other_file}/approvalLimit()."
+    ));
+    let derived_other_parameter = crate::value_symbol(&other_function, "param", other_parameter);
+    let other_return = crate::value_symbol(&other_function, "return", "value");
+    let caller = SymbolId::from("ts-javascript . . . main/useOther().");
+    let caller_argument = crate::value_symbol(&caller, "param", "input");
+    let caller_result = crate::value_symbol(&caller, "local", "out");
+    store.meta_set_key("id_scheme", "4");
+
+    let owner_caller = SymbolId::from("ts-javascript . . . owner-caller/useOwner().");
+    let forwarder = SymbolId::from("ts-javascript . . . forward/forwardValue().");
+    let owner_caller_source = format!(
+        "import {{ approvalLimit }} from './{}';\nexport function useOwner(input) {{ const out = approvalLimit(input); return out; }}\n",
+        observed_owner.location.file,
+    );
+    let forward_source = "export function forwardValue(value) { return value; }\n";
+    let mut previous_digests = FAMILY.map(|file| store.file_digest(file).unwrap());
+    // Upgrade, two normal B edits, then two edits where A adopts B's retired parameter name.
+    // Every iteration starts from a reopened store; there is no in-process reservation.
+    for revision in 0..5 {
+        if revision > 0 {
+            std::fs::write(
+                root.path().join(other_file),
+                format!("// next revision {revision}\n{other_source}"),
+            )
+            .unwrap();
+        }
+        // The future rename intentionally emits the exact retired slot ID under A's still-
+        // protected bare function. Calling from A as well as into A exercises both sides:
+        // call_value_flow derives the inbound parameter ID, but its missing-argument branch
+        // (lib.rs:1308-1318) can actually recreate the old slot on A's call to forwardValue.
+        let owner_source = if revision < 3 {
+            let original = if observed_owner.location.file == "limits.cjs" {
+                cjs_source
+            } else {
+                js_source
+            };
+            format!("// owner revision {revision}\n{original}")
+        } else {
+            std::fs::write(root.path().join("owner-caller.js"), &owner_caller_source).unwrap();
+            std::fs::write(root.path().join("forward.js"), forward_source).unwrap();
+            format!(
+                "import {{ forwardValue }} from './forward.js';\n// owner revision {revision}\nexport function approvalLimit({other_parameter}) {{ const forwarded = forwardValue({other_parameter}); return forwarded; }}\n"
+            )
+        };
+        std::fs::write(
+            root.path().join(&observed_owner.location.file),
+            &owner_source,
+        )
+        .unwrap();
+        crate::SEMANTICS_DROPS.with(|notes| notes.borrow_mut().clear());
+        crate::JS_ID_RECOVERY_MESSAGES.with(|notes| notes.borrow_mut().clear());
+        index_path(&mut store, root.path()).unwrap();
+        assert_eq!(
+            store.get_node(&bare).unwrap().unwrap().location.file,
+            observed_owner.location.file
+        );
+        assert_eq!(
+            store
+                .get_node(&other_function)
+                .unwrap()
+                .unwrap()
+                .location
+                .file,
+            other_file
+        );
+        assert_eq!(store.node_semantics(&bare).unwrap(), function_fields);
+        assert_eq!(store.annotations(&bare).unwrap(), function_annotations);
+        assert!(store.get_node(&protected_parameter).unwrap().is_none());
+        assert!(
+            store
+                .node_semantics(&protected_parameter)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store.annotations(&protected_parameter).unwrap(),
+            parameter_annotations,
+            "typed rows remain at the retired ID; never silently transfer them to B's new slot"
+        );
+        assert_eq!(
+            store
+                .get_node(&derived_other_parameter)
+                .unwrap()
+                .unwrap()
+                .location
+                .file,
+            other_file,
+        );
+        assert!(
+            store
+                .annotations(&derived_other_parameter)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .node_semantics(&derived_other_parameter)
+                .unwrap()
+                .is_none_or(|fields| { fields == wicked_estate_core::NodeSemantics::default() })
+        );
+        if revision == 0 {
+            crate::JS_ID_RECOVERY_MESSAGES.with(|notes| {
+                let messages = notes.borrow();
+                assert!(messages.iter().any(|line| {
+                    line.contains(protected_parameter.as_str())
+                        // The retired slot itself embeds the bare ID once; require a second
+                        // explicit owner mention rather than passing on that substring alone.
+                        && line.matches(bare.as_str()).count() >= 2
+                }), "actual recovery warning must name the retiring slot and the conflicting protected owner: {messages:?}");
+            });
+            crate::SEMANTICS_DROPS.with(|notes| {
+                assert_eq!(
+                    &*notes.borrow(),
+                    &[format!("SEMANTICS-DROPPED: 1 symbol(s) in {other_file}")]
+                );
+            });
+            // SEMANTICS_DROPS captures the actual count, not the recovery field text.
+            // The shared recovery formatter and real CLI tests independently verify those fields.
+            // Do not claim the saved fields below are a captured stderr transcript.
+            let dropped = parameter_fields.as_ref().unwrap();
+            assert_eq!(dropped.requirement.as_deref(), Some("REQ-PARAMETER-B"));
+            assert_eq!(
+                dropped.description.as_deref(),
+                Some("belongs to the other file's parameter")
+            );
+        } else {
+            crate::SEMANTICS_DROPS.with(|notes| assert!(notes.borrow().is_empty()));
+        }
+        crate::SEMANTICS_DROPS.with(|notes| notes.borrow_mut().clear());
+        crate::JS_ID_RECOVERY_MESSAGES.with(|notes| notes.borrow_mut().clear());
+        let edges = store.all_edges().unwrap();
+        assert!(
+            edges.iter().any(|edge| {
+                edge.kind == wicked_estate_core::EdgeKind::Calls
+                    && edge.source == caller
+                    && edge.target == other_function
+                    && edge
+                        .location
+                        .as_ref()
+                        .is_some_and(|loc| loc.file == "main.js")
+            }),
+            "the imported call resolves to B, not to the bare function in A"
+        );
+        let has_construct = |edge: &wicked_estate_core::Edge, name: &str| {
+            edge.metadata
+                .get(FLOW_CONSTRUCTS_KEY)
+                .and_then(|v| v.as_array())
+                .is_some_and(|items| items.iter().any(|v| v.as_str() == Some(name)))
+        };
+        for (source, target, construct) in [
+            (&derived_other_parameter, &caller_argument, "call_argument"),
+            (&caller_result, &other_return, "call_result"),
+        ] {
+            assert!(
+                edges.iter().any(|edge| {
+                    crate::is_flow_edge(edge)
+                        && edge.source == *source
+                        && edge.target == *target
+                        && has_construct(edge, construct)
+                        && flow_semantics_of(edge).contains(&FlowSemantics::ValuePreserving)
+                        && flow_evidence_of(edge).contains(&FlowEvidence::CallDerived)
+                        && edge
+                            .location
+                            .as_ref()
+                            .is_some_and(|loc| loc.file == "main.js")
+                }),
+                "missing actual {construct} hop: {source} -> {target}"
+            );
+        }
+        assert!(
+            edges.iter().any(|edge| {
+                crate::is_flow_edge(edge)
+                    && edge.source == other_return
+                    && edge.target == derived_other_parameter
+                    && flow_semantics_of(edge).contains(&FlowSemantics::ValuePreserving)
+                    && edge
+                        .location
+                        .as_ref()
+                        .is_some_and(|loc| loc.file == other_file)
+            }),
+            "B's real return depends on its new ordinary parameter, without an identity lookup extension"
+        );
+        if revision >= 3 {
+            assert!(
+                edges.iter().any(|edge| {
+                    edge.kind == wicked_estate_core::EdgeKind::Calls
+                        && edge.source == owner_caller
+                        && edge.target == bare
+                        && edge
+                            .location
+                            .as_ref()
+                            .is_some_and(|loc| loc.file == "owner-caller.js")
+                }),
+                "the real caller still resolves A after its parameter is withheld"
+            );
+            assert!(
+                edges.iter().any(|edge| {
+                    edge.kind == wicked_estate_core::EdgeKind::Calls
+                        && edge.source == bare
+                        && edge.target == forwarder
+                        && edge
+                            .location
+                            .as_ref()
+                            .is_some_and(|loc| loc.file == observed_owner.location.file)
+                }),
+                "A's outgoing call stays resolved while its orphan argument slot is withheld"
+            );
+            assert!(
+                !edges
+                    .iter()
+                    .any(|edge| edge.source == protected_parameter
+                        || edge.target == protected_parameter),
+                "no graph edge may use the withheld retired slot"
+            );
+            assert!(
+                store.get_node(&protected_parameter).unwrap().is_none(),
+                "native extraction and call-derived nodes must not resurrect the orphan ID"
+            );
+            assert!(
+                store
+                    .node_semantics(&protected_parameter)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                store.annotations(&protected_parameter).unwrap(),
+                parameter_annotations
+            );
+            assert_eq!(store.node_semantics(&bare).unwrap(), function_fields);
+            assert_eq!(store.annotations(&bare).unwrap(), function_annotations);
+            assert_eq!(
+                store.file_content("owner-caller.js").unwrap().as_deref(),
+                Some(owner_caller_source.as_str())
+            );
+            assert_eq!(
+                store.file_content("forward.js").unwrap().as_deref(),
+                Some(forward_source)
+            );
+        }
+        assert_eq!(store.meta_get_key("unreadable_files").as_deref(), Some(""));
+        assert_eq!(
+            store.file_content("main.js").unwrap().as_deref(),
+            Some(caller_source.as_str())
+        );
+        for file in FAMILY {
+            let current_source = std::fs::read_to_string(root.path().join(file)).unwrap();
+            assert_eq!(
+                store.file_content(file).unwrap().as_deref(),
+                Some(current_source.as_str())
+            );
+        }
+        let current_digests = FAMILY.map(|file| store.file_digest(file).unwrap());
+        assert!(current_digests.iter().all(Option::is_some));
+        if revision > 0 {
+            for (old, new) in previous_digests.iter().zip(&current_digests) {
+                assert_ne!(
+                    old, new,
+                    "neither conflicting claim owner can freeze its family"
+                );
+            }
+        }
+        previous_digests = current_digests;
+        drop(store);
+        store = SqliteStore::open(&db).unwrap();
+    }
+}
+
+#[test]
+fn removed_repeated_bare_definition_does_not_give_its_claims_to_the_remaining_capture_707() {
+    let root = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let db = state.path().join("index.db");
+    let first = "function total(input) { return input + 1; }\n";
+    let last = "function total(input) { return input + 2; }\n";
+    std::fs::write(root.path().join("sum.js"), format!("{first}{last}")).unwrap();
+    let mut store = SqliteStore::open(&db).unwrap();
+    index_path(&mut store, root.path()).unwrap();
+    let bare = SymbolId::from("ts-javascript . . . sum/total().");
+    let split = SymbolId::from("ts-javascript-collision-v1 . . . sum.js/total().");
+    let observed = store.get_node(&bare).unwrap().unwrap();
+    assert_eq!(observed.location.span.start_line, 1);
+    assert_eq!(
+        GraphRead::all_nodes(&store)
+            .unwrap()
+            .iter()
+            .filter(|node| node.kind == NodeKind::Function && node.name == "total")
+            .count(),
+        1,
+        "the real native writer keeps its last same-file capture"
+    );
+    store
+        .set_node_semantics(
+            &bare,
+            Some("belongs to the removed final capture"),
+            Some("REQ-LAST-CAPTURE"),
+            None,
+        )
+        .unwrap();
+    store
+        .annotate(
+            &bare,
+            Annotation::new(
+                "requirement",
+                "last-capture",
+                "belongs to the removed final capture",
+            ),
+        )
+        .unwrap();
+    let annotations = store.annotations(&bare).unwrap();
+    let mut previous_digest = store.file_digest("sum.js").unwrap();
+    for revision in 1..=2 {
+        drop(store);
+        store = SqliteStore::open(&db).unwrap();
+        let source = format!("{first}// revision {revision}\n");
+        std::fs::write(root.path().join("sum.js"), &source).unwrap();
+        crate::SEMANTICS_DROPS.with(|notes| notes.borrow_mut().clear());
+        crate::JS_ID_RECOVERY_MESSAGES.with(|notes| notes.borrow_mut().clear());
+        index_path(&mut store, root.path()).unwrap();
+        assert!(store.get_node(&bare).unwrap().is_none());
+        assert_eq!(store.annotations(&bare).unwrap(), annotations);
+        assert!(store.node_semantics(&bare).unwrap().is_none());
+        assert_eq!(
+            store.get_node(&split).unwrap().unwrap().location.file,
+            "sum.js"
+        );
+        assert!(store.annotations(&split).unwrap().is_empty());
+        assert!(
+            store
+                .node_semantics(&split)
+                .unwrap()
+                .is_none_or(|fields| fields == wicked_estate_core::NodeSemantics::default())
+        );
+        assert_eq!(
+            store.file_content("sum.js").unwrap().as_deref(),
+            Some(source.as_str())
+        );
+        let digest = store.file_digest("sum.js").unwrap();
+        assert_ne!(digest, previous_digest);
+        previous_digest = digest;
+        assert!(
+            store
+                .meta_get_key("unreadable_files")
+                .unwrap_or_default()
+                .is_empty()
+        );
+        if revision == 1 {
+            crate::JS_ID_RECOVERY_MESSAGES.with(|notes| {
+                assert!(
+                    notes
+                        .borrow()
+                        .iter()
+                        .any(|line| line.contains(bare.as_str()) && line.contains("ambiguous"))
+                )
+            });
+            crate::SEMANTICS_DROPS.with(|notes| {
+                assert_eq!(
+                    &*notes.borrow(),
+                    &["SEMANTICS-DROPPED: 1 symbol(s) in sum.js".to_string()]
+                )
+            });
+        } else {
+            crate::SEMANTICS_DROPS.with(|notes| assert!(notes.borrow().is_empty()));
+        }
+    }
+}

@@ -590,3 +590,212 @@ fn held_singleton_retry_keeps_the_hint_only_typed_slot_attached_and_advances_707
         );
     }
 }
+
+#[test]
+fn two_orphan_id_claims_omit_only_the_conflicted_definition_until_explicit_recovery_707() {
+    use std::io::Write;
+
+    let fixture = Fixture::new(&[
+        (
+            "limits.cjs",
+            "function A(cjsAmount) { return cjsAmount; }\n",
+        ),
+        ("limits.js", "function A(jsAmount) { return jsAmount; }\n"),
+        ("other.js", "function helper(x) { return x; }\n"),
+    ]);
+    fixture.index();
+    let bare = "ts-javascript . . . limits/A().";
+    let collision = "ts-javascript-collision-v1 . . . limits.js/A().";
+    fixture.assert_functions(&[
+        ("limits.cjs", "A", bare),
+        ("limits.js", "A", collision),
+        ("other.js", "helper", "ts-javascript . . . other/helper()."),
+    ]);
+    for (id, key, value) in [
+        (bare, "orphan-cjs", "the prior cjs definition claim"),
+        (collision, "orphan-js", "the prior js definition claim"),
+    ] {
+        fixture.run(&[
+            "annotate",
+            "--symbol",
+            id,
+            "--type",
+            "requirement",
+            "--key",
+            key,
+            "--value",
+            value,
+        ]);
+    }
+    let saved: Vec<_> = {
+        let store = fixture.store();
+        [bare, collision]
+            .iter()
+            .map(|id| {
+                let annotations = store.annotations(&SymbolId::from(*id)).unwrap();
+                assert_eq!(annotations.len(), 1);
+                annotations
+            })
+            .collect()
+    };
+    fs::remove_file(fixture.input.join("limits.cjs")).unwrap();
+    fs::remove_file(fixture.input.join("limits.js")).unwrap();
+    fixture.index();
+    {
+        let store = fixture.store();
+        for (position, id) in [bare, collision].iter().enumerate() {
+            assert!(store.get_node(&SymbolId::from(*id)).unwrap().is_none());
+            assert_eq!(
+                store.annotations(&SymbolId::from(*id)).unwrap(),
+                saved[position]
+            );
+        }
+        assert!(store.file_content("limits.cjs").unwrap().is_none());
+        assert!(store.file_content("limits.js").unwrap().is_none());
+    }
+    let owned_prefixes: Vec<_> = [bare, collision]
+        .iter()
+        .flat_map(|id| {
+            [
+                "value synthetic ",
+                "route-param synthetic ",
+                "angular-input synthetic ",
+            ]
+            .into_iter()
+            .map(move |prefix| format!("{prefix}{id}:"))
+        })
+        .collect();
+    let affected = |id: &str| {
+        id == bare || id == collision || owned_prefixes.iter().any(|prefix| id.starts_with(prefix))
+    };
+    let cjs = "function B(other) { return other; }\n";
+    fs::write(fixture.input.join("limits.cjs"), cjs).unwrap();
+    for fresh in ["FreshFirst", "FreshSecond"] {
+        let js = format!(
+            "function A(jsAmount) {{ const hidden = helper(jsAmount); return hidden; }}\n\
+             function {fresh}() {{ return 2; }}\n"
+        );
+        fs::write(fixture.input.join("limits.js"), &js).unwrap();
+        let output = fixture.run(&["index", "."]);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let expected = format!(
+            "JS-ID-PRESERVATION-RECOVERY limits: no unclaimed identity for {bare} in limits.js; \
+             protected IDs: {bare}, {collision}; annotations remain on their old IDs; \
+             save the annotation rows, use GraphWrite::delete_annotations to release the chosen typed key, \
+             re-index with --force, then explicitly reattach the saved rows"
+        );
+        let warning = stderr
+            .lines()
+            .find(|line| *line == expected)
+            .unwrap_or_else(|| panic!("missing exact exhausted-ID warning {expected:?}: {stderr}"));
+        writeln!(std::io::stderr(), "{warning}").unwrap();
+        assert!(!stderr.contains("JS-ID-PRESERVATION-CONFLICT"), "{stderr}");
+        assert!(
+            !stderr.contains("the prior cjs definition claim"),
+            "{stderr}"
+        );
+        assert!(
+            !stderr.contains("the prior js definition claim"),
+            "{stderr}"
+        );
+        let fresh_id = format!("ts-javascript . . . limits/{fresh}().");
+        fixture.assert_functions(&[
+            ("limits.cjs", "B", "ts-javascript . . . limits/B()."),
+            ("limits.js", fresh, fresh_id.as_str()),
+            ("other.js", "helper", "ts-javascript . . . other/helper()."),
+        ]);
+        let store = fixture.store();
+        assert_eq!(
+            store.file_content("limits.js").unwrap().as_deref(),
+            Some(js.as_str())
+        );
+        assert_eq!(
+            store.file_content("limits.cjs").unwrap().as_deref(),
+            Some(cjs)
+        );
+        assert!(
+            store
+                .all_nodes()
+                .unwrap()
+                .iter()
+                .all(|node| !affected(node.symbol.as_str()))
+        );
+        assert!(
+            store
+                .all_edges()
+                .unwrap()
+                .iter()
+                .all(|edge| { !affected(edge.source.as_str()) && !affected(edge.target.as_str()) })
+        );
+        let calls = store.file_call_refs("limits.js").unwrap().unwrap();
+        assert!(
+            !calls.contains(bare) && !calls.contains(collision),
+            "{calls}"
+        );
+        for (position, id) in [bare, collision].iter().enumerate() {
+            assert_eq!(
+                store.annotations(&SymbolId::from(*id)).unwrap(),
+                saved[position]
+            );
+        }
+        for node in store.all_nodes().unwrap() {
+            assert!(store.annotations(&node.symbol).unwrap().is_empty());
+        }
+    }
+
+    // The user explicitly chooses the old js claim for the recreated definition:
+    // retain its value, release just that key, index, then deliberately reattach it.
+    {
+        let mut store = SqliteStore::open(&fixture.db).unwrap();
+        assert_eq!(
+            store
+                .delete_annotations(&SymbolId::from(collision), Some("requirement"), "orphan-js")
+                .unwrap(),
+            1
+        );
+    }
+    let output = fixture.run(&["index", ".", "--force"]);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!stderr.contains("no unclaimed identity"), "{stderr}");
+    fixture.assert_functions(&[
+        ("limits.cjs", "B", "ts-javascript . . . limits/B()."),
+        ("limits.js", "A", collision),
+        (
+            "limits.js",
+            "FreshSecond",
+            "ts-javascript . . . limits/FreshSecond().",
+        ),
+        ("other.js", "helper", "ts-javascript . . . other/helper()."),
+    ]);
+    {
+        let mut store = SqliteStore::open(&fixture.db).unwrap();
+        assert!(
+            store
+                .annotations(&SymbolId::from(collision))
+                .unwrap()
+                .is_empty()
+        );
+        for annotation in &saved[1] {
+            store
+                .annotate(&SymbolId::from(collision), annotation.clone())
+                .unwrap();
+        }
+        assert_eq!(store.annotations(&SymbolId::from(bare)).unwrap(), saved[0]);
+    }
+    fixture.index();
+    let store = fixture.store();
+    assert_eq!(
+        store.annotations(&SymbolId::from(collision)).unwrap(),
+        saved[1]
+    );
+    assert_eq!(
+        store
+            .get_node(&SymbolId::from(collision))
+            .unwrap()
+            .unwrap()
+            .location
+            .file,
+        "limits.js"
+    );
+    assert!(store.get_node(&SymbolId::from(bare)).unwrap().is_none());
+}

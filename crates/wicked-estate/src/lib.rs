@@ -90,6 +90,11 @@ pub mod codegraph;
 pub mod confined;
 pub mod freshness;
 mod js_family;
+
+#[cfg(test)]
+thread_local! {
+    static JS_ID_RECOVERY_MESSAGES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 pub mod link;
 pub mod repo_scope;
 pub mod write_batch;
@@ -1226,6 +1231,17 @@ fn callable_param_names(callee: &Node) -> Vec<Option<String>> {
         .flatten()
         .map(|v| v.as_str().map(str::to_string))
         .collect()
+}
+
+// A retired annotated ID must not be recreated by a later value-flow writer. Keep this
+// admission rule shared by the normal, replay and parked-reference backfill paths.
+fn available_flow_facts(
+    (mut nodes, mut edges): (Vec<Node>, Vec<Edge>),
+    unavailable: &HashSet<SymbolId>,
+) -> (Vec<Node>, Vec<Edge>) {
+    nodes.retain(|node| !unavailable.contains(&node.symbol));
+    edges.retain(|edge| !unavailable.contains(&edge.source) && !unavailable.contains(&edge.target));
+    (nodes, edges)
 }
 
 fn call_value_flow(
@@ -3042,14 +3058,35 @@ fn index_path_inner(
                             .unwrap_or("")
                             .to_ascii_lowercase();
                         let extraction = base_extraction(&fw.rel, &ext, text, &ext_map)?;
-                        extractions.push((fw.rel.clone(), extraction, String::new()));
+                        extractions.push((fw.rel.clone(), extraction, text.to_string()));
                     }
-                    if let Some(key) = families.key(ordered[start]) {
-                        let members = &families.groups()[key];
+                    let singleton;
+                    let members = if let Some(key) = families.key(ordered[start]) {
+                        Some(&families.groups()[key])
+                    } else if js_family::family_key(ordered[start]).is_some() {
+                        singleton = std::collections::BTreeSet::from([ordered[start].clone()]);
+                        Some(&singleton)
+                    } else {
+                        None
+                    };
+                    if let Some(members) = members {
                         if extractions.len() != members.len() {
                             return None;
                         }
-                        js_family::rewrite(&mut extractions, members).ok()?;
+                        let mut scan_legacy = codegraph_cfg.is_some();
+                        for file in members {
+                            scan_legacy |=
+                                js_family::has_noncanonical_output(&*store, file).ok()?;
+                        }
+                        let protection = js_family::Protection::read(
+                            &*store,
+                            &extractions,
+                            members,
+                            &pending_semantics,
+                            scan_legacy,
+                        )
+                        .ok()?;
+                        js_family::rewrite(&mut extractions, members, &protection).ok()?;
                     }
                     for (_, extraction, _) in extractions {
                         extraction.nodes.iter().for_each(|node| signature.add(node));
@@ -3266,6 +3303,9 @@ fn index_path_inner(
     // committed chunks on retry. Missing symbols' fields stay pending for cross-chunk moves and
     // call-derived ids (#470), and are counted as dropped only after the final batch commits.
     let mut all_refs = Vec::new();
+    // Re-derived from existing claims on every run; never persisted as a new identity journal.
+    let mut unavailable_js_ids = HashSet::new();
+    let mut reported_js_recoveries = HashSet::new();
 
     // Retain the family identity across a committed deletion or interrupted extraction.
     // Reuse the existing retry record; successful final stamping clears pending entries.
@@ -3604,60 +3644,71 @@ fn index_path_inner(
                 .iter()
                 .cloned()
                 .collect();
-            let family_keys: std::collections::BTreeSet<&str> = chunk
-                .iter()
-                .filter_map(|file| families.key(&file.rel))
-                .collect();
-            for key in family_keys {
-                let members = &families.groups()[key];
+            let mut planning_groups = std::collections::BTreeMap::new();
+            for file in chunk {
+                if let Some(key) = families.key(&file.rel) {
+                    planning_groups.insert(key.to_string(), families.groups()[key].clone());
+                } else if let Some(key) = js_family::family_key(&file.rel) {
+                    // A healthy singleton can still own a protected collision identity after
+                    // the last sibling and all temporary retry records have disappeared.
+                    planning_groups
+                        .entry(key.to_string())
+                        .or_insert_with(std::collections::BTreeSet::new)
+                        .insert(file.rel.clone());
+                }
+            }
+            for (key, members) in planning_groups {
                 if members.iter().any(|file| held_files.contains(file)) {
                     continue;
                 }
-                let hold = if members.iter().any(|file| {
+                let mut noncanonical = false;
+                for file in &members {
+                    noncanonical |= js_family::has_noncanonical_output(&*store, file)?;
+                }
+                let incomplete = members.iter().any(|file| {
                     !present.contains(file)
                         || !native_participants.contains(file)
                         || read_failures.contains(file)
                         || deferred.contains(file)
                         || late.contains(file)
-                }) {
+                });
+                if incomplete && !families.groups().contains_key(&key) && !noncanonical {
+                    // Ordinary minified singleton handling is unchanged. A stored noncanonical
+                    // identity still needs the family retry guard even without a current sibling.
+                    continue;
+                }
+                let hold = if incomplete {
                     Some(
                         "incomplete or changed family; retry with stable readable sources"
                             .to_string(),
                     )
                 } else {
-                    match js_family::rewrite(&mut extractions, members) {
+                    let protection = js_family::Protection::read(
+                        &*store,
+                        &extractions,
+                        &members,
+                        &pending_semantics,
+                        codegraph_cfg.is_some() || noncanonical,
+                    )?;
+                    match js_family::rewrite(&mut extractions, &members, &protection) {
                         Err(reason) => Some(reason),
                         Ok(plan) => {
-                            let protected = plan.protected_retirements(&*store, members)?;
-                            if protected.is_empty() {
-                                let handoffs = plan.typed_handoffs(&*store)?;
-                                if !handoffs.is_empty() {
-                                    eprintln!(
-                                        "JS-ID-HANDOFF {key}: typed annotations stay on retiring IDs: {}",
-                                        handoffs
-                                            .iter()
-                                            .map(SymbolId::as_str)
-                                            .collect::<Vec<_>>()
-                                            .join(", ")
-                                    );
+                            unavailable_js_ids.extend(plan.unavailable_ids);
+                            for message in plan.recovery_messages {
+                                if reported_js_recoveries.insert(message.clone()) {
+                                    eprintln!("{message}");
+                                    #[cfg(test)]
+                                    JS_ID_RECOVERY_MESSAGES
+                                        .with(|messages| messages.borrow_mut().push(message));
                                 }
-                                None
-                            } else {
-                                Some(format!(
-                                    "protected retiring IDs: {}; existing output retained for retry",
-                                    protected
-                                        .iter()
-                                        .map(SymbolId::as_str)
-                                        .collect::<Vec<_>>()
-                                        .join(", ")
-                                ))
                             }
+                            None
                         }
                     }
                 };
                 if let Some(reason) = hold {
                     eprintln!("JS-ID-PRESERVATION-CONFLICT {key}: {reason}");
-                    for file in members {
+                    for file in &members {
                         held_files.insert(file.clone());
                         unreadable_files.push((
                             file.clone(),
@@ -3784,7 +3835,7 @@ fn index_path_inner(
                 .filter(|n| is_codegraph_minted(n))
                 .map(|n| (&n.symbol, n))
                 .collect();
-            for node in cg.minted_names(&refs, &files, &text) {
+            for node in cg.minted_names(&refs, &files, &text, &unavailable_js_ids) {
                 if old_minted
                     .get(&node.symbol)
                     .is_some_and(|old| is_same_mint(old, &node))
@@ -4066,7 +4117,7 @@ fn index_path_inner(
         // from it (estate#590).
         let reader: &dyn GraphRead = &*store;
         let text = |file: &str| reader.file_content(file).ok().flatten();
-        let ids = cg.id_map(&nodes, &extracted_files, &text);
+        let ids = cg.id_map(&nodes, &extracted_files, &text, &unavailable_js_ids);
         for (path, reason) in &ids.ambiguous {
             eprintln!("CODEGRAPH-SKIPPED: {path} {reason}");
         }
@@ -4120,8 +4171,10 @@ fn index_path_inner(
         )?
     };
     let call_ref_hints = call_value_ref_hints(&all_refs);
-    let (call_flow_nodes, call_flow_edges) =
-        call_value_flow(&resolution.site_edges, &index, &call_ref_hints)?;
+    let (call_flow_nodes, call_flow_edges) = available_flow_facts(
+        call_value_flow(&resolution.site_edges, &index, &call_ref_hints)?,
+        &unavailable_js_ids,
+    );
     // Estate cross-domain join: RACF profiles → the datasets/MQ assets they protect, by RACF
     // generic profile matching (most-specific wins). Derived from the full node population (a
     // profile pattern can match assets declared in any file), reusing the index just built.
@@ -4214,7 +4267,10 @@ fn index_path_inner(
             })
             .collect();
         let hints = call_value_ref_hints(&rederive_refs);
-        let (flow_nodes, flow_edges) = call_value_flow(&site_edges, &index, &hints)?;
+        let (flow_nodes, flow_edges) = available_flow_facts(
+            call_value_flow(&site_edges, &index, &hints)?,
+            &unavailable_js_ids,
+        );
         if !flow_nodes.is_empty() || !flow_edges.is_empty() {
             store.begin_batch()?;
             store.upsert_nodes(&flow_nodes)?;
@@ -4308,8 +4364,10 @@ fn index_path_inner(
                 .collect();
             let backfill_call_hints =
                 call_value_ref_hints_from_files(&*store, backfill_call_files, &ext_map)?;
-            let (backfill_flow_nodes, backfill_flow_edges) =
-                call_value_flow(&backfill.site_edges, &index, &backfill_call_hints)?;
+            let (backfill_flow_nodes, backfill_flow_edges) = available_flow_facts(
+                call_value_flow(&backfill.site_edges, &index, &backfill_call_hints)?,
+                &unavailable_js_ids,
+            );
             if !bound.is_empty()
                 || !backfill.edges.is_empty()
                 || !backfill_flow_nodes.is_empty()
