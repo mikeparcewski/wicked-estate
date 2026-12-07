@@ -5857,7 +5857,7 @@ mod tests {
 
     #[test]
     fn a_backend_without_recorded_refs_never_reparses_collision_callers_into_bare_values_707() {
-        use wicked_estate_core::{FLOW_CONSTRUCTS_KEY, flow_evidence_of, flow_semantics_of};
+        use wicked_estate_core::{flow::FLOW_CONSTRUCTS_KEY, flow_evidence_of, flow_semantics_of};
 
         let root = tempfile::tempdir().unwrap();
         for (file, source) in [
