@@ -4022,6 +4022,42 @@ fn js_straight_block(stmt: tree_sitter::Node) -> Option<usize> {
     Some(block.id())
 }
 
+/// Read a default value through bounded transparent wrappers. A sequence designates only a
+/// plain final identifier; this VALUE rule does not change assignment-target handling.
+fn default_export_value_name(mut node: tree_sitter::Node<'_>, src: &[u8]) -> Option<String> {
+    const MAX_VALUE_STEPS: usize = 64;
+    for _ in 0..MAX_VALUE_STEPS {
+        if node.has_error() || node.is_missing() {
+            return None;
+        }
+        match node.kind() {
+            "identifier" => return js_reexport_name(node, src),
+            "sequence_expression" => {
+                let mut cursor = node.walk();
+                let last = node
+                    .named_children(&mut cursor)
+                    .filter(|child| child.kind() != "comment")
+                    .last()?;
+                return (last.kind() == "identifier" && !last.has_error() && !last.is_missing())
+                    .then(|| js_reexport_name(last, src))
+                    .flatten();
+            }
+            "parenthesized_expression"
+            | "non_null_expression"
+            | "as_expression"
+            | "satisfies_expression" => {
+                let mut cursor = node.walk();
+                let next = node
+                    .named_children(&mut cursor)
+                    .find(|child| child.kind() != "comment");
+                node = next?;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// Strip `(x)` and TypeScript's `x!`, `x as T` and `x satisfies T` from a write target.
 fn js_write_target(mut n: tree_sitter::Node) -> tree_sitter::Node {
     while matches!(
@@ -4031,7 +4067,11 @@ fn js_write_target(mut n: tree_sitter::Node) -> tree_sitter::Node {
             | "as_expression"
             | "satisfies_expression"
     ) {
-        match n.named_child(0) {
+        let mut cursor = n.walk();
+        let inner = n
+            .named_children(&mut cursor)
+            .find(|child| child.kind() != "comment");
+        match inner {
             Some(inner) => n = inner,
             None => break,
         }
@@ -4846,8 +4886,8 @@ impl<'t> JsBindingJoin<'_, 't> {
 
 /// Extract local-name→module and alias→original-name maps from a single import match given the
 /// full statement text and already-stripped module source. Best-effort; empty on parse failure.
-/// Only named JS/TS imports and Python from-imports contribute aliases; default and namespace
-/// imports contribute module associations only.
+/// Named JS/TS imports and Python from-imports retain their original names. A JS/TS default
+/// binding aliases the export name `default`; namespace imports retain only their module.
 ///
 /// Handles the common surface forms:
 /// - JS/TS named:   `import { A, B as C } from './mod'`  → {A: mod, C: mod}
@@ -4955,6 +4995,7 @@ fn extract_name_module_pairs(
             .is_some_and(|c| c.is_alphabetic() || c == '_')
     {
         map.insert(default_name.to_string(), module_src.to_string());
+        aliases.insert(default_name.to_string(), "default".to_string());
     }
 
     // Process named bindings.
@@ -5604,16 +5645,23 @@ enum CaptureRole<'a> {
     /// `@code_<kind>.owner` — the owner TYPE NAME captured in the same match as a def whose
     /// owner is not an enclosing node (Go receivers, C++ `Foo::` qualifiers, Ruby `def self.m`).
     /// Spliced as the innermost Type descriptor of that def's id in pass 2.
-    DefOwner { kind: &'a str },
+    DefOwner {
+        kind: &'a str,
+    },
     /// `@code_<kind>.params` — the def's own parameter list node, whose named children give the
     /// positional parameter slots a call site's argument slots join against.
-    DefParams { kind: &'a str },
+    DefParams {
+        kind: &'a str,
+    },
     /// `@code_<kind>.name` — the identifier for a definition of `<kind>`.
     /// `symbol` is true for the `@code_<kind>.name.symbol` variant: the captured
     /// text is a symbol literal (Ruby `:name`) whose leading `:` must be stripped
     /// to get the real definition name. Plain `.name` captures keep a leading `:`
     /// verbatim (CSS `:root`, YAML `:adapter` are real names).
-    DefName { kind: &'a str, symbol: bool },
+    DefName {
+        kind: &'a str,
+        symbol: bool,
+    },
     /// `@call.function` — a direct function call name.
     CallFunction,
     /// `@call.method` — a method call name.
@@ -5625,6 +5673,22 @@ enum CaptureRole<'a> {
     Import,
     /// `@import.source` — the path node inside an import statement.
     ImportSource,
+    /// Grammar facts for canonical module bindings and exact import associations.
+    ModuleBinding,
+    ImportBindingGrammar,
+    ImportBindingStatement,
+    ImportBindingSpecifier,
+    ImportBindingSource,
+    ImportBindingDefault,
+    ImportBindingNamespace,
+    ImportBindingLocal,
+    ImportBindingOriginal,
+    /// Source-anchored default designations preserve unsupported/duplicate evidence.
+    DefaultExportAnchor,
+    DefaultExportLocal,
+    DefaultExportValue,
+    DefaultExportType,
+    DefaultExportCommonJs,
     /// `@code_extends.def` — anchor of an extends heritage match.
     ExtendsAnchor,
     /// `@code_extends.target` — the target name in an extends heritage match.
@@ -5658,40 +5722,62 @@ enum CaptureRole<'a> {
     /// `@flow.<semantics>.<evidence>.<construct>` — anchor for a semantic value-flow match,
     /// carrying its own classification. The three segments are parsed generically, so a query
     /// file introduces a construct without any Rust change (AGENTS.md "Rules as DATA").
-    FlowConstruct { class: FlowClass<'a> },
+    FlowConstruct {
+        class: FlowClass<'a>,
+    },
     /// `@flow.consumer.<kind>` — the value receiving data at this syntax site.
-    FlowConsumer { kind: FlowEndpointKind },
+    FlowConsumer {
+        kind: FlowEndpointKind,
+    },
     /// `@flow.producer.<kind>` — a value contributing data at this syntax site.
-    FlowProducer { kind: FlowEndpointKind },
+    FlowProducer {
+        kind: FlowEndpointKind,
+    },
     /// `@flow.parameter.local` — a callable parameter that can receive call-site arguments.
-    FlowParameter { kind: FlowEndpointKind },
+    FlowParameter {
+        kind: FlowEndpointKind,
+    },
     /// `@flow.slot.field` — a declared value slot with no flow of its own (TS-S3): an Angular
     /// component/directive property, so compiler-resolved bindings have a canonical endpoint.
-    FlowSlot { kind: FlowEndpointKind },
+    FlowSlot {
+        kind: FlowEndpointKind,
+    },
     /// `@flow.return.<kind>` — a value returned by the enclosing callable.
-    FlowReturn { kind: FlowEndpointKind },
+    FlowReturn {
+        kind: FlowEndpointKind,
+    },
     /// `@flow.producer.callable_return` — an INLINE callable (an arrow or function expression)
     /// whose returned value is the producer (ADR-014 S6): its identifier contributors
     /// ([`callable_return_contributors`]) each become a `Local` producer of the match.
     /// `@flow.producer.closure_return` is the same for a RETURNED closure (ADR-014 S6d), whose own
     /// parameters are a future call's arguments: contributors bound by them are dropped.
-    FlowCallableReturn { captured_only: bool },
+    FlowCallableReturn {
+        captured_only: bool,
+    },
     /// `@flow.barrier` / `@flow.barrier.owned` — the body of a callable, marking whose return
     /// value a `return` statement inside it is. A barrier that is NOT `.owned` belongs to an
     /// anonymous callable (a callback), which is not a definition record: a `return` inside it
     /// must not be attributed to the enclosing definition.
-    FlowBarrier { owned: bool },
+    FlowBarrier {
+        owned: bool,
+    },
     /// `@flow.scope` / `@flow.scope.callable` / `@flow.scope.owned` — a binding scope (#216).
-    FlowScope { kind: ScopeKind },
+    FlowScope {
+        kind: ScopeKind,
+    },
     /// `@flow.declare.block` / `@flow.declare.var` — a name a scope binds (#216). `var` binds in
     /// the innermost callable scope rather than the innermost block.
-    FlowDeclare { var: bool },
+    FlowDeclare {
+        var: bool,
+    },
     /// `@call.value` — call-expression anchor for per-site semantic call facts.
     CallValue,
     /// `@call.arguments` — enclosing arguments node used to compute original zero-based slots.
     CallArguments,
     /// `@call.arg.<kind>` — a supported argument value at a call site.
-    CallArg { kind: FlowEndpointKind },
+    CallArg {
+        kind: FlowEndpointKind,
+    },
     /// `@call.result.<kind>` — a supported assignment target for a call result.
     /// `@call.result.awaited` / `@call.result.then` bind the call's settled value (ADR-014 S6b).
     CallResult {
@@ -5731,6 +5817,20 @@ fn classify_capture(cap_name: &str) -> CaptureRole<'_> {
     // Framework relationships (DI wiring, route handlers). Generic across languages — a `.scm`
     // emits these captures; the relationship logic stays in the query file, not in Rust per-lang.
     match cap_name {
+        "module.binding" => return CaptureRole::ModuleBinding,
+        "binding.import.grammar" => return CaptureRole::ImportBindingGrammar,
+        "binding.import.statement" => return CaptureRole::ImportBindingStatement,
+        "binding.import.specifier" => return CaptureRole::ImportBindingSpecifier,
+        "binding.import.source" => return CaptureRole::ImportBindingSource,
+        "binding.import.default" => return CaptureRole::ImportBindingDefault,
+        "binding.import.namespace" => return CaptureRole::ImportBindingNamespace,
+        "binding.import.local" => return CaptureRole::ImportBindingLocal,
+        "binding.import.original" => return CaptureRole::ImportBindingOriginal,
+        "export.default.anchor" => return CaptureRole::DefaultExportAnchor,
+        "export.default.local" => return CaptureRole::DefaultExportLocal,
+        "export.default.value" => return CaptureRole::DefaultExportValue,
+        "export.default.type" => return CaptureRole::DefaultExportType,
+        "export.default.commonjs" => return CaptureRole::DefaultExportCommonJs,
         "di.source.name" => return CaptureRole::DiSourceName,
         "di.target" => return CaptureRole::DiTarget,
         "route.path" => return CaptureRole::RoutePath,
@@ -6091,6 +6191,24 @@ impl TreeSitterExtractor {
         // Built from @import/@import.source pairs during the match loop.
         let mut file_import_map: HashMap<String, String> = HashMap::new();
         let mut file_import_aliases: HashMap<String, String> = HashMap::new();
+        // New query data owns import bindings; old/custom capture sets retain the legacy text
+        // helper. Never execute both writers for one query. Query order is not source order, so
+        // grammar associations are installed after all matches. None retains refusal evidence.
+        let grammar_imports = names.contains(&"binding.import.grammar");
+        let mut import_bindings: HashMap<String, Vec<(String, Option<String>)>> = HashMap::new();
+        let mut refused_imports = HashSet::new();
+        let mut default_imports = std::collections::BTreeSet::new();
+        // Preserve the plain default syntax separately from `{ default as local }` aliases.
+        let mut plain_default_bindings = HashSet::new();
+        let mut module_bindings: HashMap<String, std::collections::BTreeSet<usize>> =
+            HashMap::new();
+        // One entry per source designation, not per matched pattern or distinct name. A null
+        // value blocks resolution around an unsupported default; duplicate declarations survive.
+        let mut default_designations: std::collections::BTreeMap<
+            (usize, usize),
+            (Option<String>, bool),
+        > = std::collections::BTreeMap::new();
+        let mut type_only_defaults = HashSet::new();
         // Only @call.function invokes a binding; a same-named @call.method property does not.
         let mut binding_call_sites: HashSet<Span> = HashSet::new();
         // Call sites whose callee is a local binding (param, destructured prop, local declaration),
@@ -6126,6 +6244,16 @@ impl TreeSitterExtractor {
 
             let mut import_stmt: Option<(String, Span)> = None; // (raw_text, span)
             let mut import_src: Option<(String, Span)> = None; // (path_text, span)
+            let mut binding_statement = None;
+            let mut binding_specifier = None;
+            let mut binding_source = None;
+            let mut binding_local = None;
+            let mut binding_original = None;
+            let mut binding_is_default = false;
+            let mut binding_is_namespace = false;
+            let mut default_anchor = None;
+            let mut default_local = None;
+            let mut default_commonjs = false;
 
             let mut extends_anchor: Option<tree_sitter::Node> = None;
             let mut extends_target: Option<String> = None;
@@ -6205,6 +6333,49 @@ impl TreeSitterExtractor {
                     }
                     CaptureRole::ImportSource => {
                         import_src = Some((text, span));
+                    }
+                    CaptureRole::ModuleBinding => {
+                        if !c.node.has_error() && !c.node.is_missing() && !text.contains('\\') {
+                            module_bindings.entry(text).or_default().insert(pos);
+                        }
+                    }
+                    CaptureRole::ImportBindingGrammar => {}
+                    CaptureRole::ImportBindingStatement => binding_statement = Some(c.node),
+                    CaptureRole::ImportBindingSpecifier => binding_specifier = Some(c.node),
+                    CaptureRole::ImportBindingSource => binding_source = Some(c.node),
+                    CaptureRole::ImportBindingDefault => {
+                        binding_local = Some(c.node);
+                        binding_is_default = true;
+                    }
+                    CaptureRole::ImportBindingNamespace => {
+                        binding_local = Some(c.node);
+                        binding_is_namespace = true;
+                    }
+                    CaptureRole::ImportBindingLocal => binding_local = Some(c.node),
+                    CaptureRole::ImportBindingOriginal => binding_original = Some(c.node),
+                    CaptureRole::DefaultExportAnchor => default_anchor = Some(c.node),
+                    CaptureRole::DefaultExportCommonJs => {
+                        default_anchor = Some(c.node);
+                        default_commonjs = true;
+                    }
+                    CaptureRole::DefaultExportType => {
+                        type_only_defaults.insert((c.node.start_byte(), c.node.end_byte()));
+                    }
+                    CaptureRole::DefaultExportValue => {
+                        default_local = default_export_value_name(c.node, src);
+                    }
+                    CaptureRole::DefaultExportLocal => {
+                        let local = js_write_target(c.node);
+                        if matches!(local.kind(), "identifier" | "type_identifier")
+                            && !local.has_error()
+                            && !local.is_missing()
+                        {
+                            default_local = local
+                                .utf8_text(src)
+                                .ok()
+                                .filter(|name| !name.is_empty() && !name.contains('\\'))
+                                .map(str::to_owned);
+                        }
                     }
                     CaptureRole::ExtendsAnchor => {
                         extends_anchor = Some(c.node);
@@ -6458,6 +6629,55 @@ impl TreeSitterExtractor {
                 ));
             }
 
+            // Grammar-owned import/default facts. The query establishes syntax and top-level
+            // scope; this collector only joins captures from the same match.
+            if let (Some(statement), Some(local)) = (binding_statement, binding_local) {
+                if let Some(local) = js_reexport_name(local, src) {
+                    let original = if binding_is_default {
+                        Some("default".to_string())
+                    } else if binding_is_namespace {
+                        Some("*".to_string())
+                    } else {
+                        binding_original
+                            .map_or_else(|| Some(local.clone()), |name| js_reexport_name(name, src))
+                    };
+                    let runtime = !js_reexport_is_type_only(statement)
+                        && !binding_specifier.is_some_and(js_reexport_is_type_only);
+                    let module = (runtime && !statement.has_error())
+                        .then(|| binding_source.and_then(|source| js_reexport_string(source, src)))
+                        .flatten()
+                        .filter(|module| !module.is_empty());
+                    if binding_is_default && module.is_some() {
+                        plain_default_bindings.insert(local.clone());
+                    }
+                    if original.as_deref() == Some("default") {
+                        if let Some(module) = &module {
+                            default_imports.insert(module.clone());
+                        }
+                    }
+                    import_bindings
+                        .entry(local)
+                        .or_default()
+                        .push((original.unwrap_or_default(), module));
+                }
+            }
+            if let Some(anchor) = default_anchor {
+                let mut ancestor = Some(anchor);
+                let mut type_only = false;
+                while let Some(node) = ancestor {
+                    type_only |= js_reexport_is_type_only(node);
+                    ancestor = node.parent();
+                }
+                if !type_only {
+                    let fact = default_designations
+                        .entry((anchor.start_byte(), anchor.end_byte()))
+                        .or_insert((None, default_commonjs));
+                    if !anchor.has_error() && !anchor.is_missing() && default_local.is_some() {
+                        fact.0 = default_local;
+                    }
+                }
+            }
+
             // ── Process imports ─────────────────────────────────────────────
             // Prefer .source node (the path); fall back to the whole @import node text.
             // Clone the stmt text so we can use it for import-map extraction after consuming.
@@ -6483,10 +6703,10 @@ impl TreeSitterExtractor {
                     // ── Build the file-level import map ─────────────────────
                     // When we have the full statement text, parse name→module pairs.
                     // stmt_for_map contains the @import node text; canonical is the module source.
-                    let (pairs, aliases) = if let Some(ref stmt) = stmt_for_map {
-                        extract_name_module_pairs(stmt, &canonical)
-                    } else {
-                        (HashMap::new(), HashMap::new())
+                    let (pairs, aliases) = match stmt_for_map.as_ref().filter(|_| !grammar_imports)
+                    {
+                        Some(stmt) => extract_name_module_pairs(stmt, &canonical),
+                        None => (HashMap::new(), HashMap::new()),
                     };
                     // Keep aliases aligned with the current module association when a later
                     // import reuses the local name without renaming it (legal in Python).
@@ -6596,6 +6816,25 @@ impl TreeSitterExtractor {
             }
         }
 
+        if grammar_imports {
+            file_import_map.clear();
+            file_import_aliases.clear();
+            for (local, bindings) in &import_bindings {
+                match bindings.as_slice() {
+                    [(original, Some(module))] if !original.is_empty() => {
+                        file_import_map.insert(local.clone(), module.clone());
+                        if original != "*" && (original != local || original == "default") {
+                            file_import_aliases.insert(local.clone(), original.clone());
+                        }
+                    }
+                    _ => {
+                        refused_imports.insert(local.clone());
+                    }
+                }
+            }
+        }
+        default_designations.retain(|range, _| !type_only_defaults.contains(range));
+
         // Query patterns for different supported endpoint kinds can match the same call
         // independently. Restore source argument order before pairing them with parameters.
         for fact in call_facts.values_mut() {
@@ -6632,6 +6871,32 @@ impl TreeSitterExtractor {
                 .map(|(_, p)| p)
                 .collect();
             pending = deduped;
+
+            // Canonical module bindings are joined by declaration-name position, not file-wide
+            // visibility. Prefer the callable/type capture over the enclosing variable wrapper.
+            // The same-name index avoids a whole-definition scan for every module binding.
+            let mut candidates_by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+            for (i, p) in pending.iter().enumerate().filter(|(_, p)| p.emit) {
+                candidates_by_name.entry(&p.name).or_default().push(i);
+            }
+            let mut canonical_bindings = HashSet::new();
+            for (name, positions) in &module_bindings {
+                let Some(candidates) = candidates_by_name.get(name.as_str()) else {
+                    continue;
+                };
+                for &pos in positions {
+                    if let Some(&i) = candidates
+                        .iter()
+                        .filter(|&&i| pending[i].start <= pos && pos < pending[i].end)
+                        .min_by_key(|&&i| {
+                            let p = &pending[i];
+                            (def_suffix(&p.kind) == Suffix::Term, p.end - p.start)
+                        })
+                    {
+                        canonical_bindings.insert(i);
+                    }
+                }
+            }
 
             let split_overloads = matches!(
                 self.lang_name.as_str(),
@@ -6721,7 +6986,7 @@ impl TreeSitterExtractor {
                 }
             }
 
-            for (p, identity) in pending.iter().zip(&identities) {
+            for (i, (p, identity)) in pending.iter().zip(&identities).enumerate() {
                 // Non-emitting anchors contribute containment only.
                 let Some((_, symbol)) = identity else {
                     continue;
@@ -6734,6 +6999,9 @@ impl TreeSitterExtractor {
                     Location::new(&file.path, p.span),
                 );
                 node.signature = p.signature.clone();
+                if canonical_bindings.contains(&i) {
+                    node.metadata.insert("module_binding".into(), true.into());
+                }
                 if js_family
                     && tree
                         .root_node()
@@ -7088,7 +7356,21 @@ impl TreeSitterExtractor {
         // definition-first preference hold WITHIN a file. Pinned by
         // `same_file_trailing_redeclaration_stays_definition_primary`
         // (crates/wicked-estate/tests/free_proto_emission.rs).
-        def_nodes.sort_by_key(|n| !n.is_declaration());
+        // JS callable/object-local definitions can still share a flat id with a real module
+        // binding (function and Term parents do not add Type descriptors). Both the symbol
+        // index and stores keep the last contribution for that id/file. Keep the canonical
+        // module definition last within the existing declaration/definition preference, so an
+        // unmarked member/local cannot erase its kind, location or module_binding evidence.
+        // This selects the primary record only: ids, refs and File default names are unchanged.
+        def_nodes.sort_by_key(|n| {
+            (
+                !n.is_declaration(),
+                n.metadata
+                    .get("module_binding")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true),
+            )
+        });
 
         // ── File node + Contains edges ────────────────────────────────────
         let file_symbol = Symbol::file(&file.path).id();
@@ -7101,7 +7383,66 @@ impl TreeSitterExtractor {
             Location::new(&file.path, Span::ZERO),
         );
         if js_family {
-            let JsReexports { routes, incomplete } = js_reexport_routes(tree.root_node(), src);
+            let mut reexports = js_reexport_routes(tree.root_node(), src);
+            let mut default_exports = Vec::new();
+            // Reuse the existing scope memo for destructured/hoisted CommonJS `module` shadows;
+            // this extra lookup only runs in files whose query captured a CommonJS assignment.
+            let commonjs_shadowed = default_designations.values().any(|(_, commonjs)| *commonjs)
+                && (import_bindings.contains_key("module")
+                    || js_scope_starts(
+                        &mut js_scopes,
+                        tree.root_node(),
+                        JsScopeRead::Block,
+                        "module",
+                        src,
+                    )
+                    .is_some()
+                    || (js_vars.contains("module")
+                        && js_scope_starts(
+                            &mut js_scopes,
+                            tree.root_node(),
+                            JsScopeRead::Hoisted,
+                            "module",
+                            src,
+                        )
+                        .is_some()));
+            for (local, commonjs) in default_designations.into_values() {
+                if commonjs && commonjs_shadowed {
+                    default_exports.push(serde_json::Value::Null);
+                    continue;
+                }
+                let Some(local) = local else {
+                    default_exports.push(serde_json::Value::Null);
+                    continue;
+                };
+                if let Some(bindings) = import_bindings.get(&local) {
+                    match bindings.as_slice() {
+                        [(original, Some(module))]
+                            if !module_bindings.contains_key(&local)
+                                && !original.is_empty()
+                                && original != "*" =>
+                        {
+                            reexports.routes.push(serde_json::json!({
+                                "exported": "default", "imported": original, "module": module,
+                            }));
+                        }
+                        _ => default_exports.push(serde_json::Value::Null),
+                    }
+                } else {
+                    default_exports.push(serde_json::Value::String(local));
+                }
+            }
+            if !default_exports.is_empty() {
+                file_node
+                    .metadata
+                    .insert("default_export".into(), default_exports.into());
+            }
+            if !default_imports.is_empty() {
+                file_node
+                    .metadata
+                    .insert("default_imports".into(), serde_json::json!(default_imports));
+            }
+            let JsReexports { routes, incomplete } = reexports;
             if !routes.is_empty() || incomplete {
                 if let Some(exports) = js_local_exports(tree.root_node(), src) {
                     file_node.metadata.insert(
@@ -7444,7 +7785,10 @@ impl TreeSitterExtractor {
                         Some(JsBindingTarget::Module(name)) => name,
                         _ => name,
                     };
-                    if let Some(original) = file_import_aliases.get(&name).filter(|_| binding_call)
+                    if binding_call && refused_imports.contains(&name) {
+                        format!("{LOCAL_BINDING_PREFIX}{name}")
+                    } else if let Some(original) =
+                        file_import_aliases.get(&name).filter(|_| binding_call)
                     {
                         format!("{IMPORT_ALIAS_PREFIX}{name}:{original}")
                     } else {
@@ -7470,6 +7814,15 @@ impl TreeSitterExtractor {
                     imports.insert(key.to_string(), serde_json::Value::String(module.clone()));
                     r.hints
                         .insert("imports".to_string(), serde_json::Value::Object(imports));
+                    // This compatibility hint requires an actual unshadowed plain import call,
+                    // not a named-default specifier or a local alias that joins to an import.
+                    if local_binding.is_none()
+                        && !module_bindings.contains_key(key)
+                        && plain_default_bindings.contains(key)
+                        && file_import_aliases.get(key).map(String::as_str) == Some("default")
+                    {
+                        r.hints.insert("plain_default_import".into(), true.into());
+                    }
                 }
                 if let Some(fact) = call_facts.get(&span) {
                     let mut flow = serde_json::Map::new();
@@ -10338,25 +10691,33 @@ class Panel extends React.Component {
     // ── Import-map hint tests ─────────────────────────────────────────────────
 
     #[test]
-    fn only_renamed_named_imports_contribute_aliases() {
-        for stmt in [
-            "import Default, { Actual as Card, Same as Same, Plain } from 'a';",
-            "from a import Actual as Card, Same as Same, Plain",
+    fn named_aliases_and_default_imports_retain_the_export_name() {
+        for (stmt, has_default) in [
+            (
+                "import Default, { Actual as Card, Same as Same, Plain } from 'a';",
+                true,
+            ),
+            ("from a import Actual as Card, Same as Same, Plain", false),
         ] {
             let (modules, aliases) = extract_name_module_pairs(stmt, "a");
             assert_eq!(modules.get("Card").map(String::as_str), Some("a"));
             assert_eq!(modules.get("Same").map(String::as_str), Some("a"));
             assert_eq!(modules.get("Plain").map(String::as_str), Some("a"));
-            assert_eq!(
-                aliases,
-                HashMap::from([("Card".to_string(), "Actual".to_string())])
-            );
+            let mut expected = HashMap::from([("Card".to_string(), "Actual".to_string())]);
+            if has_default {
+                expected.insert("Default".to_string(), "default".to_string());
+            }
+            assert_eq!(aliases, expected);
         }
-        for stmt in ["import Default from 'a';", "import * as NS from 'a';"] {
-            let (modules, aliases) = extract_name_module_pairs(stmt, "a");
-            assert_eq!(modules.len(), 1);
-            assert!(aliases.is_empty(), "{stmt}");
-        }
+        let (modules, aliases) = extract_name_module_pairs("import Default from 'a';", "a");
+        assert_eq!(modules.len(), 1);
+        assert_eq!(
+            aliases,
+            HashMap::from([("Default".into(), "default".into())])
+        );
+        let (modules, aliases) = extract_name_module_pairs("import * as NS from 'a';", "a");
+        assert_eq!(modules.len(), 1);
+        assert!(aliases.is_empty());
     }
 
     /// Aliases carry both names without exposing either to the name-only resolvers (#486).
@@ -10571,7 +10932,7 @@ function main() { helper(); format("x"); React(); React.render(); unknown(); }
         for (name, key, module) in [
             ("helper", "helper", "./utils"),
             ("import-alias:format:fmt", "format", "./utils"),
-            ("React", "React", "react"),
+            ("import-alias:React:default", "React", "react"),
         ] {
             let r = ex.refs.iter().find(|r| r.raw_name == name).unwrap();
             let imports = r.hints["imports"].as_object().unwrap();
@@ -10581,7 +10942,7 @@ function main() { helper(); format("x"); React(); React.render(); unknown(); }
         for r in ex.refs.iter().filter(|r| r.kind == EdgeKind::Calls) {
             if !matches!(
                 r.raw_name.as_str(),
-                "helper" | "import-alias:format:fmt" | "React"
+                "helper" | "import-alias:format:fmt" | "import-alias:React:default"
             ) {
                 assert!(!r.hints.contains_key("imports"), "{r:?}");
             }

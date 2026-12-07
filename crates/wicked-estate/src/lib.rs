@@ -1141,18 +1141,18 @@ fn recover_backfill_import_context(
             let Some(matches) = recorded.get(&site(r)) else {
                 return true;
             };
-            index.get(&r.from).is_some_and(|node| {
-                conventions
-                    .for_language(&node.language.0)
-                    .is_some_and(|conv| {
-                        matches
-                            .iter()
-                            .any(|scope| explicit_module(scope, local_name(r), conv).is_some())
-                    })
+            // An old default can use a bare or extensionless module too. Any recorded
+            // local import association needs the fresh binding kind before name backfill.
+            matches.iter().any(|scope| {
+                scope
+                    .as_ref()
+                    .and_then(|imports| imports.get(local_name(r)))
+                    .is_some()
             })
         });
         // One parse at most per candidate file. Only its import association is used; owner IDs,
         // local-binding identities and value-flow facts from the auxiliary parse are discarded.
+        let mut fresh_default_sites = HashSet::new();
         let parsed = if needs_source {
             let ext = Path::new(&file)
                 .extension()
@@ -1160,8 +1160,25 @@ fn recover_backfill_import_context(
                 .unwrap_or("")
                 .to_ascii_lowercase();
             store.file_content(&file)?.and_then(|text| {
-                base_extraction(&file, &ext, &text, ext_map)
-                    .map(|extraction| scopes(extraction.refs, &file))
+                base_extraction(&file, &ext, &text, ext_map).map(|extraction| {
+                    for r in &extraction.refs {
+                        if r.kind == EdgeKind::Calls
+                            && r.location.file == file
+                            && r.raw_name
+                                .strip_prefix(IMPORT_ALIAS_PREFIX)
+                                .and_then(|alias| alias.split_once(':'))
+                                .is_some_and(|(_, exported)| exported == "default")
+                        {
+                            fresh_default_sites.insert((
+                                local_name(r).to_string(),
+                                r.location.span.start_line,
+                                r.location.span.start_byte,
+                                r.location.span.end_byte,
+                            ));
+                        }
+                    }
+                    scopes(extraction.refs, &file)
+                })
             })
         } else {
             None
@@ -1176,6 +1193,14 @@ fn recover_backfill_import_context(
                 continue;
             };
             let key = site(r);
+            if !plain_name(r).starts_with(IMPORT_ALIAS_PREFIX) && fresh_default_sites.contains(&key)
+            {
+                // An older writer parked this call under its local name. The new extractor
+                // knows it is a default import, but changing raw_name here would lose the
+                // stored row identity. Keep that exact row parked until re-extraction.
+                deferred.insert(position);
+                continue;
+            }
             let recorded_match = recorded.get(&key).map(Vec::as_slice);
             let parsed_match = parsed.as_ref().and_then(|m| m.get(&key)).map(Vec::as_slice);
             let mut clear_stale_import = false;
@@ -1262,6 +1287,188 @@ fn recover_backfill_import_context(
         }
     }
     Ok(still_parked)
+}
+
+/// Refresh default-import consumers and forwarding barrels using persisted dependency facts.
+/// The two inventories preserve both a deleted/previous priority choice and its replacement.
+/// Only forwarding dependencies propagate; an ordinary caller's body edit stays one hop.
+fn default_dependency_importers(
+    store: &dyn GraphRead,
+    current: &HashSet<String>,
+    changed: &HashSet<String>,
+    deleted: &[String],
+    scope: Option<&str>,
+) -> Result<HashSet<String>> {
+    type Reverse = HashMap<String, HashSet<String>>;
+    let mut old_index = InMemoryIndex {
+        by_name: HashMap::new(),
+        by_id: HashMap::new(),
+        families: HashMap::new(),
+    };
+    let mut current_index = InMemoryIndex {
+        by_name: HashMap::new(),
+        by_id: HashMap::new(),
+        families: HashMap::new(),
+    };
+    let mut defaults = Vec::new();
+    let mut forwards = Vec::new();
+    let mut bare: HashMap<String, Vec<(String, bool)>> = HashMap::new();
+    let nodes = store.find_symbols(&wicked_estate_core::SymbolQuery {
+        kinds: vec![
+            NodeKind::File,
+            NodeKind::Other(wicked_estate_extract::embedded::REGION_KIND.to_string()),
+        ],
+        ..Default::default()
+    })?;
+    for node in nodes {
+        let path = &node.location.file;
+        if scope.is_some_and(|prefix| !path.starts_with(prefix)) {
+            continue;
+        }
+        if current.contains(path) {
+            // Embedded regions retain their own language and dependency facts; their host is
+            // refreshed, while export designations remain separate from the host's bindings.
+            for (key, forwarding) in [("default_imports", false), ("js_reexports", true)] {
+                let Some(values) = node.metadata.get(key).and_then(|v| v.as_array()) else {
+                    continue;
+                };
+                for value in values {
+                    let Some(module) = (if forwarding {
+                        value.get("module")
+                    } else {
+                        Some(value)
+                    })
+                    .and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let module = match module {
+                        "." => "./",
+                        ".." => "../",
+                        module => module,
+                    };
+                    if module.starts_with("./") || module.starts_with("../") {
+                        let r = wicked_estate_core::UnresolvedRef::new(
+                            node.symbol.clone(),
+                            module,
+                            EdgeKind::Imports,
+                            node.location.clone(),
+                        );
+                        if forwarding {
+                            forwards.push(r);
+                        } else {
+                            defaults.push(r);
+                        }
+                    } else {
+                        bare.entry(module.to_string())
+                            .or_default()
+                            .push((path.clone(), forwarding));
+                    }
+                }
+            }
+            current_index
+                .by_id
+                .insert(node.symbol.clone(), node.clone());
+        }
+        old_index.by_id.insert(node.symbol.clone(), node);
+    }
+    if defaults.is_empty() && forwards.is_empty() && bare.is_empty() {
+        return Ok(HashSet::new());
+    }
+    // New readable files contribute only a path. Existing File records retain the actual
+    // language used by RelativeImportResolver to choose the importer's conventions.
+    for path in current {
+        let symbol = Symbol::file(path.clone()).id();
+        current_index
+            .by_id
+            .entry(symbol.clone())
+            .or_insert_with(|| {
+                Node::new(
+                    symbol,
+                    NodeKind::File,
+                    path.clone(),
+                    wicked_estate_core::Language::new("synthetic"),
+                    Location::new(path, Span::ZERO),
+                )
+            });
+    }
+    let mut reverse_defaults = Reverse::new();
+    let mut reverse_forwards = Reverse::new();
+    let resolver = wicked_estate_resolve::relative_import::RelativeImportResolver::new(scope);
+    for index in [&old_index, &current_index] {
+        for (refs, reverse) in [
+            (&defaults, &mut reverse_defaults),
+            (&forwards, &mut reverse_forwards),
+        ] {
+            if refs.is_empty() {
+                continue;
+            }
+            for edge in resolver.resolve(refs, index)? {
+                if let (Some(owner), Some(target)) =
+                    (index.get(&edge.source), index.get(&edge.target))
+                {
+                    reverse
+                        .entry(target.location.file)
+                        .or_default()
+                        .insert(owner.location.file);
+                }
+            }
+        }
+    }
+    let paths: HashSet<&str> = old_index
+        .nodes()
+        .chain(current_index.nodes())
+        .filter(|n| n.kind == NodeKind::File)
+        .map(|n| n.location.file.as_str())
+        .collect();
+    // Group repeated bare imports before matching. A missing package is scanned once per
+    // unique module, not once per call, importing file, or changed-path pair.
+    for (module, owners) in bare {
+        for path in &paths {
+            if !wicked_estate_resolve::file_matches_module(path, "", &module) {
+                continue;
+            }
+            for (owner, forwarding) in &owners {
+                let reverse = if *forwarding {
+                    &mut reverse_forwards
+                } else {
+                    &mut reverse_defaults
+                };
+                reverse
+                    .entry((*path).to_string())
+                    .or_default()
+                    .insert(owner.clone());
+            }
+        }
+    }
+    let mut pending: std::collections::VecDeque<_> = changed
+        .iter()
+        .chain(deleted.iter())
+        .filter(|path| reverse_defaults.contains_key(*path) || reverse_forwards.contains_key(*path))
+        .map(|path| (path.clone(), 0usize))
+        .collect();
+    let mut seen = HashSet::new();
+    let mut refresh = HashSet::new();
+    while let Some((path, depth)) = pending.pop_front() {
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        if depth > 32 || seen.len() > 4096 {
+            // A partial invalidation is incorrect. The finite readable inventory is the
+            // conservative fallback when a forwarding chain exceeds the traversal bound.
+            return Ok(current.clone());
+        }
+        if let Some(owners) = reverse_defaults.get(&path) {
+            refresh.extend(owners.iter().cloned());
+        }
+        if let Some(owners) = reverse_forwards.get(&path) {
+            for owner in owners {
+                refresh.insert(owner.clone());
+                pending.push_back((owner.clone(), depth + 1));
+            }
+        }
+    }
+    refresh.retain(|path| current.contains(path));
+    Ok(refresh)
 }
 
 fn call_value_ref_hints_from_files(
@@ -3000,6 +3207,18 @@ fn index_path_inner(
             changed_seed.insert(rel.clone());
         }
         stored_digest_by_rel.insert(rel.clone(), stored);
+    }
+    // The default designation is not a declaration signature. Its direct callers and
+    // forwarding barrels need refresh even when every declaration stays byte-identical.
+    if !force_full && (!changed_seed.is_empty() || !deleted.is_empty()) {
+        forced_importers.extend(default_dependency_importers(
+            store,
+            &work_by_rel.keys().cloned().collect(),
+            &changed_seed,
+            &deleted,
+            scope.as_deref(),
+        )?);
+        changed_seed.extend(forced_importers.iter().cloned());
     }
     // A newly unreadable member is still part of its family even though it has no FileWork.
     let missing_work: HashSet<String> = current_rel_paths
@@ -5915,6 +6134,81 @@ mod tests {
         SupportOwnerState, SupportReplacement, SymbolId, UnresolvedRef, ValidationClaim,
     };
     use wicked_estate_store::{GraphStoreMutExt, MemStore};
+
+    #[test]
+    fn default_dependency_depth_limit_refreshes_the_complete_inventory_717() {
+        let extractor = wicked_estate_extract::TreeSitterExtractor::for_language("javascript")
+            .expect("built-in JavaScript");
+        let mut store = MemStore::new();
+        let mut current = HashSet::new();
+        for i in 0..36 {
+            let path = format!("route{i}.mjs");
+            let text = if i == 35 {
+                "export default function actual() {}".to_string()
+            } else {
+                format!("export {{ default }} from './route{}.mjs';", i + 1)
+            };
+            let extraction = extractor
+                .extract(&wicked_estate_core::SourceFile {
+                    path: path.clone(),
+                    language: Language::new("javascript"),
+                    text,
+                })
+                .unwrap();
+            GraphWrite::upsert_nodes(&mut store, &extraction.nodes).unwrap();
+            current.insert(path);
+        }
+        // The conservative result must include this unrelated readable file as well: a
+        // partially walked default graph cannot justify a narrower refresh at the bound.
+        current.insert("unrelated.js".to_string());
+        let refresh = default_dependency_importers(
+            &store,
+            &current,
+            &HashSet::from(["route35.mjs".to_string()]),
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(refresh, current);
+    }
+
+    #[test]
+    fn default_dependency_refresh_does_not_cascade_through_ordinary_callers_717() {
+        let extractor = wicked_estate_extract::TreeSitterExtractor::for_language("javascript")
+            .expect("built-in JavaScript");
+        let mut store = MemStore::new();
+        let mut current = HashSet::new();
+        for (path, text) in [
+            ("leaf.mjs", "export default function leaf() {}"),
+            (
+                "middle.mjs",
+                "import leaf from './leaf.mjs'; export default function middle() { leaf(); }",
+            ),
+            (
+                "outer.mjs",
+                "import middle from './middle.mjs'; export function outer() { middle(); }",
+            ),
+        ] {
+            let extraction = extractor
+                .extract(&wicked_estate_core::SourceFile {
+                    path: path.to_string(),
+                    language: Language::new("javascript"),
+                    text: text.to_string(),
+                })
+                .unwrap();
+            GraphWrite::upsert_nodes(&mut store, &extraction.nodes).unwrap();
+            current.insert(path.to_string());
+        }
+        let refresh = default_dependency_importers(
+            &store,
+            &current,
+            &HashSet::from(["leaf.mjs".to_string()]),
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(refresh, HashSet::from(["middle.mjs".to_string()]));
+    }
 
     // A downstream store compiled against the pre-#438 write surface.
     // The second field simulates a backend whose read surface has no recorded call refs.

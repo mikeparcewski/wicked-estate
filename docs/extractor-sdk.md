@@ -82,8 +82,22 @@ extractor is generic — it does not know about individual languages; it reads t
 | `@call.method` | Method-call name → `EdgeKind::Calls`. |
 | `@import` | Import statement node (raw text used if no `.source`). |
 | `@import.source` | The path string inside an import → used as the module name. |
+| `@module.binding` | A top-level declaration-name position. The canonical emitted definition for that binding receives `module_binding: true`; overlapping variable/callable captures do not create two eligible targets. |
+| `@binding.import.grammar` | Declares grammar-owned import associations; built-in queries bypass the legacy statement-text association writer. |
+| `@binding.import.statement`, `.specifier`, `.source`, `.default`, `.namespace`, `.local`, `.original` | Join the module and local/exported binding from one query match. Statement/specifier type-only tokens and malformed associations are refused. |
+| `@export.default.anchor`, `.local`, `.value`, `.type`, `.commonjs` | Preserve each default designation, its supported local identifier or unknown value, and type-only/CommonJS status. Local identifiers enter File `default_export`; imported identifiers become explicit `js_reexports` routes. |
 | `@code_extends.def` + `@code_extends.target` | Heritage → `EdgeKind::Extends`. |
 | `@code_implements.def` + `@code_implements.target` | Interface impl → `EdgeKind::Implements`. |
+
+Default facts are evidence, not a name-search hint. `default_export` preserves designation
+multiplicity: a supported local is a string and an unsupported designation is `null`. The
+resolver requires exactly one valid local or explicit default-forwarding designation, and a
+local target must carry the positive canonical `module_binding` marker. Do not deduplicate
+conflicting default declarations or omit unknown ones. `default_imports` holds module strings
+for incremental invalidation; embedded extraction moves dependency strings onto the owning
+region marker, without copying File export identities. These fields contain no SymbolIds.
+Old/custom query sets retain the legacy import helper, but need the new capture families to
+provide this default-export evidence; the default guarantees apply to the built-in query data.
 
 **`<kind>` values** the extractor recognises (becomes `NodeKind`): `function`, `method`,
 `class`, `struct`, `enum`, `trait`, `interface`, `module`, `namespace`, `constructor`,
@@ -357,3 +371,17 @@ for edges) makes the result idempotent across re-runs.
 - `docs/language-coverage-matrix.md` — auto-generated matrix
 - the design notes — rules-as-data rationale
 - `docs/plan/WAVE-PLAN.md` W2.1, W6.1, W6.3 — language fan-out + extractor SDK tasks
+
+### Plain-default compatibility evidence
+
+The optional boolean `UnresolvedRef.hints.plain_default_import` distinguishes a proven plain
+default import binding from a named-default specifier after both use the same default-alias
+encoding. Built-in grammar captures emit only `true`, only for a valid unshadowed direct binding
+call. Named-default specifiers, type-only/duplicate bindings, local aliases and member calls do
+not receive it. Generic reference serialization retains the boolean; it is not a symbol ID or
+a new store column. Older/custom queries and parked references without this syntax evidence
+must not infer it from the alias string. Fresh extraction supplies it when applicable.
+
+The resolver uses the flag only for the initial-hop opaque-default compatibility described in
+ENGINE-CONTRACT.md. It does not alter ordinary named imports or authorize fallback through
+default-forwarding paths. The shared complete-designation validation remains mandatory.

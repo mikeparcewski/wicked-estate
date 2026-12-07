@@ -9,6 +9,14 @@
   body: (statement_block) @code_function.body
 ) @code_function.def
 
+; Generator declarations own callable identities and their return barrier.
+(generator_function_declaration
+  name: (identifier) @code_function.name
+  parameters: (formal_parameters) @code_function.params
+  body: (statement_block) @code_function.body
+) @code_function.def
+(generator_function_declaration body: (statement_block) @flow.barrier.owned)
+
 ; Arrow functions assigned to variables
 (variable_declarator
   name: (identifier) @code_function.name
@@ -110,7 +118,88 @@
 
 (import_statement
   source: (string) @import.source
-) @import
+) @import @binding.import.grammar
+
+; Grammar-owned module bindings (#717): names/positions, never member visibility guesses.
+; A declaration has one canonical emitted node even if callable/type and variable queries overlap.
+(program (function_declaration name: (identifier) @module.binding))
+(program (generator_function_declaration name: (identifier) @module.binding))
+(program (class_declaration name: (identifier) @module.binding))
+(program (lexical_declaration (variable_declarator name: (identifier) @module.binding)))
+(program (variable_declaration (variable_declarator name: (identifier) @module.binding)))
+(program (export_statement declaration: (function_declaration name: (identifier) @module.binding)))
+(program (export_statement declaration: (generator_function_declaration name: (identifier) @module.binding)))
+(program (export_statement declaration: (class_declaration name: (identifier) @module.binding)))
+(program (export_statement declaration: (lexical_declaration (variable_declarator name: (identifier) @module.binding))))
+(program (export_statement declaration: (variable_declaration (variable_declarator name: (identifier) @module.binding))))
+
+; Import grammar captures survive comments, newlines, `$` and mixed namespace/named clauses.
+(program
+  (import_statement
+    (import_clause (identifier) @binding.import.default)
+    source: (string) @binding.import.source) @binding.import.statement)
+(program
+  (import_statement
+    (import_clause (namespace_import (identifier) @binding.import.namespace))
+    source: (string) @binding.import.source) @binding.import.statement)
+(program
+  (import_statement
+    (import_clause (named_imports
+      (import_specifier
+        name: (_) @binding.import.original
+        alias: (identifier) @binding.import.local) @binding.import.specifier))
+    source: (string) @binding.import.source) @binding.import.statement)
+(program
+  (import_statement
+    (import_clause (named_imports
+      (import_specifier !alias
+        name: (identifier) @binding.import.local) @binding.import.specifier))
+    source: (string) @binding.import.source) @binding.import.statement)
+
+; Preserve EVERY runtime default designation; unsupported values remain null refusal evidence.
+(program (export_statement "default") @export.default.anchor)
+(program
+  (export_statement "default"
+    declaration: (function_declaration name: (identifier) @export.default.local)) @export.default.anchor)
+(program
+  (export_statement "default"
+    declaration: (generator_function_declaration name: (identifier) @export.default.local)) @export.default.anchor)
+(program
+  (export_statement "default"
+    declaration: (class_declaration name: (identifier) @export.default.local)) @export.default.anchor)
+(program
+  (export_statement "default" value: (_) @export.default.value) @export.default.anchor)
+(program
+  (export_statement !source
+    (export_clause
+      (export_specifier
+        name: (_) @export.default.local
+        alias: [(identifier) (string)] @_default_export_name
+        (#any-of? @_default_export_name "default" "\"default\"" "'default'")) @export.default.anchor)))
+
+; Bounded CommonJS support: only a direct top-level assignment can prove a local default.
+; Every competing write is still counted, including conditional/nested/augmented writes.
+(assignment_expression
+  left: (member_expression object: (identifier) @_cjs_module
+    property: (property_identifier) @_cjs_exports)
+  (#eq? @_cjs_module "module") (#eq? @_cjs_exports "exports")) @export.default.commonjs
+(program (expression_statement
+  (assignment_expression
+    left: (member_expression object: (identifier) @_cjs_module
+      property: (property_identifier) @_cjs_exports)
+    right: (_) @export.default.value
+    (#eq? @_cjs_module "module") (#eq? @_cjs_exports "exports")) @export.default.commonjs))
+(augmented_assignment_expression
+  left: (member_expression object: (identifier) @_cjs_module
+    property: (property_identifier) @_cjs_exports)
+  (#eq? @_cjs_module "module") (#eq? @_cjs_exports "exports")) @export.default.commonjs
+; Computed writes to `module` cannot prove the static property and therefore only block.
+(assignment_expression
+  left: (subscript_expression object: (identifier) @_cjs_module)
+  (#eq? @_cjs_module "module")) @export.default.commonjs
+(augmented_assignment_expression
+  left: (subscript_expression object: (identifier) @_cjs_module)
+  (#eq? @_cjs_module "module")) @export.default.commonjs
 
 ; Re-exports with a source are imports too: `export * from './y'`, `export { a } from './y'`.
 (export_statement
@@ -206,8 +295,7 @@
 ; the enclosing method's; `.owned` marks a body that is its own definition's body.
 (arrow_function body: (statement_block) @flow.barrier)
 (function_expression body: (statement_block) @flow.barrier)
-; Generators are callables too, and no definition pattern captures them: their returns are the
-; generator's, never the enclosing definition's.
+; Anonymous generators are separate return scopes; named declarations own their returns.
 (generator_function body: (statement_block) @flow.barrier)
 (generator_function_declaration body: (statement_block) @flow.barrier)
 

@@ -186,7 +186,7 @@ the production resolver slice — guarded against drift by
 | `Lsp` (`lsp.rs`) | `Lsp` | 1.0 | no production path | client library by design (locked: on-demand only, never bulk); no `Resolver` impl, no edge emission; consumer = W3.6 follow-up |
 | `ast-synth-method` | `Heuristic` | 0.5 | retired 2026-08-28 | emit set ⊂ `scoped-name-resolver`; never in any production slice (ADR-007 superseding note) |
 
-JavaScript-family re-export calls use the actual File node's `js_reexports` evidence from
+Ordinary named-root JavaScript-family re-export calls use the actual File node's `js_reexports` evidence from
 `export { f } from './impl.mjs'` and `export * from './impl.mjs'`. Each hop uses the exporting
 file's language conventions and repository root guard. Named routes take precedence over
 wildcards, wildcard routes never forward `default`, and all final targets must form one
@@ -218,8 +218,59 @@ confidence, without
 `InfraResolver`). This preserves released behavior, including its known wrong targets for names
 a barrel does not export, cyclic barrels and renamed re-exports whose aliases name unrelated
 definitions (Known limit W5). Missing or root-escaping files never take this fallback.
-This is not a complete ECMAScript export table: default imports can still bind a colliding
-named export ([#717](https://github.com/mikeparcewski/wicked-estate/issues/717)).
+Default imports preserve the requested export name as `import-alias:<local>:default` (#717).
+The File node's `default_export` array records local default designations. Only a canonical
+module binding carrying `module_binding: true` can satisfy one: class/object/namespace members
+and nested bindings cannot substitute for a module binding, and multiple captures of one
+arrow binding do not manufacture ambiguity. The resolver strictly validates the complete
+local designation and explicit default-forwarding evidence before lookup. Missing, malformed,
+unsupported or conflicting evidence stays unresolved without guessing from the importer's
+local spelling. Type-only exports do not designate runtime values.
+A sequence default designates its final element only when that element itself is a plain
+identifier. Transparent outer wrappers are bounded to 64 steps; other values retain opaque
+designation evidence. This is a value rule, not a change to assignment-target parsing.
+
+One compatibility exception preserves #720's existing opaque-default behavior. A fresh Calls
+reference carries `hints.plain_default_import: true` only when the query proves an unshadowed,
+direct call through a valid plain `import f from` binding. At the initial default hop only,
+that flag, exactly one null `default_export`, an explicit `{default, "*"}` local-export record,
+and complete non-conflicting re-export metadata permit the same-named canonical local to bind.
+This retains a known W5 heuristic; it does not prove that the opaque expression's value is that
+local. The full designation validator still rejects malformed, multiple and incomplete evidence.
+Named-default specifiers (`import { default as f }`) and default-forwarding hops do not receive
+this exception. Missing syntax evidence never becomes true merely from an encoded alias.
+
+
+An explicit default request can follow `js_reexports` routes, including renamed routes and an
+imported binding forwarded as a default. A hop requesting `default` uses the explicit designation
+without treating it as a named export. After a forward changes the requested name, the named-route
+and local-export shadowing rules apply, but a default-only local or opaque `{default, "*"}` entry
+is not evidence of that named export. Canonical module-binding checks remain in force throughout
+the default-origin walk. The same rooted file selection, family checks and bounded traversal
+apply at every hop. Ordinary named-root lookup retains the compatibility behavior above: a
+default-local or opaque-default record can still make a same-named local shadow a named or wildcard
+route (Known limit W5). That named-import behavior is preserved, not corrected by #717. Relative defaults use configured extensionless and directory-index probes; `.` and
+`..` are directory requests. Bare modules retain heuristic file matching, restricted to the
+current repository scope, with converging targets deduplicated. This is not a complete
+ECMAScript or package export table.
+
+The File node's `default_imports` array lists modules used by default bindings. Embedded regions
+retain their own dependency list on their region marker; their export designations are never
+merged into a host's File node. When a module appears, disappears or changes, the indexer
+resolves persisted dependencies against both the old and current File inventories. It follows
+forwarding dependencies backwards and refreshes their default consumers, including an unchanged
+embedded host. This handles a parked call and a designation-only change without depending on a
+changed declaration signature. The walk is bounded at 32 hops and 4096 visited paths; exceeding
+that bound refreshes the finite readable inventory instead of keeping a partial stale graph.
+Only File and embedded-region records are fetched, and repeated bare-module matching is grouped
+by module for the pass.
+
+These fields contain names, module paths and booleans, not symbol IDs; identity rewriting leaves
+them unchanged. Older rows acquire them through the release-version re-extraction gate. After
+replacing a same-version development binary, run `index --force` once. If backfill discovers an
+older plain-name parked call that fresh source identifies as a default alias, it preserves that
+exact parked row until re-extraction instead of binding a same-named decoy. An already-resolved
+old edge likewise needs re-extraction; a same-version binary replacement alone is not a migration.
 
 Changing a recorded barrel can redirect a call without changing the old callee's symbol.
 Before removing old output, the indexer follows its reverse Imports links through recorded

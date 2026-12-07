@@ -79,6 +79,12 @@ macro_rules! delegate_write {
 }
 
 impl GraphRead for ObservedSqlite {
+    fn find_symbols(&self, query: &SymbolQuery) -> Result<Vec<Node>> {
+        let operation = format!("find_symbols({:?})", query.kinds);
+        self.record(&operation);
+        self.read_result(operation, GraphRead::find_symbols(&self.inner, query))
+    }
+
     fn get_node(&self, id: &SymbolId) -> Result<Option<Node>> {
         let operation = format!("get_node({})", id.as_str());
         self.record(&operation);
@@ -92,7 +98,6 @@ impl GraphRead for ObservedSqlite {
     }
     delegate_read! { GraphRead;
         fn capabilities(&self) -> StoreCapabilities;
-        fn find_symbols(&self, query: &SymbolQuery) -> Result<Vec<Node>>;
         fn count_symbols(&self, query: &SymbolQuery) -> Result<usize>;
         fn find_structural_symbols(&self, query: &SymbolQuery) -> Result<Vec<Node>>;
         fn find_symbols_by_name_prefix(&self, prefix: &str, limit: Option<usize>) -> Result<Vec<Node>>;
@@ -316,8 +321,8 @@ impl Fixture {
     }
 
     fn change_barrel(&self) {
-        // No file addition/deletion, pending semantics or codegraph mode: no earlier reverse
-        // import discovery or restore read can consume the fault before the new preflight.
+        // No file addition/deletion, pending semantics or codegraph mode. The default
+        // dependency inventory reads File payloads before the reverse-barrel preflight.
         std::fs::write(self.root.path().join("barrel.mjs"), RIGHT_BARREL).unwrap();
     }
 
@@ -393,17 +398,22 @@ fn exercise(fault: Fault) {
         .failure
         .borrow()
         .clone()
-        .expect("the intended get_node/neighbors read returns the SQLite error");
+        .expect("the first invalidation read returns the SQLite error");
+    let inventory = format!(
+        "find_symbols({:?})",
+        [
+            NodeKind::File,
+            NodeKind::Other(wicked_estate_extract::embedded::REGION_KIND.to_string()),
+        ]
+    );
     let barrel = format!("get_node({})", Symbol::file("barrel.mjs").id().as_str());
     let reverse = format!(
         "neighbors({}, Dependents)",
         Symbol::file("barrel.mjs").id().as_str()
     );
-    let importer = format!("get_node({})", Symbol::file("main.mjs").id().as_str());
     let expected = match fault {
-        Fault::BarrelFile => vec![barrel],
-        Fault::ReverseImports => vec![barrel, reverse],
-        Fault::ImporterFile => vec![barrel, reverse, importer],
+        Fault::BarrelFile | Fault::ImporterFile => vec![inventory],
+        Fault::ReverseImports => vec![inventory, barrel, reverse],
     };
     assert_eq!(failure.operation, *expected.last().unwrap());
     assert_eq!(
@@ -414,7 +424,11 @@ fn exercise(fault: Fault) {
     let observed = fixture.store.calls.borrow().clone();
     let relevant: Vec<_> = observed
         .iter()
-        .filter(|call| call.starts_with("get_node(") || call.starts_with("neighbors("))
+        .filter(|call| {
+            call.starts_with("find_symbols(")
+                || call.starts_with("get_node(")
+                || call.starts_with("neighbors(")
+        })
         .cloned()
         .collect();
     assert_eq!(

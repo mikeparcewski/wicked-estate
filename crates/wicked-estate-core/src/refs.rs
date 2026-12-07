@@ -65,11 +65,12 @@ pub mod cobol_ref {
 /// back-fill never re-binds a local by its bare name.
 pub const LOCAL_BINDING_PREFIX: &str = "local-binding:";
 
-/// `raw_name` prefix of a call through a named import alias (wicked-estate#486):
+/// `raw_name` prefix of a call through an import alias (wicked-estate#486):
 /// `import-alias:<local>:<original>`. Name-only resolvers must skip it. The import-map resolver
 /// uses the local name's module hint and searches that module for the original name, falling
-/// back to the local name for an export-side alias. Parked refs keep this encoding but lose
-/// their hints, so back-fill cannot bind either name to an unrelated global.
+/// back to the local name for a legacy export-side alias. A default import uses original
+/// `default` (#717) and never falls back to the local spelling. Parked refs keep this encoding
+/// but lose their hints, so back-fill cannot bind either name to an unrelated global.
 pub const IMPORT_ALIAS_PREFIX: &str = "import-alias:";
 
 /// `raw_name` prefix of a ref in a file whose resolution codegraph owns (the codegraph import):
