@@ -855,6 +855,10 @@ impl ImportFiles {
             std::collections::VecDeque::from([(target.to_string(), name.to_string(), 0)]);
         let mut visited = std::collections::HashSet::new();
         let mut found = std::collections::BTreeMap::new();
+        // (#720) Local definitions of a module whose routes do not name them and whose local
+        // export names are not recorded (an older store, or a form the extractor cannot read).
+        // Beside a wildcard route, one wins only if the module exports it, which is unknown.
+        let mut shadowing = std::collections::BTreeMap::new();
         while let Some((file, name, depth)) = pending.pop_front() {
             if !visited.insert((file.clone(), name.clone())) {
                 continue;
@@ -864,7 +868,7 @@ impl ImportFiles {
             if depth > MAX_DEPTH || visited.len() > MAX_STATES {
                 return Vec::new();
             }
-            let local: Vec<_> = index
+            let mut local: Vec<_> = index
                 .by_name(&name)
                 .into_iter()
                 .filter(|n| {
@@ -875,28 +879,91 @@ impl ImportFiles {
                         && relative_import::normalise_seps(&n.location.file) == file
                 })
                 .collect();
+            let owner = self.files.get(&file);
+            let incomplete = owner
+                .and_then(|o| o.metadata.get("js_reexports_incomplete"))
+                .and_then(|v| v.as_bool())
+                == Some(true);
+            let routes = owner
+                .and_then(|o| o.metadata.get("js_reexports"))
+                .and_then(|v| v.as_array());
+            // (#720) A module that re-exports names binds them through its routes, not through a
+            // same-named definition of its own, and a class member is never a module binding.
+            if routes.is_some() || incomplete {
+                local.retain(|n| n.kind != NodeKind::Method);
+            }
+            let exports = owner
+                .and_then(|o| o.metadata.get("js_local_exports"))
+                .and_then(|v| v.as_array());
+            // A default export of the local `N` counts as an own export of `N`: a default import
+            // of the module looks it up by that name. It is a separate export from a named route
+            // for `N`, so that route does not displace it.
+            let default_local = exports.is_some_and(|exports| {
+                exports.iter().any(|e| {
+                    e["exported"].as_str() == Some("default")
+                        && e["local"].as_str() == Some(name.as_str())
+                })
+            });
+            // A default export the extractor could not read as a plain identifier (`(f)`,
+            // `(0, f)`, `f as any`) may be this local.
+            let opaque_default = !local.is_empty()
+                && exports.is_some_and(|exports| {
+                    exports.iter().any(|e| {
+                        e["exported"].as_str() == Some("default")
+                            && e["local"].as_str() == Some("*")
+                    })
+                });
+            if opaque_default {
+                // The local stays bound, as it was before #720.
+            } else if !default_local
+                && routes.is_some_and(|routes| {
+                    routes
+                        .iter()
+                        .any(|route| route["exported"].as_str() == Some(name.as_str()))
+                })
+            {
+                // `export { f } from` beside an exported local `f` is a duplicate export, so a
+                // local `f` here is never the module's `f`.
+                local.clear();
+            } else if let Some(exports) = exports {
+                let own: Vec<_> = exports
+                    .iter()
+                    .filter(|e| {
+                        e["exported"].as_str() == Some(name.as_str())
+                            || (e["exported"].as_str() == Some("default")
+                                && e["local"].as_str() == Some(name.as_str()))
+                    })
+                    .collect();
+                if own.is_empty() {
+                    // An unexported local gives way to the routes.
+                    local.clear();
+                } else if local.is_empty()
+                    || own
+                        .iter()
+                        .any(|e| e["local"].as_str() != Some(name.as_str()))
+                {
+                    // The module's own export of `N` shadows every wildcard, but it is a renamed
+                    // local, an imported binding or a value with no callable definition here,
+                    // which exact traversal does not model.
+                    return Vec::new();
+                }
+                // Otherwise the exported local binds and shadows any wildcard.
+            } else if routes.is_some() && !incomplete {
+                shadowing.extend(local.drain(..).map(|n| (n.symbol.clone(), n)));
+            }
             if !local.is_empty() {
                 for node in local {
                     found.insert(node.symbol.clone(), node);
                 }
                 continue;
             }
-            let Some(owner) = self.files.get(&file) else {
+            let Some(owner) = owner else {
                 continue;
             };
-            if owner
-                .metadata
-                .get("js_reexports_incomplete")
-                .and_then(|v| v.as_bool())
-                == Some(true)
-            {
+            if incomplete {
                 return Vec::new();
             }
-            let Some(routes) = owner
-                .metadata
-                .get("js_reexports")
-                .and_then(|v| v.as_array())
-            else {
+            let Some(routes) = routes else {
                 continue;
             };
             let Some(conv) = conventions.for_language(owner.language.as_str()) else {
@@ -950,6 +1017,16 @@ impl ImportFiles {
                     return Vec::new();
                 }
             }
+        }
+        // (#720) An unexported local loses to `export *`, an exported one wins, and the index
+        // cannot tell them apart: with both a local and a routed target, the caller falls back to
+        // the name tiers (#715). A local with no routed rival is the only binding there is.
+        if !shadowing.is_empty() {
+            return if found.is_empty() {
+                shadowing.into_values().collect()
+            } else {
+                Vec::new()
+            };
         }
         found.into_values().collect()
     }
@@ -1033,10 +1110,20 @@ fn normalise_relative_path(path: &str) -> String {
 ///    restricted to Function/Method/Constructor targets.
 /// 3. Remove self-candidates.
 /// 4. Recognized explicit relative extensions select the first existing full path from the
-///    importer's configured extension order. Follow the selected file's parsed named or
-///    wildcard re-exports through exact rooted paths (32 hops/256 states maximum), and require
-///    one final definition family. Other specs retain [`file_matches_module`]'s existing
-///    stem/suffix behavior.
+///    importer's configured extension order. Follow the selected file's parsed named or wildcard
+///    re-exports through exact rooted paths (32 hops/256 states maximum), and require one final
+///    definition family. A re-exporting file's own definition of `N` is never its route's stand-in
+///    (#720). Beside a named route for `N` it is not the module's `N` unless it is the module's
+///    default export (a default import looks that up by the local's name), and a class member never
+///    is. Otherwise the file's recorded `js_local_exports` decide: an exported local `N` (also one
+///    exported as `default`) binds, an unexported one gives way to the routes, and an own export of
+///    `N` that is not a local `N` here (a rename, an imported binding) refuses the exact result,
+///    since it shadows the routes but is not modeled. A default export that is not a plain
+///    identifier (`(f)`, `(0, f)`, `f as any`) may be the local `N`, so `N` stays bound. Without
+///    that record, a local beside wildcard routes counts only when they yield no target (with
+///    both, step 6 applies), and in a file whose routes cannot all be read a definition other than
+///    a class member still binds. Other specs retain [`file_matches_module`]'s existing stem/suffix
+///    behavior.
 /// 5. If one overload family matches → emit an edge per member at `ImportMap` confidence with
 ///    `metadata["via"] = "import-map"`.
 /// 6. If an explicit file exists but yields zero or multiple overload families, resolve through

@@ -3525,6 +3525,215 @@ fn js_reexport_routes(root: tree_sitter::Node, src: &[u8]) -> JsReexports {
     reexports
 }
 
+/// (#720) The runtime names a module exports from its own top-level bindings, each as
+/// `{exported, local}`: `export function f` and `export { f }` give `{f, f}`, `export { g as f }`
+/// gives `{f, g}`, `export default function f` and `export default f` give `{default, f}`, a
+/// default export whose value is any other expression (`(f)`, `(0, f)`, `f as any`) gives
+/// `{default, "*"}` because it may be a local, and an imported binding exported again has a null
+/// `local`. A resolver needs this to tell a
+/// re-exporting module's exported local (it binds) from an unexported one (the routes bind), and
+/// to see an own export that shadows a wildcard. Type-only exports are not listed. `None` when
+/// the file has a syntax error, a clause names a type (it may be elided), or a local export form
+/// cannot be read, so the resolver keeps its fallback.
+fn js_local_exports(root: tree_sitter::Node, src: &[u8]) -> Option<Vec<serde_json::Value>> {
+    if root.has_error() {
+        return None;
+    }
+    let (imported, types) = js_top_level_bindings(root, src);
+    let mut pairs: Vec<(String, Option<String>)> = Vec::new();
+    let mut root_cursor = root.walk();
+    for statement in root.named_children(&mut root_cursor) {
+        if statement.kind() != "export_statement"
+            || statement.child_by_field_name("source").is_some()
+            || js_reexport_is_type_only(statement)
+        {
+            continue;
+        }
+        // TS `export as namespace N` declares a UMD global, not a module binding.
+        let mut cursor = statement.walk();
+        if statement
+            .children(&mut cursor)
+            .any(|child| !child.is_named() && child.kind() == "namespace")
+        {
+            continue;
+        }
+        // `export default function f` / `class f` / `f` export the local `f` as `default`. A
+        // default import of the module names that local, so it stays its binding.
+        let mut cursor = statement.walk();
+        if statement
+            .children(&mut cursor)
+            .any(|child| !child.is_named() && child.kind() == "default")
+        {
+            if let Some(declaration) = statement.child_by_field_name("declaration") {
+                let mut names = Vec::new();
+                js_declared_names(declaration, src, &mut names)?;
+                pairs.extend(
+                    names
+                        .into_iter()
+                        .map(|name| ("default".to_string(), Some(name))),
+                );
+            } else if let Some(value) = statement
+                .child_by_field_name("value")
+                .filter(|value| value.kind() == "identifier")
+            {
+                let local = js_reexport_name(value, src)?;
+                let local = (!imported.contains(&local)).then_some(local);
+                pairs.push(("default".to_string(), local));
+            } else {
+                // Not a plain identifier: the default may still be a local, so the resolver keeps
+                // a same-named local bound, as it did before #720.
+                pairs.push(("default".to_string(), Some("*".to_string())));
+            }
+            continue;
+        }
+        if let Some(declaration) = statement.child_by_field_name("declaration") {
+            let mut names = Vec::new();
+            js_declared_names(declaration, src, &mut names)?;
+            pairs.extend(names.into_iter().map(|name| (name.clone(), Some(name))));
+            continue;
+        }
+        let mut cursor = statement.walk();
+        let clause = statement
+            .named_children(&mut cursor)
+            .find(|child| child.kind() == "export_clause")?;
+        let mut cursor = clause.walk();
+        for specifier in clause.named_children(&mut cursor) {
+            if specifier.kind() != "export_specifier" || js_reexport_is_type_only(specifier) {
+                continue;
+            }
+            let local = js_reexport_name(specifier.child_by_field_name("name")?, src)?;
+            let exported = match specifier.child_by_field_name("alias") {
+                Some(alias) => js_reexport_name(alias, src)?,
+                None => local.clone(),
+            };
+            // A type name may be elided from the runtime exports; whether it is depends on
+            // bindings this record does not track.
+            if types.contains(&local) {
+                return None;
+            }
+            // An imported binding exported again is not a definition of this module.
+            let local = (!imported.contains(&local)).then_some(local);
+            pairs.push((exported, local));
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    pairs.retain(|pair| seen.insert(pair.clone()));
+    Some(
+        pairs
+            .into_iter()
+            .map(|(exported, local)| serde_json::json!({ "exported": exported, "local": local }))
+            .collect(),
+    )
+}
+
+/// (#720) Names bound at the top level by runtime imports, and names that are only types there
+/// (type-only imports, interfaces and type aliases).
+fn js_top_level_bindings(
+    root: tree_sitter::Node,
+    src: &[u8],
+) -> (
+    std::collections::HashSet<String>,
+    std::collections::HashSet<String>,
+) {
+    let mut imported = std::collections::HashSet::new();
+    let mut types = std::collections::HashSet::new();
+    let text = |node: tree_sitter::Node| node.utf8_text(src).ok().map(str::to_string);
+    let mut root_cursor = root.walk();
+    for statement in root.named_children(&mut root_cursor) {
+        match statement.kind() {
+            "interface_declaration" | "type_alias_declaration" => {
+                types.extend(statement.child_by_field_name("name").and_then(text));
+            }
+            "import_statement" => {
+                let all_types = js_reexport_is_type_only(statement);
+                let mut cursor = statement.walk();
+                let Some(clause) = statement
+                    .named_children(&mut cursor)
+                    .find(|child| child.kind() == "import_clause")
+                else {
+                    continue;
+                };
+                let mut cursor = clause.walk();
+                for part in clause.named_children(&mut cursor) {
+                    let mut bound = Vec::new();
+                    match part.kind() {
+                        "identifier" => bound.push((text(part), all_types)),
+                        "namespace_import" => {
+                            let mut cursor = part.walk();
+                            let name = part
+                                .named_children(&mut cursor)
+                                .find(|child| child.kind() == "identifier");
+                            bound.push((name.and_then(text), all_types));
+                        }
+                        "named_imports" => {
+                            let mut cursor = part.walk();
+                            for specifier in part
+                                .named_children(&mut cursor)
+                                .filter(|child| child.kind() == "import_specifier")
+                            {
+                                let name = specifier
+                                    .child_by_field_name("alias")
+                                    .or_else(|| specifier.child_by_field_name("name"));
+                                bound.push((
+                                    name.and_then(text),
+                                    all_types || js_reexport_is_type_only(specifier),
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                    for (name, is_type) in bound {
+                        if let Some(name) = name {
+                            if is_type {
+                                types.insert(name);
+                            } else {
+                                imported.insert(name);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (imported, types)
+}
+
+/// (#720) The runtime binding names one exported declaration introduces; a type alias or an
+/// interface introduces none. `None` for a form whose names cannot be read (a destructuring
+/// pattern, an escaped identifier, `declare global`).
+fn js_declared_names(
+    declaration: tree_sitter::Node,
+    src: &[u8],
+    names: &mut Vec<String>,
+) -> Option<()> {
+    let name_of = |node: tree_sitter::Node| -> Option<String> {
+        let text = node.utf8_text(src).ok()?;
+        (matches!(node.kind(), "identifier" | "type_identifier") && !text.contains('\\'))
+            .then(|| text.to_string())
+    };
+    let mut cursor = declaration.walk();
+    match declaration.kind() {
+        "type_alias_declaration" | "interface_declaration" => {}
+        "lexical_declaration" | "variable_declaration" => {
+            for declarator in declaration
+                .named_children(&mut cursor)
+                .filter(|child| child.kind() == "variable_declarator")
+            {
+                names.push(name_of(declarator.child_by_field_name("name")?)?);
+            }
+        }
+        "ambient_declaration" => {
+            let inner = declaration
+                .named_children(&mut cursor)
+                .find(|child| child.kind() != "comment")?;
+            return js_declared_names(inner, src, names);
+        }
+        _ => names.push(name_of(declaration.child_by_field_name("name")?)?),
+    }
+    Some(())
+}
+
 /// The JS/TS node kinds that open a function scope (their parameters and `var`s live there).
 const JS_FUNCTION_KINDS: &[&str] = &[
     "function_declaration",
@@ -6893,6 +7102,14 @@ impl TreeSitterExtractor {
         );
         if js_family {
             let JsReexports { routes, incomplete } = js_reexport_routes(tree.root_node(), src);
+            if !routes.is_empty() || incomplete {
+                if let Some(exports) = js_local_exports(tree.root_node(), src) {
+                    file_node.metadata.insert(
+                        "js_local_exports".to_string(),
+                        serde_json::Value::Array(exports),
+                    );
+                }
+            }
             if !routes.is_empty() {
                 file_node
                     .metadata
@@ -7994,6 +8211,172 @@ mod tests {
             .find(|node| node.kind == NodeKind::File && node.location.file == path)
             .unwrap();
         file.metadata.clone()
+    }
+
+    #[test]
+    fn js_local_exports_record_the_runtime_local_exports_of_a_reexporting_module_720() {
+        let code = r#"
+            export { routed } from './routed.mjs';
+            export function f() {}
+            export async function g() {}
+            export function* gen() {}
+            export class C {}
+            export const a = 1, b = 2;
+            export let l;
+            export var v;
+            function h() {}
+            function renamed() {}
+            export { h, renamed as other };
+            export default function d() {}
+            export { h };
+            function unexported() {}
+            class Box { method() {} }
+        "#;
+        let pair =
+            |exported: &str, local: &str| serde_json::json!({"exported": exported, "local": local});
+        let expected = serde_json::Value::Array(vec![
+            pair("f", "f"),
+            pair("g", "g"),
+            pair("gen", "gen"),
+            pair("C", "C"),
+            pair("a", "a"),
+            pair("b", "b"),
+            pair("l", "l"),
+            pair("v", "v"),
+            pair("h", "h"),
+            pair("other", "renamed"),
+            pair("default", "d"),
+        ]);
+        for (language, path) in [
+            ("javascript", "src/barrel.js"),
+            ("typescript", "src/barrel.ts"),
+            ("tsx", "src/barrel.tsx"),
+        ] {
+            let metadata = extracted_reexport_metadata(path, language, code);
+            assert_eq!(
+                metadata.get("js_local_exports"),
+                Some(&expected),
+                "{language}"
+            );
+        }
+        // Type-only declarations export no runtime binding, also behind `declare`.
+        let ts = r#"
+            export * from './all.ts';
+            export declare function declared(): void;
+            export enum E { A }
+            export abstract class A {}
+            export declare const c: number;
+            export type f = string;
+            export interface g { value: number }
+            export declare interface h {}
+            export declare type t3 = number;
+            export type { t1 };
+            export { type t2, E as E2 };
+            export as namespace Umd;
+            declare function hidden(): void;
+        "#;
+        let metadata = extracted_reexport_metadata("src/barrel.ts", "typescript", ts);
+        assert_eq!(
+            metadata.get("js_local_exports"),
+            Some(&serde_json::Value::Array(vec![
+                pair("declared", "declared"),
+                pair("E", "E"),
+                pair("A", "A"),
+                pair("c", "c"),
+                pair("E2", "E"),
+            ]))
+        );
+        // An imported binding exported again is the module's export but not its definition.
+        let imports = r#"
+            import { r } from './r.mjs';
+            import * as ns from './ns.mjs';
+            import d from './d.mjs';
+            export { r, ns, d as dd };
+            export * from './all.mjs';
+        "#;
+        let imported = |exported: &str| serde_json::json!({"exported": exported, "local": null});
+        for (language, path) in [
+            ("javascript", "src/barrel.js"),
+            ("typescript", "src/barrel.ts"),
+        ] {
+            let metadata = extracted_reexport_metadata(path, language, imports);
+            assert_eq!(
+                metadata.get("js_local_exports"),
+                Some(&serde_json::Value::Array(vec![
+                    imported("r"),
+                    imported("ns"),
+                    imported("dd"),
+                ])),
+                "{language}"
+            );
+        }
+    }
+
+    #[test]
+    fn js_local_exports_mark_a_default_export_that_is_not_a_plain_identifier_720() {
+        let opaque = serde_json::Value::Array(vec![
+            serde_json::json!({"exported": "default", "local": "*"}),
+        ]);
+        let forms = [
+            ("javascript", "src/barrel.js", "export default (f);"),
+            ("javascript", "src/barrel.js", "export default (0, f);"),
+            ("javascript", "src/barrel.js", "export default () => f();"),
+            ("typescript", "src/barrel.ts", "export default f as any;"),
+            ("typescript", "src/barrel.ts", "export default f!;"),
+        ];
+        for (language, path, form) in forms {
+            let code = format!("function f() {{}}\n{form}\nexport * from './impl.mjs';\n");
+            let metadata = extracted_reexport_metadata(path, language, &code);
+            assert_eq!(metadata.get("js_local_exports"), Some(&opaque), "{form}");
+        }
+    }
+
+    #[test]
+    fn js_local_exports_are_absent_when_unreadable_or_not_a_reexporting_module_720() {
+        for (language, path) in [
+            ("javascript", "src/barrel.js"),
+            ("typescript", "src/barrel.ts"),
+        ] {
+            // A destructuring export names bindings the record cannot list: absent, not empty.
+            let destructured = "export * from './all.mjs';\nexport const { f } = source;\n";
+            let metadata = extracted_reexport_metadata(path, language, destructured);
+            assert!(metadata.contains_key("js_reexports"), "{language}");
+            assert!(!metadata.contains_key("js_local_exports"), "{language}");
+            // No route: not a re-exporting module, so nothing is recorded.
+            let plain = "export function f() {}\n";
+            let metadata = extracted_reexport_metadata(path, language, plain);
+            assert!(!metadata.contains_key("js_local_exports"), "{language}");
+            // An unreadable route still records the readable local exports, here none.
+            let escaped = "function f() {}\nexport { f } from './\\u0069mpl.mjs';\n";
+            let metadata = extracted_reexport_metadata(path, language, escaped);
+            assert_eq!(
+                metadata.get("js_reexports_incomplete"),
+                Some(&serde_json::Value::Bool(true)),
+                "{language}"
+            );
+            assert_eq!(
+                metadata.get("js_local_exports"),
+                Some(&serde_json::json!([])),
+                "{language}"
+            );
+        }
+        // A syntax error anywhere could hide a local export.
+        let broken = "export * from './all.mjs';\nexport function f( {}\n";
+        let metadata = extracted_reexport_metadata("src/barrel.js", "javascript", broken);
+        assert!(!metadata.contains_key("js_local_exports"));
+        // A clause naming a type may be elided from the runtime exports: unknown, so absent.
+        for types in [
+            "export * from './all.ts';\ninterface t {}\nexport { t };\n",
+            "export * from './all.ts';\nimport type { t } from './t.ts';\nexport { t };\n",
+            "export * from './all.ts';\nimport { type t } from './t.ts';\nexport { t };\n",
+        ] {
+            let metadata = extracted_reexport_metadata("src/barrel.ts", "typescript", types);
+            assert!(metadata.contains_key("js_reexports"), "{types}");
+            assert!(!metadata.contains_key("js_local_exports"), "{types}");
+        }
+        let assigned = "export * from './all.ts';\nconst x = 1;\nexport = x;\n";
+        let metadata = extracted_reexport_metadata("src/barrel.ts", "typescript", assigned);
+        assert!(!metadata.contains_key("js_local_exports"));
     }
 
     #[test]
