@@ -855,8 +855,9 @@ impl ImportFiles {
             std::collections::VecDeque::from([(target.to_string(), name.to_string(), 0)]);
         let mut visited = std::collections::HashSet::new();
         let mut found = std::collections::BTreeMap::new();
-        // (#720) Local definitions of a module whose routes do not name them. Beside a wildcard
-        // route, one wins only if the module exports it, which the index does not record.
+        // (#720) Local definitions of a module whose routes do not name them and whose local
+        // export names are not recorded (an older store, or a form the extractor cannot read).
+        // Beside a wildcard route, one wins only if the module exports it, which is unknown.
         let mut shadowing = std::collections::BTreeMap::new();
         while let Some((file, name, depth)) = pending.pop_front() {
             if !visited.insert((file.clone(), name.clone())) {
@@ -891,17 +892,38 @@ impl ImportFiles {
             if routes.is_some() || incomplete {
                 local.retain(|n| n.kind != NodeKind::Method);
             }
-            if let Some(routes) = routes {
-                if routes
+            let exports = owner
+                .and_then(|o| o.metadata.get("js_local_exports"))
+                .and_then(|v| v.as_array());
+            if routes.is_some_and(|routes| {
+                routes
                     .iter()
                     .any(|route| route["exported"].as_str() == Some(name.as_str()))
-                {
-                    // `export { f } from` beside an exported local `f` is a duplicate export, so
-                    // a local `f` here is never the module's `f`.
+            }) {
+                // `export { f } from` beside an exported local `f` is a duplicate export, so a
+                // local `f` here is never the module's `f`.
+                local.clear();
+            } else if let Some(exports) = exports {
+                let own: Vec<_> = exports
+                    .iter()
+                    .filter(|e| e["exported"].as_str() == Some(name.as_str()))
+                    .collect();
+                if own.is_empty() {
+                    // An unexported local gives way to the routes.
                     local.clear();
-                } else if !incomplete {
-                    shadowing.extend(local.drain(..).map(|n| (n.symbol.clone(), n)));
+                } else if local.is_empty()
+                    || own
+                        .iter()
+                        .any(|e| e["local"].as_str() != Some(name.as_str()))
+                {
+                    // The module's own export of `N` shadows every wildcard, but it is a renamed
+                    // local, an imported binding or a value with no callable definition here,
+                    // which exact traversal does not model.
+                    return Vec::new();
                 }
+                // Otherwise the exported local binds and shadows any wildcard.
+            } else if routes.is_some() && !incomplete {
+                shadowing.extend(local.drain(..).map(|n| (n.symbol.clone(), n)));
             }
             if !local.is_empty() {
                 for node in local {
@@ -1066,9 +1088,13 @@ fn normalise_relative_path(path: &str) -> String {
 ///    wildcard re-exports through exact rooted paths (32 hops/256 states maximum), and require
 ///    one final definition family. A re-exporting file's own definition of `N` is never its
 ///    route's stand-in (#720). Beside a named route for `N` it is not the module's `N`, and a
-///    class member never is. Beside wildcard routes it counts only when they yield no target;
-///    with both, exportedness is unknown and step 6 applies. In a file whose routes cannot all
-///    be read, a definition other than a class member still binds. Other specs retain
+///    class member never is. Otherwise the file's recorded `js_local_exports` decide: an
+///    exported local `N` binds, an unexported one gives way to the routes, and an own export of
+///    `N` that is not a local `N` here (a rename, an imported binding) refuses the exact
+///    result, since it shadows the routes but is not modeled. Without that record,
+///    a local beside wildcard routes counts only when they yield no target (with both, step 6
+///    applies), and in a file whose routes cannot all be read a definition other than a class
+///    member still binds. Other specs retain
 ///    [`file_matches_module`]'s existing stem/suffix behavior.
 /// 5. If one overload family matches → emit an edge per member at `ImportMap` confidence with
 ///    `metadata["via"] = "import-map"`.
