@@ -904,9 +904,15 @@ impl ImportFiles {
                 // local `f` here is never the module's `f`.
                 local.clear();
             } else if let Some(exports) = exports {
+                // A default export of the local `N` counts as its own export of `N`: a default
+                // import of the module looks it up by that name.
                 let own: Vec<_> = exports
                     .iter()
-                    .filter(|e| e["exported"].as_str() == Some(name.as_str()))
+                    .filter(|e| {
+                        e["exported"].as_str() == Some(name.as_str())
+                            || (e["exported"].as_str() == Some("default")
+                                && e["local"].as_str() == Some(name.as_str()))
+                    })
                     .collect();
                 if own.is_empty() {
                     // An unexported local gives way to the routes.
@@ -1084,18 +1090,17 @@ fn normalise_relative_path(path: &str) -> String {
 ///    restricted to Function/Method/Constructor targets.
 /// 3. Remove self-candidates.
 /// 4. Recognized explicit relative extensions select the first existing full path from the
-///    importer's configured extension order. Follow the selected file's parsed named or
-///    wildcard re-exports through exact rooted paths (32 hops/256 states maximum), and require
-///    one final definition family. A re-exporting file's own definition of `N` is never its
-///    route's stand-in (#720). Beside a named route for `N` it is not the module's `N`, and a
-///    class member never is. Otherwise the file's recorded `js_local_exports` decide: an
-///    exported local `N` binds, an unexported one gives way to the routes, and an own export of
-///    `N` that is not a local `N` here (a rename, an imported binding) refuses the exact
-///    result, since it shadows the routes but is not modeled. Without that record,
-///    a local beside wildcard routes counts only when they yield no target (with both, step 6
-///    applies), and in a file whose routes cannot all be read a definition other than a class
-///    member still binds. Other specs retain
-///    [`file_matches_module`]'s existing stem/suffix behavior.
+///    importer's configured extension order. Follow the selected file's parsed named or wildcard
+///    re-exports through exact rooted paths (32 hops/256 states maximum), and require one final
+///    definition family. A re-exporting file's own definition of `N` is never its route's stand-in
+///    (#720). Beside a named route for `N` it is not the module's `N`, and a class member never is.
+///    Otherwise the file's recorded `js_local_exports` decide: an exported local `N` (also one
+///    exported as `default`) binds, an unexported one gives way to the routes, and an own export of
+///    `N` that is not a local `N` here (a rename, an imported binding) refuses the exact result,
+///    since it shadows the routes but is not modeled. Without that record, a local beside wildcard
+///    routes counts only when they yield no target (with both, step 6 applies), and in a file whose
+///    routes cannot all be read a definition other than a class member still binds. Other specs
+///    retain [`file_matches_module`]'s existing stem/suffix behavior.
 /// 5. If one overload family matches → emit an edge per member at `ImportMap` confidence with
 ///    `metadata["via"] = "import-map"`.
 /// 6. If an explicit file exists but yields zero or multiple overload families, resolve through

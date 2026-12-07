@@ -199,9 +199,10 @@ of the name never stands in for its route
 name, a local is not the module's binding (an exported one would be a duplicate export). A class
 member never is. Otherwise the runtime local exports the extractor records on a re-exporting File
 node decide (`js_local_exports`, `{exported, local}` pairs from `export function f`, `export
-const f`, `export { g as f }`, with no local for an imported binding exported again; not `export
-default` or type-only exports): an exported local binds and shadows any wildcard, and an
-unexported one gives way to the routes. An own export of the name that is not a local definition
+const f`, `export { g as f }`, `export default function f` (`{default, f}`), with no local for an
+imported binding exported again; not type-only exports): an exported local, including one
+exported as `default`, binds and shadows any wildcard, and an unexported one gives way to the
+routes. An own export of the name that is not a local definition
 of that name (a rename, an imported binding exported again) also shadows the wildcards, but exact
 traversal does not model it, so the lookup falls back. Where that record is absent (a store
 written before it, a file with a syntax error, an export clause naming a type, or a local export

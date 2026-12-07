@@ -3527,11 +3527,12 @@ fn js_reexport_routes(root: tree_sitter::Node, src: &[u8]) -> JsReexports {
 
 /// (#720) The runtime names a module exports from its own top-level bindings, each as
 /// `{exported, local}`: `export function f` and `export { f }` give `{f, f}`, `export { g as f }`
-/// gives `{f, g}`, and an imported binding exported again has a null `local`. A resolver needs this to tell a re-exporting module's exported local (it
-/// binds) from an unexported one (the routes bind), and to see an own export that shadows a
-/// wildcard. `export default` and type-only exports are not listed. `None` when the file has a
-/// syntax error, a clause names a type (it may be elided), or a local export form cannot be
-/// read, so the resolver keeps its fallback.
+/// gives `{f, g}`, `export default function f` and `export default f` give `{default, f}`, and
+/// an imported binding exported again has a null `local`. A resolver needs this to tell a
+/// re-exporting module's exported local (it binds) from an unexported one (the routes bind), and
+/// to see an own export that shadows a wildcard. Type-only exports are not listed. `None` when
+/// the file has a syntax error, a clause names a type (it may be elided), or a local export form
+/// cannot be read, so the resolver keeps its fallback.
 fn js_local_exports(root: tree_sitter::Node, src: &[u8]) -> Option<Vec<serde_json::Value>> {
     if root.has_error() {
         return None;
@@ -3546,13 +3547,37 @@ fn js_local_exports(root: tree_sitter::Node, src: &[u8]) -> Option<Vec<serde_jso
         {
             continue;
         }
-        // `export default …` exports only `default`; TS `export as namespace N` declares a UMD
-        // global, not a module binding.
+        // TS `export as namespace N` declares a UMD global, not a module binding.
         let mut cursor = statement.walk();
         if statement
             .children(&mut cursor)
-            .any(|child| !child.is_named() && matches!(child.kind(), "default" | "namespace"))
+            .any(|child| !child.is_named() && child.kind() == "namespace")
         {
+            continue;
+        }
+        // `export default function f` / `class f` / `f` export the local `f` as `default`. A
+        // default import of the module names that local, so it stays its binding.
+        let mut cursor = statement.walk();
+        if statement
+            .children(&mut cursor)
+            .any(|child| !child.is_named() && child.kind() == "default")
+        {
+            if let Some(declaration) = statement.child_by_field_name("declaration") {
+                let mut names = Vec::new();
+                js_declared_names(declaration, src, &mut names)?;
+                pairs.extend(
+                    names
+                        .into_iter()
+                        .map(|name| ("default".to_string(), Some(name))),
+                );
+            } else if let Some(value) = statement
+                .child_by_field_name("value")
+                .filter(|value| value.kind() == "identifier")
+            {
+                let local = js_reexport_name(value, src)?;
+                let local = (!imported.contains(&local)).then_some(local);
+                pairs.push(("default".to_string(), local));
+            }
             continue;
         }
         if let Some(declaration) = statement.child_by_field_name("declaration") {
@@ -8214,6 +8239,7 @@ mod tests {
             pair("v", "v"),
             pair("h", "h"),
             pair("other", "renamed"),
+            pair("default", "d"),
         ]);
         for (language, path) in [
             ("javascript", "src/barrel.js"),
