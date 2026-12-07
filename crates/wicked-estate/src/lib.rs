@@ -5567,7 +5567,8 @@ mod tests {
     use wicked_estate_store::{GraphStoreMutExt, MemStore};
 
     // A downstream store compiled against the pre-#438 write surface.
-    struct UnsupportedSemanticsStore(MemStore);
+    // The second field simulates a backend whose read surface has no recorded call refs.
+    struct UnsupportedSemanticsStore(MemStore, bool);
 
     impl GraphRead for UnsupportedSemanticsStore {
         fn capabilities(&self) -> StoreCapabilities {
@@ -5647,7 +5648,11 @@ mod tests {
         }
 
         fn file_call_refs(&self, file: &str) -> Result<Option<String>> {
-            GraphRead::file_call_refs(&self.0, file)
+            if self.1 {
+                Ok(None)
+            } else {
+                GraphRead::file_call_refs(&self.0, file)
+            }
         }
 
         fn symbol_source(&self, node: &Node) -> Result<Option<String>> {
@@ -5850,13 +5855,195 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_backend_without_recorded_refs_never_reparses_collision_callers_into_bare_values_707() {
+        use wicked_estate_core::{FLOW_CONSTRUCTS_KEY, flow_evidence_of, flow_semantics_of};
+
+        let root = tempfile::tempdir().unwrap();
+        for (file, source) in [
+            ("caller.cjs", "export function run() {}\n"),
+            (
+                "caller.js",
+                "export function run(input) { const out = later(input); }\n",
+            ),
+            (
+                "plain.ts",
+                "export function usePlain(input: number) { const out = plainLater(input); }\n",
+            ),
+        ] {
+            std::fs::write(root.path().join(file), source).unwrap();
+        }
+        // The wrapper only removes a backend read capability. Extraction, call-ref recording,
+        // unresolved facts and every graph write still use the real indexer and MemStore writer.
+        let mut store = UnsupportedSemanticsStore(MemStore::new(), true);
+        index_path(&mut store, root.path()).unwrap();
+        let nodes = store.all_nodes().unwrap();
+        let caller = nodes
+            .iter()
+            .find(|node| {
+                node.kind == NodeKind::Function
+                    && node.location.file == "caller.js"
+                    && node.name == "run"
+            })
+            .unwrap()
+            .symbol
+            .clone();
+        assert_eq!(
+            caller.as_str(),
+            "ts-javascript-collision-v1 . . . caller.js/run()."
+        );
+        let plain = nodes
+            .iter()
+            .find(|node| {
+                node.kind == NodeKind::Function
+                    && node.location.file == "plain.ts"
+                    && node.name == "usePlain"
+            })
+            .unwrap()
+            .symbol
+            .clone();
+        let plain_result = value_symbol(&plain, "local", "out");
+        let is_plain_call_result = |edge: &Edge| {
+            is_flow_edge(edge)
+                && edge.source == plain_result
+                && edge
+                    .metadata
+                    .get(FLOW_CONSTRUCTS_KEY)
+                    .and_then(|value| value.as_array())
+                    .is_some_and(|items| {
+                        items
+                            .iter()
+                            .any(|value| value.as_str() == Some("call_result"))
+                    })
+                && flow_evidence_of(edge).contains(&FlowEvidence::CallDerived)
+                && flow_semantics_of(edge).contains(&FlowSemantics::ValuePreserving)
+                && edge
+                    .location
+                    .as_ref()
+                    .is_some_and(|location| location.file == "plain.ts")
+        };
+        assert!(
+            !store.all_edges().unwrap().iter().any(is_plain_call_result),
+            "the initially unresolved TypeScript call must have no call-derived result hop"
+        );
+        let bare_prefix = "value synthetic ts-javascript . . . caller/run().:";
+        assert!(
+            !nodes
+                .iter()
+                .any(|node| node.symbol.as_str().starts_with(bare_prefix)),
+            "the real initial extraction must have no bare-owned values from this caller"
+        );
+        assert!(
+            store
+                .unresolved_refs_for_name("later")
+                .unwrap()
+                .iter()
+                .any(|reference| reference.from == caller)
+        );
+        assert!(
+            GraphRead::file_call_refs(&store, "caller.js")
+                .unwrap()
+                .is_none()
+        );
+        let recorded = GraphRead::file_call_refs(&store.0, "caller.js")
+            .unwrap()
+            .unwrap();
+        let recorded: Vec<UnresolvedRef> = serde_json::from_str(&recorded).unwrap();
+        assert!(
+            recorded
+                .iter()
+                .any(|reference| reference.from == caller && is_value_flow_call_ref(reference)),
+            "the actual writer's available record contains collision-normalized flow refs"
+        );
+        let cache = ExtractorCache::for_extensions(["js", "cjs", "ts"]);
+        assert!(
+            !call_value_ref_hints_from_files(&store.0, ["caller.js".to_string()], &cache)
+                .unwrap()
+                .is_empty(),
+            "Some(recorded) keeps the actual normalized hints"
+        );
+        let empty = GraphRead::file_call_refs(&store.0, "caller.cjs")
+            .unwrap()
+            .unwrap();
+        assert!(
+            serde_json::from_str::<Vec<UnresolvedRef>>(&empty)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            call_value_ref_hints_from_files(&store.0, ["caller.cjs".to_string()], &cache)
+                .unwrap()
+                .is_empty(),
+            "Some([]) remains an authoritative empty record"
+        );
+        assert!(
+            !call_value_ref_hints_from_files(&store, ["plain.ts".to_string()], &cache)
+                .unwrap()
+                .is_empty(),
+            "a non-JavaScript-family caller keeps its existing None-to-source fallback"
+        );
+
+        std::fs::write(
+            root.path().join("later.js"),
+            "export function later(value) { return value; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("plain-target.ts"),
+            "export function plainLater(value: number) { return value; }\n",
+        )
+        .unwrap();
+        index_path(&mut store, root.path()).unwrap();
+        let nodes = store.all_nodes().unwrap();
+        let target = nodes
+            .iter()
+            .find(|node| {
+                node.kind == NodeKind::Function
+                    && node.location.file == "later.js"
+                    && node.name == "later"
+            })
+            .unwrap()
+            .symbol
+            .clone();
+        assert!(
+            store.all_edges().unwrap().iter().any(|edge| {
+                edge.kind == EdgeKind::Calls && edge.source == caller && edge.target == target
+            }),
+            "the real parked call must bind; skipping resolution is not a passing guard"
+        );
+        assert!(
+            !nodes
+                .iter()
+                .any(|node| node.symbol.as_str().starts_with(bare_prefix)),
+            "backfill cannot write value-flow nodes using the auxiliary parse's bare owner ID"
+        );
+        let plain_target = nodes
+            .iter()
+            .find(|node| {
+                node.kind == NodeKind::Function
+                    && node.location.file == "plain-target.ts"
+                    && node.name == "plainLater"
+            })
+            .unwrap();
+        let plain_return = value_symbol(&plain_target.symbol, "return", "value");
+        assert!(nodes.iter().any(|node| node.symbol == plain_return));
+        assert!(
+            store
+                .all_edges()
+                .unwrap()
+                .iter()
+                .any(|edge| is_plain_call_result(edge) && edge.target == plain_return),
+            "the TypeScript None fallback must add the actual callee-return-to-caller-result hop"
+        );
+    }
+
     /// #460: unsupported stores report one warning and each lost symbol without failing re-index.
     #[test]
     fn unsupported_semantics_store_reindex_reports_and_clears_pending() {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("a.rs");
         std::fs::write(&file, "pub fn pay() {}\n").unwrap();
-        let mut store = UnsupportedSemanticsStore(MemStore::new());
+        let mut store = UnsupportedSemanticsStore(MemStore::new(), false);
         index_path(&mut store, tmp.path()).unwrap();
         let pay = store
             .find_symbols(&SymbolQuery {
