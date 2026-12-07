@@ -368,16 +368,14 @@ fn edits_and_deletions_reconsider_unchanged_siblings_707() {
 }
 
 #[test]
-fn deleting_representative_preserves_bare_claim_and_reports_retired_collision_claim_707() {
+fn deleting_representative_keeps_claims_on_the_surviving_collision_definition_707() {
+    let original = "function approvalLimit(jsAmount) { return jsAmount; }\n";
     let fixture = Fixture::new(&[
         (
             "src/limits.cjs",
             "function approvalLimit(cjsAmount) { return cjsAmount; }\n",
         ),
-        (
-            "src/limits.js",
-            "function approvalLimit(jsAmount) { return jsAmount; }\n",
-        ),
+        ("src/limits.js", original),
     ]);
     fixture.index();
     let bare = "ts-javascript . . . src/limits/approvalLimit().";
@@ -410,59 +408,102 @@ fn deleting_representative_preserves_bare_claim_and_reports_retired_collision_cl
         "--validated-by",
         "reviewer",
     ]);
-    let typed_text = "typed content stays on the retired identity";
+    let typed_text = "typed content stays on the surviving definition";
     {
         let mut store = SqliteStore::open(&fixture.db).unwrap();
         store
             .annotate(
                 &SymbolId::from(loser),
-                Annotation::new("requirement", "handoff", typed_text),
+                Annotation::new("requirement", "survivor", typed_text),
             )
             .unwrap();
     }
-    let (bare_fields, typed) = {
+    let (collision_fields, typed) = {
         let store = fixture.store();
         (
-            store.node_semantics(&SymbolId::from(bare)).unwrap(),
+            store.node_semantics(&SymbolId::from(loser)).unwrap(),
             store.annotations(&SymbolId::from(loser)).unwrap(),
         )
     };
+    let assert_survivor = |source: &str| {
+        let store = fixture.store();
+        let node = store
+            .get_node(&SymbolId::from(loser))
+            .unwrap()
+            .expect("the annotated identity must still name its surviving definition");
+        assert_eq!(node.location.file, "src/limits.js");
+        assert_eq!(node.kind, NodeKind::Function);
+        assert_eq!(
+            store.node_semantics(&SymbolId::from(loser)).unwrap(),
+            collision_fields
+        );
+        assert_eq!(store.annotations(&SymbolId::from(loser)).unwrap(), typed);
+        assert_eq!(
+            store.file_content("src/limits.js").unwrap().as_deref(),
+            Some(source),
+            "protected identity must not freeze later source edits"
+        );
+    };
     fs::remove_file(fixture.input.join("src/limits.cjs")).unwrap();
     let output = fixture.run(&["index", "."]);
-    fixture.assert_functions(&[("src/limits.js", "approvalLimit", bare)]);
-    let store = fixture.store();
-    assert_eq!(
-        store.node_semantics(&SymbolId::from(bare)).unwrap(),
-        bare_fields
-    );
-    assert!(store.get_node(&SymbolId::from(loser)).unwrap().is_none());
-    assert_eq!(store.annotations(&SymbolId::from(loser)).unwrap(), typed);
-    assert!(
-        store.annotations(&SymbolId::from(bare)).unwrap().is_empty(),
-        "typed claim is not moved to a guessed identity"
-    );
+    fixture.assert_functions(&[("src/limits.js", "approvalLimit", loser)]);
+    assert_survivor(original);
+    {
+        let store = fixture.store();
+        assert!(store.get_node(&SymbolId::from(bare)).unwrap().is_none());
+        assert!(
+            store
+                .node_semantics(&SymbolId::from(bare))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store.annotations(&SymbolId::from(bare)).unwrap().is_empty(),
+            "survivor annotations must not move to the deleted definition's identity"
+        );
+    }
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("SEMANTICS-DROPPED:"), "{stderr}");
     assert!(
-        stderr.contains(loser)
-            && stderr.contains("REQ-COLLISION")
-            && stderr.contains("collision description"),
+        stderr.contains(bare) && stderr.contains("REQ-BARE") && stderr.contains("bare description"),
         "{stderr}"
     );
-    let handoff: Vec<_> = stderr
-        .lines()
-        .filter(|line| line.starts_with("JS-ID-HANDOFF"))
-        .collect();
-    assert_eq!(handoff.len(), 1, "{stderr}");
-    assert!(handoff[0].contains(loser), "{stderr}");
+    assert!(!stderr.contains("REQ-COLLISION"), "{stderr}");
+    assert!(!stderr.contains("JS-ID-HANDOFF"), "{stderr}");
+    assert!(!stderr.contains("JS-ID-PRESERVATION-CONFLICT"), "{stderr}");
     assert!(
         !stderr.contains(typed_text),
         "typed annotation content must not be printed"
     );
+
+    // A healthy singleton must keep the identity after family retry metadata is gone.
+    let changed = "function approvalLimit(jsAmount) { return jsAmount + 1; }\n";
+    fs::write(fixture.input.join("src/limits.js"), changed).unwrap();
+    let output = fixture.run(&["index", "."]);
+    fixture.assert_functions(&[("src/limits.js", "approvalLimit", loser)]);
+    assert_survivor(changed);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!stderr.contains("JS-ID-HANDOFF"), "{stderr}");
+    assert!(!stderr.contains("JS-ID-PRESERVATION-CONFLICT"), "{stderr}");
+
+    fs::write(
+        fixture.input.join("src/limits.cjs"),
+        "function approvalLimit(cjsAmount) { return cjsAmount; }\n",
+    )
+    .unwrap();
+    let output = fixture.run(&["index", "."]);
+    fixture.assert_functions(&[
+        ("src/limits.cjs", "approvalLimit", bare),
+        ("src/limits.js", "approvalLimit", loser),
+    ]);
+    assert_survivor(changed);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!stderr.contains("JS-ID-HANDOFF"), "{stderr}");
+    assert!(!stderr.contains("JS-ID-PRESERVATION-CONFLICT"), "{stderr}");
 }
 
 #[test]
-fn held_singleton_retry_reports_the_hint_only_typed_handoff_707() {
+fn held_singleton_retry_keeps_the_hint_only_typed_slot_attached_and_advances_707() {
     let source = "function approvalLimit(x) { const unused = helper(x); }\n";
     let fixture = Fixture::new(&[
         (
@@ -486,7 +527,7 @@ fn held_singleton_retry_reports_the_hint_only_typed_handoff_707() {
         store
             .annotate(
                 &old,
-                Annotation::new("requirement", "hint-handoff", typed_text),
+                Annotation::new("requirement", "hint-survivor", typed_text),
             )
             .unwrap();
     }
@@ -502,21 +543,50 @@ fn held_singleton_retry_reports_the_hint_only_typed_handoff_707() {
         assert!(String::from_utf8_lossy(&output.stderr).contains("JS-ID-PRESERVATION-CONFLICT"));
         assert!(fixture.store().get_node(&old).unwrap().is_some());
     }
-    fs::write(fixture.input.join("limits.js"), source).unwrap();
-    let output = fixture.run(&["index", "."]);
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(
-        stderr
-            .lines()
-            .any(|line| line.starts_with("JS-ID-HANDOFF") && line.contains(old.as_str())),
-        "{stderr}"
-    );
-    assert!(!stderr.contains(typed_text));
-    let store = fixture.store();
-    assert!(store.get_node(&old).unwrap().is_none());
-    assert_eq!(store.annotations(&old).unwrap(), typed);
-    let promoted =
-        SymbolId::from("value synthetic ts-javascript . . . limits/approvalLimit().:local:unused:");
-    assert!(store.get_node(&promoted).unwrap().is_some());
-    assert!(store.annotations(&promoted).unwrap().is_empty());
+    // The second healthy edit must work even after the successful retry cleared its hold.
+    for fresh in ["firstHealthyEdit", "secondHealthyEdit"] {
+        let changed = format!("{source}function {fresh}() {{ return 7; }}\n");
+        fs::write(fixture.input.join("limits.js"), &changed).unwrap();
+        let output = fixture.run(&["index", "."]);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(!stderr.contains("JS-ID-HANDOFF"), "{stderr}");
+        assert!(!stderr.contains("JS-ID-PRESERVATION-CONFLICT"), "{stderr}");
+        assert!(!stderr.contains(typed_text), "{stderr}");
+        let store = fixture.store();
+        let slot = store
+            .get_node(&old)
+            .unwrap()
+            .expect("the typed hint-only slot remains an active node");
+        assert_eq!(slot.location.file, "limits.js");
+        assert_eq!(store.annotations(&old).unwrap(), typed);
+        let owner = SymbolId::from("ts-javascript-collision-v1 . . . limits.js/approvalLimit().");
+        let function = store
+            .get_node(&owner)
+            .unwrap()
+            .expect("retaining an orphan slot without its owner is not preservation");
+        assert_eq!(function.location.file, "limits.js");
+        assert_eq!(function.kind, NodeKind::Function);
+        assert!(
+            store
+                .get_node(&SymbolId::from(
+                    "value synthetic ts-javascript . . . limits/approvalLimit().:local:unused:"
+                ))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store.file_content("limits.js").unwrap().as_deref(),
+            Some(changed.as_str()),
+            "a protected slot must not hold every later edit"
+        );
+        assert!(
+            store
+                .get_node(&SymbolId::from(format!(
+                    "ts-javascript . . . limits/{fresh}()."
+                )))
+                .unwrap()
+                .is_some(),
+            "the healthy edit must contribute its new definition"
+        );
+    }
 }

@@ -232,7 +232,39 @@ fn family_is_one_unit_even_when_larger_than_both_chunk_limits_707() {
     assert_eq!(family_snapshot(&store), family_snapshot(&normal));
 }
 
-fn protected_old_slot_holds_new_family(typed: bool) {
+fn assert_protected_js_family_progress(store: &SqliteStore, root: &Path) {
+    let definitions: BTreeSet<_> = GraphRead::all_nodes(store)
+        .unwrap()
+        .into_iter()
+        .filter(|node| node.kind == NodeKind::Function && node.name == "approvalLimit")
+        .map(|node| (node.location.file, node.symbol.0))
+        .collect();
+    assert_eq!(
+        definitions,
+        BTreeSet::from([
+            (
+                "limits.js".to_string(),
+                "ts-javascript . . . limits/approvalLimit().".to_string(),
+            ),
+            (
+                "limits.cjs".to_string(),
+                "ts-javascript-collision-v1 . . . limits.cjs/approvalLimit().".to_string(),
+            ),
+        ]),
+        "the protected definition keeps its identity and the new sibling is visible"
+    );
+    for file in FAMILY {
+        let source = std::fs::read_to_string(root.join(file)).unwrap();
+        assert_eq!(
+            store.file_content(file).unwrap().as_deref(),
+            Some(source.as_str())
+        );
+        assert!(store.file_digest(file).unwrap().is_some());
+    }
+    assert_eq!(store.meta_get_key("unreadable_files").as_deref(), Some(""));
+}
+
+fn protected_old_slot_keeps_owner_while_family_progresses(typed: bool) {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(
         root.path().join("limits.js"),
@@ -268,43 +300,60 @@ fn protected_old_slot_holds_new_family(typed: bool) {
     }
     let semantics = store.node_semantics(&old_slot).unwrap();
     let annotations = store.annotations(&old_slot).unwrap();
-    let before = family_snapshot(&store);
-    std::fs::write(
-        root.path().join("limits.cjs"),
-        "function approvalLimit(cjsAmount) { return cjsAmount; }\n",
-    )
-    .unwrap();
     std::fs::write(
         root.path().join("outside.js"),
         "function outsideRefreshed() {}\n",
     )
     .unwrap();
-    for _ in 0..2 {
+    let mut previous_digests = FAMILY.map(|file| store.file_digest(file).unwrap());
+    for revision in 1..=2 {
+        write_family(root.path(), &format!(" + {revision}"));
         index_path(&mut store, root.path()).unwrap();
+        assert_protected_js_family_progress(&store, root.path());
         assert_eq!(
-            family_snapshot(&store),
-            before,
-            "protected retirement holds even a new sibling"
+            store.get_node(&old_slot).unwrap().unwrap().location.file,
+            "limits.js"
         );
         assert_eq!(store.node_semantics(&old_slot).unwrap(), semantics);
         assert_eq!(store.annotations(&old_slot).unwrap(), annotations);
-        assert_retry_and_unrelated_progress(&store);
-        assert!(store.file_digest("limits.cjs").unwrap().is_none());
+        let sibling_slot = SymbolId::from(
+            "value synthetic ts-javascript-collision-v1 . . . limits.cjs/approvalLimit().:param:cjsAmount:",
+        );
+        assert_eq!(
+            store
+                .get_node(&sibling_slot)
+                .unwrap()
+                .unwrap()
+                .location
+                .file,
+            "limits.cjs"
+        );
+        let current_digests = FAMILY.map(|file| store.file_digest(file).unwrap());
+        for (old, new) in previous_digests.iter().zip(&current_digests) {
+            assert_ne!(old, new, "both family members advance on every source edit");
+        }
+        previous_digests = current_digests;
+        assert!(
+            GraphRead::all_nodes(&store)
+                .unwrap()
+                .iter()
+                .any(|node| node.name == "outsideRefreshed")
+        );
     }
 }
 
 #[test]
-fn semantic_claim_on_retiring_parameter_holds_new_family_without_deleting_claim_707() {
-    protected_old_slot_holds_new_family(false);
+fn semantic_claim_on_parameter_keeps_owner_while_new_family_progresses_707() {
+    protected_old_slot_keeps_owner_while_family_progresses(false);
 }
 
 #[test]
-fn typed_annotation_on_retiring_parameter_holds_new_family_without_deleting_claim_707() {
-    protected_old_slot_holds_new_family(true);
+fn typed_annotation_on_parameter_keeps_owner_while_new_family_progresses_707() {
+    protected_old_slot_keeps_owner_while_family_progresses(true);
 }
 
 #[test]
-fn adding_earlier_sibling_moves_unprotected_slots_but_preserves_bare_claim_707() {
+fn adding_earlier_sibling_keeps_protected_bare_definition_and_owned_slots_707() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(
         root.path().join("limits.js"),
@@ -332,39 +381,51 @@ fn adding_earlier_sibling_moves_unprotected_slots_but_preserves_bare_claim_707()
         )
         .unwrap();
     let annotations = store.annotations(&bare).unwrap();
-    std::fs::write(
-        root.path().join("limits.cjs"),
-        "function approvalLimit(cjsAmount) { return cjsAmount; }\n",
-    )
-    .unwrap();
-    index_path(&mut store, root.path()).unwrap();
-    let loser = SymbolId::from("ts-javascript-collision-v1 . . . limits.js/approvalLimit().");
-    assert_eq!(
-        store.get_node(&bare).unwrap().unwrap().location.file,
-        "limits.cjs"
-    );
-    assert_eq!(
-        store.get_node(&loser).unwrap().unwrap().location.file,
-        "limits.js"
-    );
-    assert_eq!(store.node_semantics(&bare).unwrap(), Some(claim));
-    assert_eq!(store.annotations(&bare).unwrap(), annotations);
-    assert!(store.annotations(&loser).unwrap().is_empty());
-    assert!(store.node_semantics(&loser).unwrap().is_none_or(|fields| {
-        fields.description.is_none()
-            && fields.requirement.is_none()
-            && !fields.requirement_validated
-            && fields.requirement_validated_by.is_none()
-            && fields.requirement_validated_at.is_none()
-    }));
+    let sibling = SymbolId::from("ts-javascript-collision-v1 . . . limits.cjs/approvalLimit().");
     let old_slot = SymbolId::from(format!("value synthetic {bare}:param:jsAmount:"));
-    let new_slot = SymbolId::from(format!("value synthetic {loser}:param:jsAmount:"));
-    assert!(store.get_node(&old_slot).unwrap().is_none());
-    assert_eq!(
-        store.get_node(&new_slot).unwrap().unwrap().location.file,
-        "limits.js"
-    );
-    assert_eq!(store.meta_get_key("unreadable_files").as_deref(), Some(""));
+    let sibling_slot = SymbolId::from(format!("value synthetic {sibling}:param:cjsAmount:"));
+    let mut previous_digests = FAMILY.map(|file| store.file_digest(file).unwrap());
+    for revision in 1..=2 {
+        write_family(root.path(), &format!(" + {revision}"));
+        index_path(&mut store, root.path()).unwrap();
+        assert_protected_js_family_progress(&store, root.path());
+        assert_eq!(store.node_semantics(&bare).unwrap(), Some(claim.clone()));
+        assert_eq!(store.annotations(&bare).unwrap(), annotations);
+        assert!(store.annotations(&sibling).unwrap().is_empty());
+        assert!(
+            store
+                .node_semantics(&sibling)
+                .unwrap()
+                .is_none_or(|fields| {
+                    fields.description.is_none()
+                        && fields.requirement.is_none()
+                        && !fields.requirement_validated
+                        && fields.requirement_validated_by.is_none()
+                        && fields.requirement_validated_at.is_none()
+                })
+        );
+        assert_eq!(
+            store.get_node(&old_slot).unwrap().unwrap().location.file,
+            "limits.js"
+        );
+        assert_eq!(
+            store
+                .get_node(&sibling_slot)
+                .unwrap()
+                .unwrap()
+                .location
+                .file,
+            "limits.cjs"
+        );
+        let current_digests = FAMILY.map(|file| store.file_digest(file).unwrap());
+        for (old, new) in previous_digests.iter().zip(&current_digests) {
+            assert_ne!(
+                old, new,
+                "protected identities cannot freeze either member's content"
+            );
+        }
+        previous_digests = current_digests;
+    }
 }
 
 #[test]
@@ -407,6 +468,118 @@ fn two_repository_labels_keep_their_families_separate_707() {
         .map(|node| (node.location.file, node.symbol.0))
         .collect();
     assert_eq!(again, expected);
+}
+
+#[test]
+fn deleted_protected_representative_id_is_not_reused_by_unprotected_survivor_707() {
+    let root = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let db = state.path().join("index.db");
+    write_family(root.path(), "");
+    let mut store = SqliteStore::open(&db).unwrap();
+    index_path(&mut store, root.path()).unwrap();
+    let bare = SymbolId::from("ts-javascript . . . limits/approvalLimit().");
+    let survivor = SymbolId::from("ts-javascript-collision-v1 . . . limits.js/approvalLimit().");
+    assert_eq!(
+        store.get_node(&bare).unwrap().unwrap().location.file,
+        "limits.cjs"
+    );
+    assert_eq!(
+        store.get_node(&survivor).unwrap().unwrap().location.file,
+        "limits.js"
+    );
+    store
+        .set_node_semantics(
+            &bare,
+            Some("recover the deleted definition's claim"),
+            Some("REQ-DELETED-OWNER"),
+            Some(&ValidationClaim::new(true, "reviewer").unwrap()),
+        )
+        .unwrap();
+    store
+        .annotate(
+            &bare,
+            Annotation::new(
+                "requirement",
+                "deleted-owner",
+                "belongs only to the deleted definition",
+            ),
+        )
+        .unwrap();
+    let old_annotations = store.annotations(&bare).unwrap();
+    assert!(!old_annotations.is_empty());
+    assert!(store.annotations(&survivor).unwrap().is_empty());
+    assert!(
+        store
+            .node_semantics(&survivor)
+            .unwrap()
+            .is_none_or(|fields| { fields == wicked_estate_core::NodeSemantics::default() })
+    );
+    let mut previous_digest = store.file_digest("limits.js").unwrap();
+    std::fs::remove_file(root.path().join("limits.cjs")).unwrap();
+    for revision in 1..=2 {
+        let source =
+            format!("function approvalLimit(jsAmount) {{ return jsAmount + {revision}; }}\n");
+        std::fs::write(root.path().join("limits.js"), &source).unwrap();
+        crate::SEMANTICS_DROPS.with(|notes| notes.borrow_mut().clear());
+        index_path(&mut store, root.path()).unwrap();
+        assert!(
+            store.get_node(&bare).unwrap().is_none(),
+            "a surviving unprotected sibling cannot inherit the deleted protected identity"
+        );
+        assert_eq!(
+            store.get_node(&survivor).unwrap().unwrap().location.file,
+            "limits.js"
+        );
+        let definitions: Vec<_> = GraphRead::all_nodes(&store)
+            .unwrap()
+            .into_iter()
+            .filter(|node| node.kind == NodeKind::Function && node.name == "approvalLimit")
+            .map(|node| node.symbol)
+            .collect();
+        assert_eq!(definitions, [survivor.clone()]);
+        assert!(store.node_semantics(&bare).unwrap().is_none());
+        assert!(
+            store
+                .node_semantics(&survivor)
+                .unwrap()
+                .is_none_or(|fields| { fields == wicked_estate_core::NodeSemantics::default() })
+        );
+        assert!(store.annotations(&survivor).unwrap().is_empty());
+        assert_eq!(store.annotations(&bare).unwrap(), old_annotations);
+        assert_eq!(
+            store.file_content("limits.js").unwrap().as_deref(),
+            Some(source.as_str())
+        );
+        let current_digest = store.file_digest("limits.js").unwrap();
+        assert!(current_digest.is_some());
+        assert_ne!(
+            current_digest, previous_digest,
+            "the healthy survivor continues indexing"
+        );
+        previous_digest = current_digest;
+        assert_eq!(store.meta_get_key("unreadable_files").as_deref(), Some(""));
+        crate::SEMANTICS_DROPS.with(|notes| {
+            if revision == 1 {
+                assert_eq!(
+                    &*notes.borrow(),
+                    &["SEMANTICS-DROPPED: 1 symbol(s) in limits.cjs"]
+                );
+            } else {
+                assert!(
+                    notes.borrow().is_empty(),
+                    "the already-reported claim is not restored or dropped again"
+                );
+            }
+            notes.borrow_mut().clear();
+        });
+        // The existing drop hook captures the real count line; full recovery fields are
+        // independently asserted through the actual CLI in js_family_collision_cli.
+        // Reopen before the next edit: orphan annotation rows must protect the retired ID
+        // without relying on an in-process reservation or the cleared family retry record.
+        drop(store);
+        store = SqliteStore::open(&db).unwrap();
+    }
 }
 
 #[test]
@@ -535,7 +708,7 @@ fn interrupted_committed_family_chunks_plain_retry_matches_fresh_graph_707() {
     );
 }
 
-fn hint_only_slot_is_protected(typed: bool) {
+fn protected_hint_only_slot_keeps_owner_while_family_progresses(typed: bool) {
     let root = tempfile::tempdir().unwrap();
     let source = "function approvalLimit(jsAmount) { const unused = helper(jsAmount); }\n";
     std::fs::write(root.path().join("limits.js"), source).unwrap();
@@ -571,31 +744,47 @@ fn hint_only_slot_is_protected(typed: bool) {
             .set_node_semantics(&slot, Some("retain hint slot"), Some("REQ-HINT"), None)
             .unwrap();
     }
-    let before = family_snapshot(&store);
     let semantics = store.node_semantics(&slot).unwrap();
     let annotations = store.annotations(&slot).unwrap();
-    std::fs::write(
-        root.path().join("limits.cjs"),
-        "function approvalLimit(other) { return other; }\n",
-    )
-    .unwrap();
-    for _ in 0..2 {
+    let mut previous_digests = FAMILY.map(|file| store.file_digest(file).unwrap());
+    for revision in 1..=2 {
+        std::fs::write(
+            root.path().join("limits.js"),
+            format!("function approvalLimit(jsAmount) {{ const unused = helper(jsAmount + {revision}); }}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("limits.cjs"),
+            format!("function approvalLimit(other) {{ return other + {revision}; }}\n"),
+        )
+        .unwrap();
         index_path(&mut store, root.path()).unwrap();
-        assert_eq!(family_snapshot(&store), before);
+        assert_protected_js_family_progress(&store, root.path());
+        assert_eq!(
+            store.get_node(&slot).unwrap().unwrap().location.file,
+            "limits.js"
+        );
         assert_eq!(store.node_semantics(&slot).unwrap(), semantics);
         assert_eq!(store.annotations(&slot).unwrap(), annotations);
-        assert!(store.file_digest("limits.cjs").unwrap().is_none());
+        let current_digests = FAMILY.map(|file| store.file_digest(file).unwrap());
+        for (old, new) in previous_digests.iter().zip(&current_digests) {
+            assert_ne!(
+                old, new,
+                "hint-only protection must not freeze family indexing"
+            );
+        }
+        previous_digests = current_digests;
     }
 }
 
 #[test]
-fn semantic_claim_on_hint_only_result_holds_family_707() {
-    hint_only_slot_is_protected(false);
+fn semantic_claim_on_hint_only_result_keeps_owner_while_family_progresses_707() {
+    protected_hint_only_slot_keeps_owner_while_family_progresses(false);
 }
 
 #[test]
-fn typed_annotation_on_hint_only_result_holds_family_707() {
-    hint_only_slot_is_protected(true);
+fn typed_annotation_on_hint_only_result_keeps_owner_while_family_progresses_707() {
+    protected_hint_only_slot_keeps_owner_while_family_progresses(true);
 }
 
 fn held_family_keeps_parked_refs_and_flow_edges(full: bool) {

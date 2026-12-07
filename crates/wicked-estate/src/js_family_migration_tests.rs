@@ -2,6 +2,7 @@
 
 use crate::codegraph::{self, CodegraphConfig, TEST_DATABASE_SQL};
 use crate::{index_path, index_path_with};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
@@ -176,25 +177,6 @@ fn family_snapshot(store: &SqliteStore) -> serde_json::Value {
     serde_json::json!({"nodes": encoded_nodes, "edges": edges, "files": files})
 }
 
-fn assert_held(store: &SqliteStore, before: &serde_json::Value) {
-    assert_eq!(
-        &family_snapshot(store),
-        before,
-        "every current family member retains prior writer output"
-    );
-    let record = store.meta_get_key("unreadable_files").unwrap_or_default();
-    let retry: BTreeSet<_> = record
-        .lines()
-        .map(|line| line.split('\t').next().unwrap())
-        .collect();
-    assert_eq!(retry, BTreeSet::from(FAMILY));
-    assert!(store.get_node(&SymbolId::from(NEW_JS)).unwrap().is_none());
-    assert_eq!(
-        store.meta_get_key("id_scheme").as_deref(),
-        Some(wicked_estate_extract::SYMBOL_ID_SCHEME)
-    );
-}
-
 #[test]
 fn recorded_hybrid_input_really_mints_legacy_ordinals_through_64_707() {
     for copies in [1, 64] {
@@ -284,6 +266,50 @@ fn unprotected_real_ordinal_retires_and_recorded_call_joins_new_js_id_707() {
     );
 }
 
+fn revision_input(root: &Path, copies: usize, revision: usize) -> (String, String) {
+    // The recorded definitions and call sites are unchanged; only a trailing comment
+    // advances the actual source. Keep the transformed input's file metadata honest.
+    let text = format!(
+        "{}\n// sticky identity revision {revision}\n",
+        SUM.repeat(copies)
+    );
+    std::fs::write(root.join(FAMILY[1]), &text).unwrap();
+    let base = if copies == 1 { SQL_ONE } else { SQL_64 };
+    let hash = format!("{:x}", Sha256::digest(text.as_bytes()));
+    let sql = format!(
+        "{base}\nUPDATE files SET content_hash='{hash}', size={} WHERE path='{}';\n\
+         UPDATE nodes SET end_line={} WHERE id='file:{}';\n",
+        text.len(),
+        FAMILY[1],
+        text.lines().count(),
+        FAMILY[1]
+    );
+    (text, sql)
+}
+
+fn assert_progressed(store: &SqliteStore, text: &str, previous_digest: Option<String>) {
+    assert_eq!(
+        store.file_content(FAMILY[1]).unwrap().as_deref(),
+        Some(text)
+    );
+    let digest = store.file_digest(FAMILY[1]).unwrap();
+    assert_eq!(
+        digest.as_deref(),
+        Some(crate::file_digest(text.as_bytes()).as_str())
+    );
+    assert_ne!(
+        digest, previous_digest,
+        "the actual writer must advance the file"
+    );
+    assert!(
+        store
+            .meta_get_key("unreadable_files")
+            .unwrap_or_default()
+            .is_empty(),
+        "protected identities must not leave a permanent family retry"
+    );
+}
+
 fn protected_hybrid(typed: bool) {
     let root = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
@@ -291,6 +317,7 @@ fn protected_hybrid(typed: bool) {
     let mut store = SqliteStore::in_memory().unwrap();
     legacy_seed(&mut store, root.path(), &cfg, 1);
     let old = ordinal(1);
+    let original = store.get_node(&old).unwrap().unwrap();
     if typed {
         store
             .annotate(
@@ -310,29 +337,142 @@ fn protected_hybrid(typed: bool) {
     }
     let fields = store.node_semantics(&old).unwrap();
     let annotations = store.annotations(&old).unwrap();
-    let before = family_snapshot(&store);
-    // Force baseline re-extraction too; no-op persistence is not guard evidence.
     store.meta_set_key("id_scheme", "3");
-    for _ in 0..2 {
-        hybrid(&mut store, root.path(), &cfg, SQL_ONE, false);
-        assert_held(&store, &before);
+    for revision in 1..=2 {
+        let previous_digest = store.file_digest(FAMILY[1]).unwrap();
+        let (text, sql) = revision_input(root.path(), 1, revision);
+        hybrid(&mut store, root.path(), &cfg, &sql, false);
+        assert_progressed(&store, &text, previous_digest);
+        let current = store.get_node(&old).unwrap().unwrap();
+        assert_eq!(current.location.file, original.location.file);
+        assert_eq!(
+            current.location.span.start_line,
+            original.location.span.start_line
+        );
+        assert_eq!(
+            current.location.span.end_line,
+            original.location.span.end_line
+        );
+        assert_eq!(current.name, "total");
+        assert_eq!(current.kind, NodeKind::Function);
         assert_eq!(store.node_semantics(&old).unwrap(), fields);
         assert_eq!(store.annotations(&old).unwrap(), annotations);
+        assert!(store.get_node(&SymbolId::from(NEW_JS)).unwrap().is_none());
+        recorded_call(&store, &old);
     }
 }
 
 #[test]
-fn semantic_claim_on_real_ordinal_holds_complete_hybrid_family_707() {
+fn semantic_claim_on_real_ordinal_keeps_its_definition_and_family_progress_707() {
     protected_hybrid(false);
 }
 
 #[test]
-fn typed_annotation_on_real_ordinal_holds_complete_hybrid_family_707() {
+fn typed_annotation_on_real_ordinal_keeps_its_definition_and_family_progress_707() {
     protected_hybrid(true);
 }
 
+fn protected_ordinals_progress(sparse: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let cfg = config(state.path());
+    let mut store = SqliteStore::in_memory().unwrap();
+    legacy_seed(&mut store, root.path(), &cfg, 64);
+    if sparse {
+        let removed: Vec<_> = (1..64).map(ordinal).collect();
+        assert_eq!(store.remove_nodes(&removed).unwrap(), 63);
+        for id in &removed {
+            assert!(store.get_node(id).unwrap().is_none());
+        }
+    }
+    let ids = if sparse {
+        vec![ordinal(64)]
+    } else {
+        vec![ordinal(1), ordinal(64)]
+    };
+    for id in &ids {
+        store
+            .annotate(
+                id,
+                Annotation::new("requirement", "ordinal", format!("keep {id}")),
+            )
+            .unwrap();
+        store
+            .set_node_semantics(
+                id,
+                Some("protected legacy definition"),
+                Some("REQ-ORDINALS"),
+                None,
+            )
+            .unwrap();
+    }
+    let protected: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            (
+                id.clone(),
+                store.get_node(id).unwrap().unwrap(),
+                store.node_semantics(id).unwrap(),
+                store.annotations(id).unwrap(),
+            )
+        })
+        .collect();
+    store.meta_set_key("id_scheme", "3");
+    for revision in 1..=2 {
+        let previous_digest = store.file_digest(FAMILY[1]).unwrap();
+        let (text, sql) = revision_input(root.path(), 64, revision);
+        hybrid(&mut store, root.path(), &cfg, &sql, false);
+        assert_progressed(&store, &text, previous_digest);
+        for (id, original, fields, annotations) in &protected {
+            let current = store.get_node(id).unwrap().unwrap();
+            assert_eq!(current.location.file, original.location.file);
+            assert_eq!(
+                current.location.span.start_line,
+                original.location.span.start_line
+            );
+            assert_eq!(
+                current.location.span.end_line,
+                original.location.span.end_line
+            );
+            assert_eq!(current.name, original.name);
+            assert_eq!(current.kind, original.kind);
+            assert_eq!(store.node_semantics(id).unwrap(), *fields);
+            assert_eq!(store.annotations(id).unwrap(), *annotations);
+            assert!(store.all_edges().unwrap().iter().any(|edge| {
+                edge.kind == EdgeKind::Contains
+                    && edge.source == SymbolId::from("file . src/js/sum.js:")
+                    && edge.target == *id
+            }));
+        }
+        let definitions = GraphRead::all_nodes(&store)
+            .unwrap()
+            .into_iter()
+            .filter(|node| {
+                node.location.file == FAMILY[1]
+                    && node.name == "total"
+                    && node.kind == NodeKind::Function
+            })
+            .count();
+        assert_eq!(
+            definitions, 64,
+            "each recorded occurrence still has a definition"
+        );
+        recorded_call(&store, &ordinal(1));
+    }
+}
+
 #[test]
-fn sparse_real_ordinal_64_is_protected_after_63_missing_ids_707() {
+fn protected_first_and_last_ordinals_keep_both_actual_definitions_and_progress_707() {
+    protected_ordinals_progress(false);
+}
+
+#[test]
+fn sparse_real_ordinal_64_keeps_its_surviving_definition_and_progress_707() {
+    protected_ordinals_progress(true);
+}
+
+#[test]
+fn removed_ordinal_64_uses_drop_recovery_without_moving_its_claim_707() {
     let root = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let cfg = config(state.path());
@@ -341,27 +481,60 @@ fn sparse_real_ordinal_64_is_protected_after_63_missing_ids_707() {
     let removed: Vec<_> = (1..64).map(ordinal).collect();
     let last = ordinal(64);
     let observed = store.get_node(&last).unwrap().unwrap();
+    assert!(
+        observed.location.span.start_line > 2,
+        "the actual last-block definition is not the first one"
+    );
     assert_eq!(store.remove_nodes(&removed).unwrap(), 63);
-    for id in &removed {
-        assert!(store.get_node(id).unwrap().is_none());
-    }
-    assert_eq!(store.get_node(&last).unwrap(), Some(observed));
     store
         .annotate(
             &last,
-            Annotation::new("requirement", "sparse", "retain at the bound"),
+            Annotation::new("requirement", "removed", "retain at the old identity"),
+        )
+        .unwrap();
+    store
+        .set_node_semantics(
+            &last,
+            Some("removed last-block description"),
+            Some("REQ-REMOVED-LAST"),
+            None,
         )
         .unwrap();
     let annotations = store.annotations(&last).unwrap();
-    let before = family_snapshot(&store);
+    let previous_digest = store.file_digest(FAMILY[1]).unwrap();
     sources(root.path(), 1);
     store.meta_set_key("id_scheme", "3");
+    crate::SEMANTICS_DROPS.with(|notes| notes.borrow_mut().clear());
     hybrid(&mut store, root.path(), &cfg, SQL_ONE, false);
-    assert_held(&store, &before);
-    assert_eq!(store.annotations(&last).unwrap(), annotations);
+    assert_progressed(&store, SUM, previous_digest);
+    assert!(
+        store.get_node(&last).unwrap().is_none(),
+        "the last-block definition really left the source"
+    );
+    assert!(store.node_semantics(&last).unwrap().is_none());
+    assert_eq!(
+        store.annotations(&last).unwrap(),
+        annotations,
+        "typed rows stay at the old SID under the existing deletion contract"
+    );
+    let current = SymbolId::from(NEW_JS);
+    assert!(store.annotations(&current).unwrap().is_empty());
+    assert!(
+        store
+            .node_semantics(&current)
+            .unwrap()
+            .is_none_or(|fields| fields == Default::default())
+    );
+    crate::SEMANTICS_DROPS.with(|notes| {
+        assert_eq!(
+            &*notes.borrow(),
+            &[format!("SEMANTICS-DROPPED: 1 symbol(s) in {}", FAMILY[1])]
+        )
+    });
+    recorded_call(&store, &current);
 }
 
-fn protected_singleton_survives_repeated_retries(interrupt: bool) {
+fn protected_singleton_survives_repeated_edits(interrupt: bool) {
     let root = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let db = state.path().join("index.db");
@@ -374,10 +547,17 @@ fn protected_singleton_survives_repeated_retries(interrupt: bool) {
             Annotation::new("requirement", "survivor", "retain old ordinal"),
         )
         .unwrap();
-    let node = store.get_node(&old).unwrap();
+    store
+        .set_node_semantics(
+            &old,
+            Some("surviving definition"),
+            Some("REQ-SURVIVOR"),
+            None,
+        )
+        .unwrap();
+    let original = store.get_node(&old).unwrap().unwrap();
+    let fields = store.node_semantics(&old).unwrap();
     let annotations = store.annotations(&old).unwrap();
-    let content = store.file_content(FAMILY[1]).unwrap();
-    let digest = store.file_digest(FAMILY[1]).unwrap();
     std::fs::remove_file(root.path().join(FAMILY[0])).unwrap();
     if interrupt {
         let reset = ResetInput;
@@ -391,33 +571,39 @@ fn protected_singleton_survives_repeated_retries(interrupt: bool) {
     }
     drop(store);
     let mut store = SqliteStore::open(&db).unwrap();
-    for _ in 0..2 {
+    for revision in 1..=2 {
+        let previous_digest = store.file_digest(FAMILY[1]).unwrap();
+        let text = format!("{SUM}\n// singleton revision {revision}\n");
+        std::fs::write(root.path().join(FAMILY[1]), &text).unwrap();
         index_path(&mut store, root.path()).unwrap();
+        assert_progressed(&store, &text, previous_digest);
+        let current = store.get_node(&old).unwrap().unwrap();
+        assert_eq!(current.location.file, original.location.file);
         assert_eq!(
-            store.get_node(&old).unwrap(),
-            node,
-            "the singleton keeps the actual legacy node"
+            current.location.span.start_line,
+            original.location.span.start_line
         );
+        assert_eq!(
+            current.location.span.end_line,
+            original.location.span.end_line
+        );
+        assert_eq!(store.node_semantics(&old).unwrap(), fields);
         assert_eq!(store.annotations(&old).unwrap(), annotations);
-        assert_eq!(store.file_content(FAMILY[1]).unwrap(), content);
-        assert_eq!(store.file_digest(FAMILY[1]).unwrap(), digest);
         assert!(
-            store
-                .meta_get_key("unreadable_files")
-                .unwrap()
-                .contains(FAMILY[1])
+            store.get_node(&SymbolId::from(BARE)).unwrap().is_none(),
+            "the protected survivor does not silently change identity"
         );
     }
 }
 
 #[test]
-fn protected_legacy_survivor_stays_held_after_representative_deletion_707() {
-    protected_singleton_survives_repeated_retries(false);
+fn protected_legacy_singleton_keeps_identity_and_progress_after_representative_deletion_707() {
+    protected_singleton_survives_repeated_edits(false);
 }
 
 #[test]
-fn deletion_checkpoint_retry_keeps_protected_legacy_survivor_707() {
-    protected_singleton_survives_repeated_retries(true);
+fn deletion_checkpoint_retry_keeps_protected_legacy_identity_and_progress_707() {
+    protected_singleton_survives_repeated_edits(true);
 }
 
 fn hybrid_fault_holds_without_minting(change_between_reads: bool) {

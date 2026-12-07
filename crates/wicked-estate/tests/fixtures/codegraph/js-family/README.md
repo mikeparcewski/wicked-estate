@@ -12,4 +12,4 @@ Input validation loads these statements with SQLite foreign-key enforcement enab
 
 SQL SHA-256: one-copy `7c8732d59b3be7991c107f8da589c4f813c44416b3ccc7002c9dd9455f23c93c`; 64-copy `642790d94b299d3e364ff8280f0dfcf84780eeaee7135d70a85e7ad305389ec1`.
 
-The cloned sum.cjs File extent matches the recorded sum.js File extent (end_line 5); function spans and recorded call edge 135 are unchanged.
+The transformed sum.cjs File row uses end_line 5, the copied source line count. The upstream recorded sum.js File row uses end_line 6; the cloned File extent is normalized, not a byte-identical copy of that row. Function spans and recorded call edge 135 are unchanged.
