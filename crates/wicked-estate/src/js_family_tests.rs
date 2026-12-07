@@ -1537,8 +1537,8 @@ fn explicit_import_of_same_stem_javascript_exports_binds_only_its_file_711() {
         .map(|edge| edge.target.clone())
         .collect();
     assert_eq!(
-        targets,
-        [other_function.clone()],
+        targets.as_slice(),
+        std::slice::from_ref(&other_function),
         "the explicit import binds only its file: {edges:?}"
     );
     let edge = edges
