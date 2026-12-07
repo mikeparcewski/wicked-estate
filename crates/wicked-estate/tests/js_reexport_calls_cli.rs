@@ -1012,6 +1012,32 @@ export * from './impl.mjs';
 }
 
 #[test]
+fn an_unreadable_route_never_binds_a_class_method_of_the_same_name_720() {
+    // The escaped module spelling marks the bridge incomplete with no readable route. Its class
+    // method is not a module binding, so it never takes the call, whatever the name tiers do.
+    let fixture = Fixture::new(&[
+        ("main.js", MAIN_VIA_LIB),
+        (
+            "lib/bridge.mjs",
+            r#"class Box { f(value) { return 'method'; } }
+export * from './\u0069mpl.mjs';
+"#,
+        ),
+        ("lib/impl.mjs", IMPL_F),
+    ]);
+    for _ in 0..2 {
+        fixture.index();
+        let method = defined(&fixture, "lib/bridge.mjs", "f", NodeKind::Method);
+        let calls = fixture.calls();
+        assert!(
+            calls.iter().all(|edge| edge.target.as_str() != method),
+            "a class method of the re-exporting module took the call: {calls:?}"
+        );
+        assert_not_a_dependent(&fixture, method);
+    }
+}
+
+#[test]
 fn an_exported_local_beside_a_wildcard_without_the_name_still_binds_720() {
     // The wildcard yields no `f`, so the bridge's own `f` is the only binding there is.
     let fixture = Fixture::new(&[
