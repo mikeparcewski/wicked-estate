@@ -4,26 +4,26 @@
 
 ## [0.39.2] — 2026-12-08
 
-Draft release section. Includes merged #709 and #715. Conditional #721/#722 text below must be selected against final accepted main before tagging; this draft is not ready to publish. W is the recorded severity × reach × introduced score; W UNVERIFIED means no individual score was sourced.
+Patch release containing #709, #715, #721 and #722. W is the recorded severity × reach × introduced score; **W UNVERIFIED** means no individual score was sourced.
 
-### Counted corrections in merged source
+### Fixed
 
-| Issue | Change intended to ship | Fix |
+| Issue | Correction | Fix |
 |---|---|---|
 | [#707](https://github.com/mikeparcewski/wicked-estate/issues/707), W10 | Give same-stem JavaScript-family definitions distinct collision identities while preserving protected legacy ownership. | [#709](https://github.com/mikeparcewski/wicked-estate/pull/709) |
 | [#710](https://github.com/mikeparcewski/wicked-estate/issues/710), W12 | Keep typed claims discoverable through the tested representative/owned-slot handoff paths. | [#709](https://github.com/mikeparcewski/wicked-estate/pull/709) |
 | [#713](https://github.com/mikeparcewski/wicked-estate/issues/713), counted W8 portion | Let a returning same-file collision definition reclaim its eligible orphan collision ID and attached claims. Ambiguous legacy/repeated-definition W6 cases remain below. | [#709](https://github.com/mikeparcewski/wicked-estate/pull/709) |
 | [#711](https://github.com/mikeparcewski/wicked-estate/issues/711), W8 | Resolve supported explicit-extension JavaScript/TypeScript imports through recorded module/export routes. | [#715](https://github.com/mikeparcewski/wicked-estate/pull/715) |
+| [#720](https://github.com/mikeparcewski/wicked-estate/issues/720), W10 | Follow the recorded re-export instead of an unexported same-name local or class member. Named/default-local and opaque-default W5 cases remain below. | [#721](https://github.com/mikeparcewski/wicked-estate/pull/721) |
+| [#717](https://github.com/mikeparcewski/wicked-estate/issues/717), W10 | Preserve default-export identity through supported module bindings and forwarding routes, including incremental target appearance, disappearance and designation changes. Ordinary named-import and narrow opaque-default W5 limits remain below. | [#722](https://github.com/mikeparcewski/wicked-estate/pull/722) |
 
 The format-selection and dropped-semantics fixes for #702/#705 already shipped in 0.39.1. They remain part of the upgrade baseline, not new corrections in this patch. Crew invokes an external Estate executable and does not bundle these changes; install or upgrade that binary separately. New package versions trigger re-extraction; a same-version binary replacement requires `index --force`.
 
-### Known limits in merged source
+### Known limits
 
 | Area and source | W | Remaining behavior and mitigation |
 |---|---|---|
-| Re-export collision [#720](https://github.com/mikeparcewski/wicked-estate/issues/720), [#715](https://github.com/mikeparcewski/wicked-estate/pull/715) | **W10 = 5×1×2, introduced** unless conditional #721 is included | An unexported top-level binding or class method sharing a re-exported name can win over the forwarded definition, producing the wrong Calls edge/blast radius. Rename the local definition or import from the defining module. |
-| Default-import collision [#717](https://github.com/mikeparcewski/wicked-estate/issues/717), #715 | **W10 = 5×2×1** unless conditional #722 is included | A default import whose local spelling matches a named export can bind that named export. Expose and import the intended function through an explicit named export; that workaround was executed on 0.39.1. |
-| Released fallback, #715/#709 | W5 = 5×1×1 | When an explicitly named file exists but yields no unique exact definition, released name tiers can select an unrelated same-name definition: unexported names, cyclic barrels, renamed aliases and exportless extension twins are examples. Traversal is bounded at 32 hops/256 states; unsupported/incomplete routes can also fall back. Prefer direct, explicit, unambiguous exports and inspect the graph. This is not a complete ECMAScript export table. Missing-file/root/label escapes retain refusal behavior. |
+| Released fallback, #715/#709 | W5 = 5×1×1 | For ordinary named-import resolution, when an explicitly named file exists but yields no unique exact definition, released name tiers can select an unrelated same-name definition: unexported names, cyclic barrels, renamed aliases and exportless extension twins are examples. Traversal is bounded at 32 hops/256 states; unsupported/incomplete routes can also fall back. Prefer direct, explicit, unambiguous exports and inspect the graph. This is not a complete ECMAScript export table. Missing-file/root/label escapes retain refusal behavior. |
 | Old encoded aliases, #715 | W6 = 3×2×1 | Merely adding a target does not make a plain-name probe discover an older encoded alias. Edit the caller or force re-extraction. |
 | Missing stored context, #715 | W5 = 5×1×1 | A custom/legacy backend with neither recorded context nor parseable source cannot reconstruct import scope from seven stored columns. Supply supported context/source or force re-extraction. Unverifiable recognized scope is refused; read errors propagate. |
 | Repeated definitions [#713](https://github.com/mikeparcewski/wicked-estate/issues/713), [#709](https://github.com/mikeparcewski/wicked-estate/pull/709) | W6 | Identical occurrences that move/reorder/disappear can no longer be matched safely to an old annotated occurrence. Old IDs stay reserved; typed rows are retained and semantic text is printed for deliberate recovery. Inspect the intended occurrence and use `annotate` to reattach fields. In the bounded 65-definition fixture, two reserved legacy ordinals leave one definition unrepresented; the two reported endpoint facts are not two missing definitions. Reduce the ambiguous repeats or give them distinct names. |
@@ -33,6 +33,30 @@ The format-selection and dropped-semantics fixes for #702/#705 already shipped i
 | Postgres and backends without recorded call references, #709 | W6 = 3×1×2, introduced | When an unchanged `.js`, `.jsx`, `.mjs` or `.cjs` caller's parked call becomes resolvable, its Calls edge is written but argument/return value flow is omitted to avoid inventing owner IDs; 0.39.1 produced that flow. Edit or force-re-extract the caller now; a subsequent caller or callee change restores the flow. SQLite is unaffected. |
 | Resource/concurrency boundaries, #709 | W UNVERIFIED | One collision family can exceed normal chunk-size caps; no per-family hard memory ceiling or new concurrent-annotation lock is added. Schedule indexing and annotation separately where those concerns apply and monitor unusually large families. These are operational mitigations, not newly verified limits. |
 | Consumer and backend coverage, #709 | W UNVERIFIED; execution UNVERIFIED | Contract-store checks do not establish an entire live Garden journey or complete Core/Crew product coverage. Non-C PostgreSQL collation parity is unproven. Run the actual consumer/backend journey before claiming that coverage; source inventory is not execution evidence. |
+
+### Re-export limitations
+
+[#721](https://github.com/mikeparcewski/wicked-estate/pull/721) corrects the counted #720 W10 private-local/class-member collision. The remaining cases are distinct from that correction:
+
+- **W5, pre-existing:** absent records, renamed/imported own exports and unreadable routes can still fall back to same-name resolution. Use explicit direct exports and inspect the Calls target.
+- **W5, pre-existing:** converting a module into a barrel while retaining a private local can leave an unchanged caller's old edge until the caller changes or a forced index runs. Edit the caller or force indexing.
+- **W5 = 5×1×1, accepted remaining behavior:** an ordinary named import `f` through a module that both exports local `f` as default and forwards another named `f` can still prefer the local. The same applies with the opaque `{default, "*"}` record. Import directly from the defining module or give the forwarded export a distinct name and inspect the Calls target.
+- **W UNVERIFIED:** without the new record, an older/incomplete file's non-method definition can still bind under the existing fallback. A dotted TypeScript namespace export leaves the record absent. Re-extract with supported captures or use a direct supported export.
+
+### Default-import scope and remaining limits
+
+[#722](https://github.com/mikeparcewski/wicked-estate/pull/722) preserves default-export identity for supported local and forwarded bindings. A sequence default designates its final element only when that element itself is a plain identifier. A default-origin route that later follows a named export uses that export's recorded route; it does not acquire the ordinary named-root fallback described above.
+
+- **W5, retained opaque-default compatibility:** a syntax-proven plain `import f from` call at the initial hop can still select a same-named local beside an opaque default value and a re-export, but only with complete valid route/local-export evidence. The optional `plain_default_import` hint proves the original plain-import syntax. The selected local is not proof of the JavaScript value actually exported. Expose the intended callable through an explicit named export and inspect the Calls target. Named-default specifiers (`import { default as f }`) and explicit or imported-local forwarding do not gain this compatibility fallback.
+- **W UNVERIFIED:** bare modules use the indexed-file heuristic, not package-manager resolution. Prefer explicit relative modules and inspect the selected file.
+- **W UNVERIFIED:** unsupported default forms remain unresolved outside the narrow compatibility rule above. Conflicting or incomplete evidence is refused. Use a supported explicit callable/export form; do not infer a Calls edge from the syntax alone.
+- **W UNVERIFIED; execution UNVERIFIED:** combined default-plus-named import clauses have extractor coverage only, without a dedicated CLI fixture. Validate that journey or split the imports into tested forms.
+- **W UNVERIFIED; execution UNVERIFIED:** actual old-binary/new-binary upgrade and downgrade runs are unproven. Writer-shaped store tests are narrower evidence. Keep a backup and validate the intended binary transition.
+- **W UNVERIFIED:** old custom queries need the current import/export captures. Update those queries and force re-extraction. A same-version binary replacement requires `index --force`; a new release version triggers re-extraction.
+- **W UNVERIFIED:** an older database without readable import evidence retains the legacy gap. Restore readable source/context and re-extract; old parked rows do not establish a safe default target.
+- **W UNVERIFIED:** seven-column parked references, including older stored rows, do not retain the new syntax hint. Import-context recovery restores imports only and does not infer `plain_default_import` from an encoded alias. Fresh caller extraction supplies the syntax proof; edit or force-re-extract the caller when that proof is absent. The source inventory does not establish an opaque-default delete/re-add lifecycle or a complete live consumer journey.
+
+Ordinary named-import fallback remains, including #721's accepted named/default-local and opaque-default W5 cases.
 
 ### Retained limits from 0.39.1
 
@@ -44,39 +68,6 @@ These remain visible when upgrading from the preceding release, although #709/#7
 | An old empty Blaze RuleSet's annotations are not automatically reassigned to new BAL rules. | W UNVERIFIED | Use the dropped identifier/requirement/description output to reattach the intended fields. Deleted-node validation metadata is not restored. |
 | Recovery output is not persistent storage. A crash after commit but before stderr printing can lose the recovery text. | W5 = 5×1×1 | Keep a pre-index backup and capture recovery output. Capturing stderr alone cannot repair a crash before printing. |
 | Printed annotation text can enter caller logs or transcripts; large-drop performance is unverified. | W UNVERIFIED | Handle captured output according to the sensitivity of the annotations and validate large workloads separately. The native regressions do not imply a historical annotated upgrade replay. |
-
-### Conditional change: Estate #721
-
-**If merged:** [#721](https://github.com/mikeparcewski/wicked-estate/pull/721) addresses **#720 W10** by distinguishing a module's locally exported callable from an unexported same-name local before following the re-export. Inclusion depends on acceptance of the corrected final head and its new regression; earlier failed heads are not release evidence.
-
-- **W5, pre-existing:** absent records, renamed/imported own exports and unreadable routes can still fall back to same-name resolution. Use explicit direct exports and inspect the Calls target.
-- **W5, pre-existing:** converting a module into a barrel while retaining a private local can leave an unchanged caller's old edge until the caller changes or a forced index runs. Edit the caller or force indexing.
-- **W5, provisional source-based ruling:** a named import `f` through a module that both exports local `f` as default and forwards another named `f` can still prefer the local. The preparatory source trace is not a candidate CLI execution. Import directly from the defining module or give the forwarded export a distinct name; verify the result. Final combined validation must preserve an honest statement of this residual.
-- **W UNVERIFIED:** without the new record, an older/incomplete file's non-method definition can still bind under the existing fallback. A dotted TypeScript namespace export leaves the record absent. Re-extract with supported captures or use a direct supported export.
-- **W UNVERIFIED; execution UNVERIFIED:** an exported value without a callable node beside a same-named class-field arrow might bind the field. This fixture has not been run. Use a directly exported callable with a distinct name and inspect the graph; do not claim the suspected shape is supported.
-
-**If parked:** #720 remains **W10 = 5×1×2** in the patch. An explicit import through a re-export module can bind its private same-name definition. Rename that local or import directly from the defining module. #722 may proceed separately only after fresh validation against main without #721; its default-import correction does not fix #720.
-
-### Conditional change: Estate #722
-
-**If merged:** [#722](https://github.com/mikeparcewski/wicked-estate/pull/722) addresses **#717 W10** by preserving default-export identity through supported module bindings and forwarding routes, including the tested incremental appearance/disappearance/designation changes. Final-main CI and the scoped integration check are required whether #721 ships or is parked. The currently accepted standalone head is not proof of that later combination.
-
-The following #722 limits have **W UNVERIFIED** in its body:
-
-- Bare modules use the indexed-file heuristic, not package-manager resolution. Prefer explicit relative modules and inspect the selected file.
-- Anonymous/expression default exports and conflicting or unsupported evidence remain unresolved. Use a supported explicit callable/export form; do not infer a Calls edge from the syntax alone.
-- Combined default-plus-named import clauses have extractor coverage only, without a dedicated CLI fixture. Validate that journey or split the imports into tested forms.
-- Actual old-binary/new-binary upgrade and downgrade runs are unproven. Writer-shaped store tests are narrower evidence. Keep a backup and validate the intended binary transition.
-- Old custom queries need the current import/export captures. Update those queries and force re-extraction. Replacing a binary at the same version requires `index --force`; changing the release version triggers re-extraction.
-- An older database without readable import evidence retains the legacy gap. Restore readable source/context and re-extract; old parked rows are not evidence of a safe default target.
-
-Ordinary named-import fallback remains, including the W5 limits above; #720 remains W10 if #721 is parked.
-
-**If parked:** #717 remains **W10 = 5×2×1**. A default alias matching a named export can yield that named export's Calls edge and blast radius. Expose and use an explicit named export for the intended target. This workaround was verified on 0.39.1; it does not imply arbitrary re-export chains are correct.
-
-### Release verification still required
-
-Prepare and validate the chosen version from accepted final main. After publication, replay the required identity/import cases against the published package before closing the affected issues. Retain #713's W6 disclosures even when its counted W8 case is resolved. No merge, tag, live consumer replay, package upgrade or release completion is claimed by this draft.
 
 ## [0.39.1] — 2026-12-07
 

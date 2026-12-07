@@ -739,16 +739,26 @@ fn explicit_relative_conventions(
     index: &dyn SymbolIndex,
     module: &str,
 ) -> Option<&'static relative_import::LanguageConventions> {
-    use relative_import::{ImportConventions, SpecExt, parse_spec_ext};
+    use relative_import::{SpecExt, parse_spec_ext};
     if !(module.starts_with("./") || module.starts_with("../")) {
         return None;
     }
-    static CONVENTIONS: std::sync::OnceLock<ImportConventions> = std::sync::OnceLock::new();
-    let caller = index.get(&r.from)?;
-    let conv = CONVENTIONS
-        .get_or_init(ImportConventions::embedded)
-        .for_language(caller.language.as_str())?;
+    let conv = caller_import_conventions(r, index)?;
     matches!(parse_spec_ext(module, conv).1, SpecExt::Known(_)).then_some(conv)
+}
+
+fn caller_import_conventions(
+    r: &UnresolvedRef,
+    index: &dyn SymbolIndex,
+) -> Option<&'static relative_import::LanguageConventions> {
+    let caller = index.get(&r.from)?;
+    embedded_import_conventions().for_language(caller.language.as_str())
+}
+
+fn embedded_import_conventions() -> &'static relative_import::ImportConventions {
+    static CONVENTIONS: std::sync::OnceLock<relative_import::ImportConventions> =
+        std::sync::OnceLock::new();
+    CONVENTIONS.get_or_init(relative_import::ImportConventions::embedded)
 }
 
 /// Select the first EXISTING file in the configured extension order, before looking for an
@@ -760,7 +770,10 @@ fn explicit_relative_file(
     files: &std::collections::HashSet<String>,
     scope_prefix: Option<&str>,
 ) -> Option<String> {
-    use relative_import::{SpecExt, join_with_root_guard, normalise_seps, parse_spec_ext};
+    use relative_import::{
+        SpecExt, directory_spec, index_path, join_with_root_guard, normalise_seps, parse_spec_ext,
+    };
+    let module = directory_spec(module);
     let file = normalise_seps(file);
     // Match RelativeImportResolver: a repository label is not a directory that `..` may pop.
     let relative_file = match scope_prefix {
@@ -768,15 +781,16 @@ fn explicit_relative_file(
         None => file.as_str(),
     };
     let joined = join_with_root_guard(dir_of(relative_file), module)?;
+    let root_directory = joined.is_empty();
     let joined = match scope_prefix {
         Some(prefix) => format!("{prefix}{joined}"),
         None => joined,
     };
     let mut probes = Vec::new();
-    if module.ends_with('/') {
+    if module.ends_with('/') || root_directory {
         for base in &conv.index_names {
             for extension in &conv.probe_exts {
-                probes.push(format!("{joined}/{base}.{extension}"));
+                probes.push(index_path(&joined, base, extension));
             }
         }
     } else {
@@ -800,7 +814,7 @@ fn explicit_relative_file(
                 }
                 for base in &conv.index_names {
                     for extension in &conv.probe_exts {
-                        probes.push(format!("{joined}/{base}.{extension}"));
+                        probes.push(index_path(&joined, base, extension));
                     }
                 }
             }
@@ -811,11 +825,123 @@ fn explicit_relative_file(
         .find(|candidate| files.contains(candidate))
 }
 
+type BareModuleCandidates = std::collections::HashMap<(String, Option<String>), Vec<String>>;
+
 /// File facts are captured by the actual extractor. A re-export is a route to another file,
 /// never permission to search the whole repository for a matching name.
 struct ImportFiles {
     paths: std::collections::HashSet<String>,
     files: std::collections::HashMap<String, Node>,
+    bare_candidates: std::cell::RefCell<BareModuleCandidates>,
+    #[cfg(test)]
+    bare_candidate_visits: std::cell::Cell<usize>,
+}
+
+enum DefaultDesignation<'a> {
+    Local(&'a str),
+    Forward { imported: &'a str, module: &'a str },
+}
+
+/// Validate the complete designation before resolving any surviving name. Null means an
+/// unsupported designation, not permission to discard it and select another default.
+fn default_designation(owner: &Node) -> Option<DefaultDesignation<'_>> {
+    if owner
+        .metadata
+        .get("js_reexports_incomplete")
+        .is_some_and(|value| value.as_bool() != Some(false))
+    {
+        return None;
+    }
+    let locals = match owner.metadata.get("default_export") {
+        Some(serde_json::Value::Array(values)) => values.as_slice(),
+        None => &[],
+        _ => return None,
+    };
+    let routes = match owner.metadata.get("js_reexports") {
+        Some(serde_json::Value::Array(values)) => values.as_slice(),
+        None => &[],
+        _ => return None,
+    };
+    let mut designation = None;
+    for local in locals {
+        let name = local.as_str().filter(|name| !name.is_empty())?;
+        if designation.is_some() {
+            return None;
+        }
+        designation = Some(DefaultDesignation::Local(name));
+    }
+    for route in routes {
+        let exported = route
+            .get("exported")?
+            .as_str()
+            .filter(|name| !name.is_empty())?;
+        let imported = route.get("imported")?;
+        let module = route
+            .get("module")?
+            .as_str()
+            .filter(|module| !module.is_empty())?;
+        if !imported.is_null() && imported.as_str().is_none_or(str::is_empty) {
+            return None;
+        }
+        if exported == "default" {
+            if designation.is_some() {
+                return None;
+            }
+            let imported = imported.as_str().filter(|name| *name != "*")?;
+            designation = Some(DefaultDesignation::Forward { imported, module });
+        }
+    }
+    designation
+}
+
+/// Retain #720's opaque-default compatibility only for the original plain import syntax.
+/// Missing syntax evidence, conflicting defaults, and malformed routes cannot authorize it.
+fn plain_opaque_default_local<'a>(owner: &Node, reference: &'a UnresolvedRef) -> Option<&'a str> {
+    if reference
+        .hints
+        .get("plain_default_import")
+        .and_then(|value| value.as_bool())
+        != Some(true)
+        || !matches!(
+            owner
+                .metadata
+                .get("default_export")
+                .and_then(|value| value.as_array())
+                .map(Vec::as_slice),
+            Some([serde_json::Value::Null])
+        )
+        || !owner
+            .metadata
+            .get("js_reexports")
+            .and_then(|value| value.as_array())
+            .is_some_and(|routes| !routes.is_empty())
+        || !owner
+            .metadata
+            .get("js_local_exports")
+            .and_then(|value| value.as_array())
+            .is_some_and(|exports| {
+                exports.iter().any(|export| {
+                    export.get("exported").and_then(|value| value.as_str()) == Some("default")
+                        && export.get("local").and_then(|value| value.as_str()) == Some("*")
+                })
+            })
+    {
+        return None;
+    }
+    let (local, original, _) = import_call(reference)?;
+    if original != "default" {
+        return None;
+    }
+    // Reuse complete route/default validation. Replacing the one opaque value is the only
+    // concession; a second default route or incomplete/malformed route still refuses.
+    let mut checked = owner.clone();
+    checked
+        .metadata
+        .insert("default_export".into(), serde_json::json!([local]));
+    match default_designation(&checked) {
+        Some(DefaultDesignation::Local(name)) if name == local => Some(local),
+        _ => None,
+    }
 }
 
 impl ImportFiles {
@@ -834,7 +960,59 @@ impl ImportFiles {
                 files.insert(path, node);
             }
         }
-        Ok(Self { paths, files })
+        Ok(Self {
+            paths,
+            files,
+            bare_candidates: Default::default(),
+            #[cfg(test)]
+            bare_candidate_visits: Default::default(),
+        })
+    }
+
+    /// A bare module's file inventory is independent of the caller's local alias. Cache
+    /// misses too, and scope before matching so another repository cannot supply a default.
+    fn bare_files(&self, module: &str, scope_prefix: Option<&str>) -> Vec<String> {
+        let key = (module.to_string(), scope_prefix.map(str::to_string));
+        if let Some(candidates) = self.bare_candidates.borrow().get(&key) {
+            return candidates.clone();
+        }
+        let mut candidates: Vec<_> = self
+            .files
+            .keys()
+            .filter(|file| {
+                #[cfg(test)]
+                self.bare_candidate_visits
+                    .set(self.bare_candidate_visits.get() + 1);
+                scope_prefix.is_none_or(|prefix| file.starts_with(prefix))
+                    && file_matches_module(file, "", module)
+            })
+            .cloned()
+            .collect();
+        candidates.sort();
+        self.bare_candidates
+            .borrow_mut()
+            .insert(key, candidates.clone());
+        candidates
+    }
+
+    fn route_files(
+        &self,
+        file: &str,
+        module: &str,
+        conv: &relative_import::LanguageConventions,
+        scope_prefix: Option<&str>,
+        default_origin: bool,
+    ) -> Vec<String> {
+        let module = relative_import::directory_spec(module);
+        if module.starts_with("./") || module.starts_with("../") {
+            explicit_relative_file(file, module, conv, &self.paths, scope_prefix)
+                .into_iter()
+                .collect()
+        } else if default_origin {
+            self.bare_files(module, scope_prefix)
+        } else {
+            Vec::new()
+        }
     }
 
     fn call_targets(
@@ -848,13 +1026,16 @@ impl ImportFiles {
     ) -> Vec<Node> {
         const MAX_DEPTH: usize = 32;
         const MAX_STATES: usize = 256;
-        static CONVENTIONS: std::sync::OnceLock<relative_import::ImportConventions> =
-            std::sync::OnceLock::new();
-        let conventions = CONVENTIONS.get_or_init(relative_import::ImportConventions::embedded);
+        let conventions = embedded_import_conventions();
+        let default_origin = name == "default";
         let mut pending =
             std::collections::VecDeque::from([(target.to_string(), name.to_string(), 0)]);
         let mut visited = std::collections::HashSet::new();
         let mut found = std::collections::BTreeMap::new();
+        // (#720) Local definitions of a module whose routes do not name them and whose local
+        // export names are not recorded (an older store, or a form the extractor cannot read).
+        // Beside a wildcard route, one wins only if the module exports it, which is unknown.
+        let mut shadowing = std::collections::BTreeMap::new();
         while let Some((file, name, depth)) = pending.pop_front() {
             if !visited.insert((file.clone(), name.clone())) {
                 continue;
@@ -864,92 +1045,218 @@ impl ImportFiles {
             if depth > MAX_DEPTH || visited.len() > MAX_STATES {
                 return Vec::new();
             }
-            let local: Vec<_> = index
-                .by_name(&name)
+            // A default request keeps module-binding identity through renamed forwards.
+            // The extractor marks only the canonical capture, excluding member homonyms
+            // and the Constant/Variable capture that can accompany one arrow Function.
+            let mut forward = None;
+            let local_name = if name == "default" {
+                match self.files.get(&file).and_then(default_designation) {
+                    Some(DefaultDesignation::Local(local)) => Some(local),
+                    Some(DefaultDesignation::Forward { imported, module }) => {
+                        forward = Some((imported, module));
+                        None
+                    }
+                    None => {
+                        let legacy_local = (depth == 0)
+                            .then(|| {
+                                self.files
+                                    .get(&file)
+                                    .and_then(|owner| plain_opaque_default_local(owner, r))
+                            })
+                            .flatten();
+                        match legacy_local {
+                            Some(local) => Some(local),
+                            None => return Vec::new(),
+                        }
+                    }
+                }
+            } else {
+                Some(name.as_str())
+            };
+            let mut local: Vec<_> = local_name
                 .into_iter()
+                .flat_map(|name| index.by_name(name))
                 .filter(|n| {
                     n.symbol != r.from
                         && admissible_target(&r.kind, n)
                         && visible_by_name(&r.kind, n)
                         && family_compatible(index, from_family, n)
                         && relative_import::normalise_seps(&n.location.file) == file
+                        && (!default_origin
+                            || n.metadata.get("module_binding").and_then(|v| v.as_bool())
+                                == Some(true))
                 })
                 .collect();
+            let owner = self.files.get(&file);
+            let incomplete = owner
+                .and_then(|o| o.metadata.get("js_reexports_incomplete"))
+                .and_then(|v| v.as_bool())
+                == Some(true);
+            let routes = owner
+                .and_then(|o| o.metadata.get("js_reexports"))
+                .and_then(|v| v.as_array());
+            // A designated default binds through #717's own evidence above. Named hops still
+            // need #720's route/local shadowing rules, even when the walk began as default.
+            if name != "default" {
+                // (#720) A module that re-exports names binds them through its routes, not through a
+                // same-named definition of its own, and a class member is never a module binding.
+                if routes.is_some() || incomplete {
+                    local.retain(|n| n.kind != NodeKind::Method);
+                }
+                let exports = owner
+                    .and_then(|o| o.metadata.get("js_local_exports"))
+                    .and_then(|v| v.as_array());
+                // Preserve #720's raw-name compatibility only for ordinary named-root lookups.
+                // A default-origin walk has explicit export identity: after a named forward,
+                // a default-only local is not evidence that the requested named export is local.
+                let default_local = !default_origin
+                    && exports.is_some_and(|exports| {
+                        exports.iter().any(|e| {
+                            e["exported"].as_str() == Some("default")
+                                && e["local"].as_str() == Some(name.as_str())
+                        })
+                    });
+                // A default export the extractor could not read as a plain identifier (`(f)`,
+                // `(0, f)`, `f as any`) may be this local.
+                let opaque_default = !default_origin
+                    && !local.is_empty()
+                    && exports.is_some_and(|exports| {
+                        exports.iter().any(|e| {
+                            e["exported"].as_str() == Some("default")
+                                && e["local"].as_str() == Some("*")
+                        })
+                    });
+                if opaque_default {
+                    // The local stays bound, as it was before #720.
+                } else if !default_local
+                    && routes.is_some_and(|routes| {
+                        routes
+                            .iter()
+                            .any(|route| route["exported"].as_str() == Some(name.as_str()))
+                    })
+                {
+                    // `export { f } from` beside an exported local `f` is a duplicate export, so a
+                    // local `f` here is never the module's `f`.
+                    local.clear();
+                } else if let Some(exports) = exports {
+                    let own: Vec<_> = exports
+                        .iter()
+                        .filter(|e| {
+                            e["exported"].as_str() == Some(name.as_str())
+                                || (!default_origin
+                                    && e["exported"].as_str() == Some("default")
+                                    && e["local"].as_str() == Some(name.as_str()))
+                        })
+                        .collect();
+                    if own.is_empty() {
+                        // An unexported local gives way to the routes.
+                        local.clear();
+                    } else if local.is_empty()
+                        || own
+                            .iter()
+                            .any(|e| e["local"].as_str() != Some(name.as_str()))
+                    {
+                        // The module's own export of `N` shadows every wildcard, but it is a renamed
+                        // local, an imported binding or a value with no callable definition here,
+                        // which exact traversal does not model.
+                        return Vec::new();
+                    }
+                    // Otherwise the exported local binds and shadows any wildcard.
+                } else if routes.is_some() && !incomplete {
+                    shadowing.extend(local.drain(..).map(|n| (n.symbol.clone(), n)));
+                }
+            }
             if !local.is_empty() {
                 for node in local {
                     found.insert(node.symbol.clone(), node);
                 }
                 continue;
             }
+            if name == "default" && forward.is_none() {
+                continue; // A designated local with no canonical definition cannot guess.
+            }
             let Some(owner) = self.files.get(&file) else {
                 continue;
             };
-            if owner
-                .metadata
-                .get("js_reexports_incomplete")
-                .and_then(|v| v.as_bool())
-                == Some(true)
-            {
+            if incomplete {
                 return Vec::new();
             }
-            let Some(routes) = owner
-                .metadata
-                .get("js_reexports")
-                .and_then(|v| v.as_array())
-            else {
-                continue;
-            };
             let Some(conv) = conventions.for_language(owner.language.as_str()) else {
                 continue;
             };
-            // An explicit name takes precedence over wildcard exports. Wildcards never
-            // forward default; unsupported shapes contribute no route.
-            let has_named = routes
-                .iter()
-                .any(|route| route["exported"].as_str() == Some(name.as_str()));
-            for route in routes {
-                if route["exported"].as_str() == Some(name.as_str()) && route["imported"].is_null()
-                {
-                    return Vec::new();
-                }
-                let (Some(exported), Some(imported), Some(module)) = (
-                    route["exported"].as_str(),
-                    route["imported"].as_str(),
-                    route["module"].as_str(),
-                ) else {
+            let mut selected_routes = Vec::new();
+            if let Some(route) = forward {
+                selected_routes.push(route);
+            } else {
+                let Some(routes) = owner
+                    .metadata
+                    .get("js_reexports")
+                    .and_then(|v| v.as_array())
+                else {
                     continue;
                 };
-                let next_name = if has_named {
-                    if exported != name {
-                        continue;
-                    }
-                    // Renamed re-exports remain outside this regression correction.
-                    // Refusing them must not expose an unrelated same-named definition.
-                    if imported != exported {
+                // Ordinary named-root routing is unchanged. Only a default-origin walk
+                // may follow exact renamed steps, retaining canonical binding checks.
+                let has_named = routes
+                    .iter()
+                    .any(|route| route["exported"].as_str() == Some(name.as_str()));
+                for route in routes {
+                    if route["exported"].as_str() == Some(name.as_str())
+                        && route["imported"].is_null()
+                    {
                         return Vec::new();
                     }
-                    imported
-                } else if exported == "*" && imported == "*" && name != "default" {
-                    &name
-                } else {
-                    continue;
-                };
-                if !(module.starts_with("./") || module.starts_with("../")) {
+                    let (Some(exported), Some(imported), Some(module)) = (
+                        route["exported"].as_str(),
+                        route["imported"].as_str(),
+                        route["module"].as_str(),
+                    ) else {
+                        if default_origin {
+                            return Vec::new();
+                        }
+                        continue;
+                    };
+                    let next_name = if has_named {
+                        if exported != name {
+                            continue;
+                        }
+                        if imported != exported && !default_origin {
+                            return Vec::new();
+                        }
+                        imported
+                    } else if exported == "*" && imported == "*" && name != "default" {
+                        &name
+                    } else {
+                        continue;
+                    };
+                    selected_routes.push((next_name, module));
+                }
+            }
+            for (next_name, module) in selected_routes {
+                let next_files =
+                    self.route_files(&file, module, conv, scope_prefix, default_origin);
+                if next_files.is_empty() {
+                    // An unavailable branch could hide another target. Do not choose from
+                    // an incomplete module inventory, including in default-origin walks.
                     return Vec::new();
                 }
-                if let Some(next_file) =
-                    explicit_relative_file(&file, module, conv, &self.paths, scope_prefix)
-                {
+                for next_file in next_files {
                     if pending.len() >= MAX_STATES {
                         return Vec::new();
                     }
                     pending.push_back((next_file, next_name.to_string(), depth + 1));
-                } else {
-                    // An unavailable branch could export the same name. Do not choose a
-                    // different wildcard branch using an incomplete module inventory.
-                    return Vec::new();
                 }
             }
+        }
+        // (#720) An unexported local loses to `export *`, an exported one wins, and the index
+        // cannot tell them apart: with both a local and a routed target, the caller falls back to
+        // the name tiers (#715). A local with no routed rival is the only binding there is.
+        if !shadowing.is_empty() {
+            return if found.is_empty() {
+                shadowing.into_values().collect()
+            } else {
+                Vec::new()
+            };
         }
         found.into_values().collect()
     }
@@ -971,20 +1278,36 @@ fn stem_of(path: &str) -> &str {
 /// 1. After resolving `module_spec` against `ref_dir`:
 ///    - For relative specs (`./x`, `../x`): compute the logical path by joining `ref_dir/module_spec`,
 ///      then check if `cand_file` (without extension) ends with that logical stem, or equals it.
-/// 2. For bare module names (no leading `.`): match if `cand_file`'s path (without extension)
+/// 2. Other specifiers are bare module names: match if `cand_file`'s path (without extension)
 ///    has a component equal to the module name (suffix match), or ends with it after the last `/`.
 ///
 /// Returns `true` when the candidate is a plausible definition site for `module_spec`.
-fn file_matches_module(cand_file: &str, ref_dir: &str, module_spec: &str) -> bool {
+/// The indexer also uses this predicate to refresh bare-module default imports. Exact relative
+/// imports use `RelativeImportResolver` and its configured probes/root guard instead.
+/// `.`/`..` are relative directory specs; a dot-leading name such as `.package` is bare.
+/// Both stored `/` paths and Windows `\` paths are accepted. Bare matching with already
+/// normalized paths allocates nothing.
+pub fn file_matches_module(cand_file: &str, ref_dir: &str, module_spec: &str) -> bool {
+    fn slash_path(path: &str) -> std::borrow::Cow<'_, str> {
+        if path.contains('\\') {
+            path.replace('\\', "/").into()
+        } else {
+            path.into()
+        }
+    }
+    let cand_file = slash_path(cand_file);
+    let ref_dir = slash_path(ref_dir);
+    let module_spec = slash_path(module_spec);
+    let module_spec = relative_import::directory_spec(&module_spec);
     // Strip extension from candidate file path — we compare path stems.
     let cand_stem = match cand_file.rsplit_once('.') {
         Some((stem, _)) => stem,
-        None => cand_file,
+        None => cand_file.as_ref(),
     };
     // Also strip a trailing `/index` component (JS index file convention).
     let cand_stem = cand_stem.trim_end_matches("/index");
 
-    if module_spec.starts_with('.') {
+    if module_spec.starts_with("./") || module_spec.starts_with("../") {
         // Relative import: resolve against ref_dir.
         // Build a logical path by joining ref_dir + "/" + module_spec, then normalise.
         let joined = if ref_dir.is_empty() {
@@ -996,15 +1319,17 @@ fn file_matches_module(cand_file: &str, ref_dir: &str, module_spec: &str) -> boo
         let logical = normalise_relative_path(&joined);
         // The logical path is already extension-free (module_spec has no extension).
         // Match if the candidate stem equals the logical path or ends with it after a '/'.
-        cand_stem == logical || cand_stem.ends_with(&format!("/{logical}"))
+        cand_stem
+            .strip_suffix(logical.as_str())
+            .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('/'))
     } else {
         // Bare module name (e.g. "react", "lodash", "mypackage/utils").
         // Match by suffix: the candidate file path (without ext) ends with the module name,
         // or a path component equals it — handles monorepo package structures.
         let spec_stem = stem_of(module_spec);
-        cand_stem == spec_stem
-            || cand_stem.ends_with(&format!("/{spec_stem}"))
-            || cand_stem.ends_with(&format!("\\{spec_stem}"))
+        cand_stem
+            .strip_suffix(spec_stem)
+            .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('/'))
     }
 }
 
@@ -1033,10 +1358,20 @@ fn normalise_relative_path(path: &str) -> String {
 ///    restricted to Function/Method/Constructor targets.
 /// 3. Remove self-candidates.
 /// 4. Recognized explicit relative extensions select the first existing full path from the
-///    importer's configured extension order. Follow the selected file's parsed named or
-///    wildcard re-exports through exact rooted paths (32 hops/256 states maximum), and require
-///    one final definition family. Other specs retain [`file_matches_module`]'s existing
-///    stem/suffix behavior.
+///    importer's configured extension order. Follow the selected file's parsed named or wildcard
+///    re-exports through exact rooted paths (32 hops/256 states maximum), and require one final
+///    definition family. A re-exporting file's own definition of `N` is never its route's stand-in
+///    (#720). Beside a named route for `N` it is not the module's `N` unless it is the module's
+///    default export (a default import looks that up by the local's name), and a class member never
+///    is. Otherwise the file's recorded `js_local_exports` decide: an exported local `N` (also one
+///    exported as `default`) binds, an unexported one gives way to the routes, and an own export of
+///    `N` that is not a local `N` here (a rename, an imported binding) refuses the exact result,
+///    since it shadows the routes but is not modeled. A default export that is not a plain
+///    identifier (`(f)`, `(0, f)`, `f as any`) may be the local `N`, so `N` stays bound. Without
+///    that record, a local beside wildcard routes counts only when they yield no target (with
+///    both, step 6 applies), and in a file whose routes cannot all be read a definition other than
+///    a class member still binds. Other specs retain [`file_matches_module`]'s existing stem/suffix
+///    behavior.
 /// 5. If one overload family matches → emit an edge per member at `ImportMap` confidence with
 ///    `metadata["via"] = "import-map"`.
 /// 6. If an explicit file exists but yields zero or multiple overload families, resolve through
@@ -1058,8 +1393,11 @@ fn normalise_relative_path(path: &str) -> String {
 /// File nodes. When the named file exists but yields no single definition, resolution falls
 /// back to 0.39.1's name resolution, including its known wrong targets for unexported names,
 /// cyclic barrels and renamed re-exports whose aliases name unrelated definitions. The fallback
-/// does not invoke `InfraResolver`. Direct-file names still do not model a complete ECMAScript
-/// export table (including default imports).
+/// does not invoke `InfraResolver`. Default imports instead retain the export name `default`
+/// and require one complete File designation. Only canonical `module_binding` definitions may
+/// satisfy it; exact forwarding may rename steps while retaining that requirement. Default
+/// requests never use the local-name fallback. Bare candidate file lists (including misses)
+/// are cached per invocation and repository scope. This is not a complete export table.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ImportMapResolver;
 
@@ -1103,24 +1441,39 @@ impl ImportMapResolver {
             let Some((local, original, module_src)) = import_call(r) else {
                 continue;
             };
-            let explicit_file =
-                if let Some(conv) = explicit_relative_conventions(r, index, module_src) {
-                    if files.is_none() {
-                        files = Some(ImportFiles::build(index)?);
-                    }
-                    let Some(target) = explicit_relative_file(
-                        &r.location.file,
-                        module_src,
-                        conv,
-                        &files.as_ref().expect("built above").paths,
-                        scope_prefix,
-                    ) else {
-                        continue;
-                    };
-                    Some(target)
-                } else {
-                    None
+            let module_src = relative_import::directory_spec(module_src);
+            let default_import =
+                original == "default" && caller_import_conventions(r, index).is_some();
+            if default_import
+                && scope_prefix.is_some_and(|prefix| {
+                    !relative_import::normalise_seps(&r.location.file).starts_with(prefix)
+                })
+            {
+                continue;
+            }
+            let conventions = if default_import {
+                caller_import_conventions(r, index)
+                    .filter(|_| module_src.starts_with("./") || module_src.starts_with("../"))
+            } else {
+                explicit_relative_conventions(r, index, module_src)
+            };
+            let explicit_file = if let Some(conv) = conventions {
+                if files.is_none() {
+                    files = Some(ImportFiles::build(index)?);
+                }
+                let Some(target) = explicit_relative_file(
+                    &r.location.file,
+                    module_src,
+                    conv,
+                    &files.as_ref().expect("built above").paths,
+                    scope_prefix,
+                ) else {
+                    continue;
                 };
+                Some(target)
+            } else {
+                None
+            };
 
             // Exact-file imports retain the D1 Calls keep-set (including classes and
             // function-valued bindings). Legacy module guessing stays callable-only.
@@ -1150,10 +1503,33 @@ impl ImportMapResolver {
                     scope_prefix,
                     from_fam.as_deref(),
                 )
+            } else if default_import {
+                if files.is_none() {
+                    files = Some(ImportFiles::build(index)?);
+                }
+                let files = files.as_ref().expect("built above");
+                files
+                    .bare_files(module_src, scope_prefix)
+                    .iter()
+                    .flat_map(|file| {
+                        files.call_targets(
+                            file,
+                            "default",
+                            r,
+                            index,
+                            scope_prefix,
+                            from_fam.as_deref(),
+                        )
+                    })
+                    .map(|node| (node.symbol.clone(), node))
+                    .collect::<std::collections::BTreeMap<_, _>>()
+                    .into_values()
+                    .collect()
             } else {
                 module_candidates(original)
             };
-            if explicit_file.is_none() && matched.is_empty() && original != local {
+            if !default_import && explicit_file.is_none() && matched.is_empty() && original != local
+            {
                 matched = module_candidates(local);
             }
 
@@ -1163,7 +1539,7 @@ impl ImportMapResolver {
                 // lookup does not model, or one it refuses. Resolve exactly as 0.39.1 did, through
                 // the name tiers, so no released edge is lost (#715). A missing or root-escaping
                 // file never reaches this point (`explicit_relative_file` returned None above).
-                if explicit_file.is_some() {
+                if !default_import && explicit_file.is_some() {
                     let mut released = r.clone();
                     released.hints.remove("imports");
                     let one = std::slice::from_ref(&released);
@@ -1707,6 +2083,9 @@ pub fn resolve_all_with_coverage(
 }
 
 // ── tests ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod default_import_tests;
 
 #[cfg(test)]
 mod tests {

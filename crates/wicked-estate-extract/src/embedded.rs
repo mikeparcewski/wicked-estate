@@ -132,9 +132,11 @@ pub fn extract_regions(
             _ => None,
         };
         let mut region_language = host.language.clone();
+        let mut default_imports = None;
         if let Some(lang) = mapped {
             match extract_body(host, region, &symbol, &module, lang, body) {
-                Ok(ex) => {
+                Ok((ex, dependencies)) => {
+                    default_imports = dependencies;
                     // A parsed region speaks its embedded language, so code at its top level
                     // (owned by the marker) passes the resolvers' family guard.
                     region_language = Language::new(lang);
@@ -164,6 +166,11 @@ pub fn extract_regions(
         marker
             .metadata
             .insert(PARSED_KEY.into(), parsed.is_some().into());
+        if let Some(dependencies) = default_imports {
+            marker
+                .metadata
+                .insert("default_imports".into(), dependencies);
+        }
         if let Some(r) = &reason {
             marker.metadata.insert(REASON_KEY.into(), r.clone().into());
         }
@@ -194,7 +201,7 @@ fn extract_body(
     module: &str,
     lang: &str,
     body: &str,
-) -> Result<Extraction> {
+) -> Result<(Extraction, Option<serde_json::Value>)> {
     let (extractor, ext) = embedded_extractor(lang)
         .ok_or_else(|| Error::Extraction(format!("language `{lang}` is not wired")))?;
     // The generic extractor returns nothing for a minified or huge text; say so, never claim the
@@ -217,8 +224,37 @@ fn extract_body(
         loc.span = shift(loc.span, base);
     };
     let mut ex = Extraction::default();
+    let mut dependencies = std::collections::BTreeSet::new();
     for mut n in sub.nodes {
         if n.kind == NodeKind::File {
+            // The virtual File is discarded, but its dependencies must still refresh this host
+            // when a default target appears/changes. Export identities stay region-local: never
+            // copy default_export or js_reexports onto a host/marker that a file resolver could
+            // mistake for the module exporting them.
+            if let Some(modules) = n
+                .metadata
+                .get("default_imports")
+                .and_then(serde_json::Value::as_array)
+            {
+                dependencies.extend(
+                    modules
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                );
+            }
+            if let Some(routes) = n
+                .metadata
+                .get("js_reexports")
+                .and_then(serde_json::Value::as_array)
+            {
+                dependencies.extend(
+                    routes
+                        .iter()
+                        .filter_map(|route| route.get("module").and_then(serde_json::Value::as_str))
+                        .map(str::to_owned),
+                );
+            }
             continue;
         }
         relocate(&mut n.location);
@@ -249,7 +285,8 @@ fn extract_body(
             .insert("embedded_region".into(), marker.0.clone().into());
         ex.refs.push(r);
     }
-    Ok(ex)
+    let dependencies = (!dependencies.is_empty()).then(|| serde_json::json!(dependencies));
+    Ok((ex, dependencies))
 }
 
 /// One extractor (and its file extension) per embedded language per process: compiling a
