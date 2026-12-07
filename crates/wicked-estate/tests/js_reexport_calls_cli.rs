@@ -831,12 +831,31 @@ fn defined(fixture: &Fixture, file: &str, name: &str, kind: NodeKind) -> &'stati
     Box::leak(found[0].symbol.as_str().to_string().into_boxed_str())
 }
 
+/// #720: the actual CLI's blast-radius for `id` never reports `main.run`. Unlike `assert_blast`,
+/// this also takes a class method.
+fn assert_not_a_dependent(fixture: &Fixture, id: &str) {
+    let output = fixture.run(&["blast-radius", "--id", id, "--depth", "4", "--json"]);
+    let blast: Value =
+        serde_json::from_slice(&output.stdout).expect("actual CLI blast-radius JSON");
+    assert_eq!(blast["target"], id);
+    assert!(
+        blast["dependents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["id"] != CALLER),
+        "the bridge's own `f` must not report main.run as its dependent: {blast}"
+    );
+}
+
 /// #720: `main.js` calls `f` imported from `bridge`, which re-exports `f` from `impl` and also
-/// defines a same-named function or class method of its own. Each local is checked: it never
-/// takes the edge, and its blast radius never reports `main.run`.
-fn assert_reexport_beats_locals(
+/// defines a same-named `local_kind` (a function or a class method) of its own. The local must
+/// exist, never takes the edge, and its blast radius never reports `main.run`. With `routed` the
+/// call binds the implementation exactly; without it the call stays parked.
+fn assert_reexport_beats_local(
     files: &[(&'static str, &'static str)],
     bridge: &'static str,
+    local_kind: NodeKind,
     impl_file: &'static str,
     routed: bool,
 ) {
@@ -844,41 +863,22 @@ fn assert_reexport_beats_locals(
     for _ in 0..2 {
         // Twice: a second index after a successful one keeps the same edge (standing row d).
         fixture.index();
-        let local_function =
-            fixture.store().all_nodes().unwrap().into_iter().any(|n| {
-                n.kind == NodeKind::Function && n.location.file == bridge && n.name == "f"
-            });
+        let local = defined(&fixture, bridge, "f", local_kind.clone());
         let calls = fixture.calls();
-        let local_path = bridge.trim_end_matches(".mjs");
         assert!(
-            calls
-                .iter()
-                .all(|edge| !edge.target.as_str().contains(local_path)),
+            calls.iter().all(|edge| edge.target.as_str() != local),
             "a local of the re-exporting module took the call: {calls:?}"
         );
-        if local_function {
-            let id = defined(&fixture, bridge, "f", NodeKind::Function);
-            fixture.assert_blast(
-                Expected {
-                    file: bridge,
-                    name: "f",
-                    id,
-                },
-                false,
-            );
-        }
+        assert_not_a_dependent(&fixture, local);
+        let implementation = Expected {
+            file: impl_file,
+            name: "f",
+            id: defined(&fixture, impl_file, "f", NodeKind::Function),
+        };
         if routed {
-            let id = defined(&fixture, impl_file, "f", NodeKind::Function);
-            fixture.assert_bound(
-                "f(value)",
-                "f",
-                Expected {
-                    file: impl_file,
-                    name: "f",
-                    id,
-                },
-                &[],
-            );
+            fixture.assert_bound("f(value)", "f", implementation, &[]);
+        } else {
+            fixture.assert_parked("f(value)", "f", &[implementation]);
         }
     }
 }
@@ -890,7 +890,7 @@ const IMPL_F: &str = "export function f(value) { return 'implementation'; }\n";
 #[test]
 fn a_named_reexport_wins_over_the_modules_unexported_local_720() {
     // The issue's three files: the barrel in a subdirectory, the implementation beside main.
-    assert_reexport_beats_locals(
+    assert_reexport_beats_local(
         &[
             ("main.js", MAIN_VIA_BARREL),
             (
@@ -900,6 +900,7 @@ fn a_named_reexport_wins_over_the_modules_unexported_local_720() {
             ("impl.mjs", IMPL_F),
         ],
         "barrel/bridge.mjs",
+        NodeKind::Function,
         "impl.mjs",
         true,
     );
@@ -907,7 +908,7 @@ fn a_named_reexport_wins_over_the_modules_unexported_local_720() {
 
 #[test]
 fn a_named_reexport_wins_over_a_class_method_of_the_same_name_720() {
-    assert_reexport_beats_locals(
+    assert_reexport_beats_local(
         &[
             ("main.js", MAIN_VIA_BARREL),
             (
@@ -917,6 +918,7 @@ fn a_named_reexport_wins_over_a_class_method_of_the_same_name_720() {
             ("impl.mjs", IMPL_F),
         ],
         "barrel/bridge.mjs",
+        NodeKind::Method,
         "impl.mjs",
         true,
     );
@@ -925,7 +927,7 @@ fn a_named_reexport_wins_over_a_class_method_of_the_same_name_720() {
 #[test]
 fn a_named_reexport_wins_over_the_local_with_the_barrel_beside_the_implementation_720() {
     // The usual layout: the barrel sits next to the implementation, the consumer elsewhere.
-    assert_reexport_beats_locals(
+    assert_reexport_beats_local(
         &[
             ("main.js", MAIN_VIA_LIB),
             (
@@ -935,6 +937,7 @@ fn a_named_reexport_wins_over_the_local_with_the_barrel_beside_the_implementatio
             ("lib/impl.mjs", IMPL_F),
         ],
         "lib/bridge.mjs",
+        NodeKind::Function,
         "lib/impl.mjs",
         true,
     );
@@ -942,7 +945,7 @@ fn a_named_reexport_wins_over_the_local_with_the_barrel_beside_the_implementatio
 
 #[test]
 fn a_wildcard_reexport_wins_over_a_class_method_of_the_same_name_720() {
-    assert_reexport_beats_locals(
+    assert_reexport_beats_local(
         &[
             ("main.js", MAIN_VIA_LIB),
             (
@@ -952,6 +955,7 @@ fn a_wildcard_reexport_wins_over_a_class_method_of_the_same_name_720() {
             ("lib/impl.mjs", IMPL_F),
         ],
         "lib/bridge.mjs",
+        NodeKind::Method,
         "lib/impl.mjs",
         true,
     );
@@ -960,9 +964,10 @@ fn a_wildcard_reexport_wins_over_a_class_method_of_the_same_name_720() {
 #[test]
 fn a_wildcard_reexport_with_an_unexported_local_never_binds_the_local_720() {
     // `export *` provides `f`; the local `f` is not exported, so it is not the module's `f`. The
-    // index does not record exportedness, so the import falls back to the name tiers (#715);
-    // whatever they choose, the local never takes the call.
-    assert_reexport_beats_locals(
+    // index does not record exportedness, so the import falls back to the name tiers (#715).
+    // Here they see two `f`s, neither beside main.js, and park the call. With main.js beside
+    // the bridge they would pick the bridge's `f` (0.39.1 parity, a disclosed limit).
+    assert_reexport_beats_local(
         &[
             ("main.js", MAIN_VIA_LIB),
             (
@@ -972,7 +977,58 @@ fn a_wildcard_reexport_with_an_unexported_local_never_binds_the_local_720() {
             ("lib/impl.mjs", IMPL_F),
         ],
         "lib/bridge.mjs",
+        NodeKind::Function,
         "lib/impl.mjs",
         false,
     );
+}
+
+#[test]
+fn an_unreadable_route_does_not_let_a_class_method_join_the_exported_local_720() {
+    // The escaped module spelling marks the bridge incomplete, so its readable local export still
+    // binds (#715). The same-named class method is not a module binding and must not join it.
+    let fixture = Fixture::new(&[
+        ("main.js", MAIN_VIA_LIB),
+        (
+            "lib/bridge.mjs",
+            r#"class Box { f(value) { return 'method'; } }
+export function f(value) { return 'exported local'; }
+export * from './impl.mjs';
+"#,
+        ),
+        ("lib/impl.mjs", "export function g() {}\n"),
+    ]);
+    for _ in 0..2 {
+        fixture.index();
+        let method = defined(&fixture, "lib/bridge.mjs", "f", NodeKind::Method);
+        let local = Expected {
+            file: "lib/bridge.mjs",
+            name: "f",
+            id: defined(&fixture, "lib/bridge.mjs", "f", NodeKind::Function),
+        };
+        fixture.assert_bound("f(value)", "f", local, &[]);
+        assert_not_a_dependent(&fixture, method);
+    }
+}
+
+#[test]
+fn an_exported_local_beside_a_wildcard_without_the_name_still_binds_720() {
+    // The wildcard yields no `f`, so the bridge's own `f` is the only binding there is.
+    let fixture = Fixture::new(&[
+        ("main.js", MAIN_VIA_LIB),
+        (
+            "lib/bridge.mjs",
+            "export function f(value) { return 'exported local'; }\nexport * from './other.mjs';\n",
+        ),
+        ("lib/other.mjs", "export function g() {}\n"),
+    ]);
+    for _ in 0..2 {
+        fixture.index();
+        let local = Expected {
+            file: "lib/bridge.mjs",
+            name: "f",
+            id: defined(&fixture, "lib/bridge.mjs", "f", NodeKind::Function),
+        };
+        fixture.assert_bound("f(value)", "f", local, &[]);
+    }
 }
