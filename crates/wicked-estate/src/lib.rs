@@ -94,6 +94,9 @@ pub mod repo_scope;
 pub mod write_batch;
 pub mod writer_lock;
 
+#[cfg(test)]
+mod js_family_tests;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
