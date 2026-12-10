@@ -42,7 +42,7 @@ pub use surreal::SurrealStore;
 #[cfg(feature = "pool")]
 pub mod pool;
 #[cfg(feature = "pool")]
-pub use pool::{SqlitePool, open_sqlite_pool, open_sqlite_pool_readonly};
+pub use pool::{SqlitePool, open_sqlite_pool};
 
 // Postgres backend — compiled ONLY with --features postgres.
 #[cfg(feature = "postgres")]
@@ -1680,9 +1680,9 @@ fn explicit_spec_warning(
             Some(format!(
                 "WICKED_RUNTIME=team is set, but {named} outranks it: this process serves that \
                  LOCAL store, NOT the shared team store{url_state}. Without the explicit store \
-                 (--db), the team profile applies (the MCP server cannot serve a Postgres store \
-                 yet, so it then refuses to start). To keep this store and silence this warning, \
-                 set WICKED_RUNTIME=local."
+                 (--db), the team profile applies (the MCP server then serves the team code \
+                 graph; its memory and knowledge stay local). To keep this store and silence \
+                 this warning, set WICKED_RUNTIME=local."
             ))
         }
         Some(other) => Some(format!(
@@ -1925,6 +1925,21 @@ pub trait GraphStoreMutExt: GraphStore {
         ))
     }
 
+    /// Run `f` on ONE read snapshot of the store (wicked-garden#1652): every read `f` makes sees
+    /// the store as it was when the snapshot began, whatever another connection or process commits
+    /// meanwhile. Inside an open batch `f` simply runs in it, at the batch's isolation (Postgres
+    /// batches are `READ COMMITTED`, so there `f` does see other connections' commits). A backend
+    /// without snapshots refuses, and the caller then refuses its answer (an `ExportScope` is
+    /// never served from mixed reads).
+    fn with_read_snapshot(
+        &self,
+        _f: &mut dyn FnMut(&dyn GraphStoreMutExt),
+    ) -> wicked_estate_core::Result<()> {
+        Err(wicked_estate_core::Error::Invalid(
+            "this store backend has no read snapshot".into(),
+        ))
+    }
+
     /// Delete `unresolved_refs` rows by persisted SITE identity — `(from, raw_name, kind, file,
     /// line, start_byte, end_byte)`, exactly the columns `upsert_unresolved_refs` writes. Used by
     /// the back-fill pass to retire a parked row in the same batch that writes its resolved edge,
@@ -2042,6 +2057,12 @@ impl GraphStoreMutExt for SqliteStore {
     fn rollback_batch(&mut self) -> wicked_estate_core::Result<()> {
         SqliteStore::rollback_batch(self)
     }
+    fn with_read_snapshot(
+        &self,
+        f: &mut dyn FnMut(&dyn GraphStoreMutExt),
+    ) -> wicked_estate_core::Result<()> {
+        SqliteStore::read_snapshot(self, |s| f(s))
+    }
     fn parked_relative_import_refs(&self) -> wicked_estate_core::Result<Vec<UnresolvedRef>> {
         self.parked_relative_import_refs()
     }
@@ -2085,6 +2106,15 @@ impl GraphStoreMutExt for MemStore {
 
     /// MemStore has no FTS shadow table — no-op.
     fn bulk_rebuild_fts_for_files(&mut self, _files: &[&str]) -> wicked_estate_core::Result<()> {
+        Ok(())
+    }
+
+    /// Nothing can change a `MemStore` while `&self` is held, so `f` already sees one state.
+    fn with_read_snapshot(
+        &self,
+        f: &mut dyn FnMut(&dyn GraphStoreMutExt),
+    ) -> wicked_estate_core::Result<()> {
+        f(self);
         Ok(())
     }
 
@@ -2147,6 +2177,32 @@ pub fn open_store_ext(spec: &str) -> wicked_estate_core::Result<Box<dyn GraphSto
     }
 }
 
+/// Open an EXISTING store read-only: no schema DDL, no store or schema creation, no write. Every
+/// write through the handle fails. A SQLite graph must be at this build's schema
+/// ([`SqliteStore::open_readonly_current`]); a Postgres spec opens with
+/// [`PostgresStore::open_readonly`], which refuses a schema that holds no store. `:memory:` is an
+/// empty in-memory store (there is nothing on disk to write).
+pub fn open_store_readonly(spec: &str) -> wicked_estate_core::Result<Box<dyn GraphStoreMutExt>> {
+    match StoreBackend::parse(spec) {
+        StoreBackend::Sqlite { path } if path == ":memory:" => {
+            Ok(Box::new(SqliteStore::in_memory()?))
+        }
+        StoreBackend::Sqlite { path } => Ok(Box::new(SqliteStore::open_readonly_current(path)?)),
+        #[cfg(feature = "postgres")]
+        StoreBackend::Postgres { url } => {
+            let (url, schema) = split_pg_spec(&url)?;
+            Ok(Box::new(PostgresStore::open_readonly(&url, &schema)?))
+        }
+        #[cfg(not(feature = "postgres"))]
+        StoreBackend::Postgres { .. } => Err(Error::Invalid(
+            "postgres backend requires the 'postgres' feature (ADR-003)".into(),
+        )),
+        StoreBackend::SurrealDb { .. } => Err(Error::Invalid(
+            "surrealdb backend lands in the W1.5 bake-off".into(),
+        )),
+    }
+}
+
 /// Open a store for reading, falling back to a current read-only SQLite graph if needed.
 /// In-memory stores and other backends use [`open_store_ext`] unchanged.
 pub fn open_store_read(spec: &str) -> wicked_estate_core::Result<Box<dyn GraphStoreMutExt>> {
@@ -2182,6 +2238,9 @@ impl GraphStoreMutExt for PostgresStore {
     fn meta_set_key(&mut self, key: &str, value: &str) {
         let _ = self.meta_set(key, value);
     }
+    fn meta_put(&mut self, key: &str, value: &str) -> wicked_estate_core::Result<()> {
+        self.meta_set(key, value)
+    }
     fn meta_get_key(&self, key: &str) -> Option<String> {
         self.meta_get(key).ok().flatten()
     }
@@ -2212,6 +2271,13 @@ impl GraphStoreMutExt for PostgresStore {
 
     fn rollback_batch(&mut self) -> wicked_estate_core::Result<()> {
         PostgresStore::rollback_batch(self)
+    }
+
+    fn with_read_snapshot(
+        &self,
+        f: &mut dyn FnMut(&dyn GraphStoreMutExt),
+    ) -> wicked_estate_core::Result<()> {
+        PostgresStore::read_snapshot(self, |s| f(s))
     }
 
     fn parked_relative_import_refs(&self) -> wicked_estate_core::Result<Vec<UnresolvedRef>> {

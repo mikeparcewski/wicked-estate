@@ -1187,9 +1187,49 @@ pub struct PostgresStore {
     /// the store follows the single-writer contract, so the lock is uncontended. Dropping
     /// the store mid-batch rolls the transaction back (sqlx `Transaction` drop semantics).
     batch: std::sync::Mutex<Option<sqlx::Transaction<'static, sqlx::Postgres>>>,
+    /// The thread whose [`PostgresStore::read_snapshot`] transaction is in the batch slot (`None`
+    /// when the slot holds a batch, which `&mut self` owns). Only that thread's statements ride
+    /// it; another thread sharing the handle reads on pooled connections. Locked after `batch`.
+    snapshot_owner: std::sync::Mutex<Option<std::thread::ThreadId>>,
     history_enabled: bool,
     /// Detected once, at open (D-5); see [`SearchMode`].
     search_mode: SearchMode,
+}
+
+/// One thread's read snapshot in a store's batch slot ([`PostgresStore::read_snapshot`]). It
+/// takes the transaction out on every exit; an unwinding exit drops it, which rolls it back and
+/// returns the connection inside the process runtime. It takes only a transaction its own thread
+/// still owns: once this snapshot has left the slot, another thread may begin one there, and that
+/// one is not this guard's to end.
+struct SnapshotSlot<'a>(&'a PostgresStore);
+
+impl SnapshotSlot<'_> {
+    fn take(&mut self) -> Option<sqlx::Transaction<'static, sqlx::Postgres>> {
+        let mut slot = self
+            .0
+            .batch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut owner = self
+            .0
+            .snapshot_owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *owner != Some(std::thread::current().id()) {
+            return None;
+        }
+        *owner = None;
+        slot.take()
+    }
+}
+
+impl Drop for SnapshotSlot<'_> {
+    fn drop(&mut self) {
+        if let Some(tx) = self.take() {
+            let _rt = global_rt().enter();
+            drop(tx);
+        }
+    }
 }
 
 /// Connection handle resolved per method call: the open batch transaction when one exists,
@@ -1394,6 +1434,7 @@ impl PostgresStore {
             read_only,
             redaction_guard: std::sync::Mutex::new(None),
             batch: std::sync::Mutex::new(None),
+            snapshot_owner: std::sync::Mutex::new(None),
             history_enabled: false,
             search_mode: SearchMode::Tsvector,
         }
@@ -1434,6 +1475,71 @@ impl PostgresStore {
         pending
     }
 
+    /// Run `f` on ONE read snapshot (A4, wicked-garden#1652): a `REPEATABLE READ, READ ONLY`
+    /// transaction placed in the batch slot, so every statement `f`'s reads make on this thread
+    /// rides it and sees the store as of its first statement, whatever another connection commits
+    /// meanwhile. The slot's lock is never held while `f` runs (each method takes it per statement:
+    /// acquire late, drop early), and the transaction leaves the slot when `f` returns or unwinds,
+    /// so the store never keeps reading an old snapshot.
+    ///
+    /// Inside an open batch, or inside this thread's own snapshot, `f` simply runs in it; a batch
+    /// is `READ COMMITTED`, so there `f` sees what other connections commit. While another thread
+    /// sharing this handle holds a snapshot, the call is refused (give each thread its own handle)
+    /// and that thread's plain reads use pooled connections, never the snapshot.
+    pub fn read_snapshot<R>(&self, f: impl FnOnce(&Self) -> R) -> Result<R> {
+        let Some(mut slot) = self.begin_snapshot()? else {
+            return Ok(f(self));
+        };
+        let r = f(self);
+        if let Some(tx) = slot.take() {
+            rt_block(tx.commit()).map_err(st)?;
+        }
+        Ok(r)
+    }
+
+    /// Begin this thread's snapshot in the batch slot, or `None` when `f` runs in the slot's
+    /// open batch or this thread's own snapshot; refused while another thread holds one.
+    fn begin_snapshot(&self) -> Result<Option<SnapshotSlot<'_>>> {
+        let me = std::thread::current().id();
+        let mut slot = self
+            .batch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_some() {
+            let owner = *self
+                .snapshot_owner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if owner.is_some_and(|t| t != me) {
+                return Err(Error::Invalid(
+                    "this store handle's read snapshot is held by another thread; give each \
+                     thread its own handle"
+                        .into(),
+                ));
+            }
+            return Ok(None);
+        }
+        // Begun under the slot lock, so two threads never both find it empty.
+        let tx = rt_block(async {
+            let mut tx = self.pool.begin().await?;
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("SELECT set_config('search_path', $1, true)")
+                .bind(&self.search_path)
+                .execute(&mut *tx)
+                .await?;
+            Ok::<_, sqlx::Error>(tx)
+        })
+        .map_err(st)?;
+        *slot = Some(tx);
+        *self
+            .snapshot_owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(me);
+        Ok(Some(SnapshotSlot(self)))
+    }
+
     /// The text search mode this store detected when it opened (D-5).
     pub fn search_mode(&self) -> &SearchMode {
         &self.search_mode
@@ -1450,7 +1556,15 @@ impl PostgresStore {
             .batch
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.is_some() {
+        // A batch (no snapshot owner) or this thread's own snapshot; another thread's snapshot is
+        // not this statement's.
+        let mine = || {
+            self.snapshot_owner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none_or(|t| t == std::thread::current().id())
+        };
+        if guard.is_some() && mine() {
             return Ok(ConnHandle::Tx(guard));
         }
         drop(guard);
@@ -1520,6 +1634,11 @@ impl PostgresStore {
 
     /// Return the cached value for `key` only if stored at the current graph version.
     pub fn cache_get(&self, key: &str) -> Result<Option<String>> {
+        // #405: a cached answer of a store pending redaction may carry secret text (as
+        // `SqliteStore::cache_get`). Takes and releases its own handles, like graph_version.
+        if self.redaction_pending() {
+            return Ok(None);
+        }
         // graph_version acquires (and releases) its own handle — must complete before ours.
         let ver = self.graph_version()?;
         let mut h = self.conn()?;
@@ -4527,5 +4646,89 @@ mod name_prefix_plan_tests {
             cond.contains(&format!(">= '{head}'")) && cond.contains(&format!("< '{head_hi}'")),
             "a long prefix's head bounds are index conditions: {long_plan}"
         );
+    }
+}
+
+/// The read-snapshot guard on a live Postgres (skips without `TEST_POSTGRES_URL`; its own
+/// per-process schema, dropped at the end).
+#[cfg(test)]
+mod snapshot_guard_tests {
+    use super::{PostgresStore, rt_block};
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    /// A ends its snapshot (the transaction leaves the slot and commits), B begins one on the
+    /// same handle, and only then does A's guard drop. The guard must leave B's transaction
+    /// alone: before the owner check it took it, so B's next read ran outside its snapshot and
+    /// saw a write committed after the snapshot began.
+    #[test]
+    fn a_finished_snapshot_guard_never_ends_another_threads_snapshot() {
+        let url = match std::env::var("TEST_POSTGRES_URL") {
+            Ok(u) => u,
+            Err(_) => {
+                eprintln!("snapshot_guard_tests: TEST_POSTGRES_URL not set — skipping");
+                return;
+            }
+        };
+        let schema =
+            crate::PgSchema::parse(&format!("pgg_{}_guard", std::process::id())).expect("schema");
+        let mut writer = PostgresStore::open(&url, &schema).expect("open writer");
+        writer.meta_set("guard", "before").expect("seed");
+        let store = Arc::new(PostgresStore::open(&url, &schema).expect("open shared handle"));
+
+        let mut a = store
+            .begin_snapshot()
+            .expect("begin A")
+            .expect("A is a new snapshot");
+        let tx = a.take().expect("A's transaction");
+        rt_block(tx.commit()).expect("commit A");
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let b_store = Arc::clone(&store);
+        let b = std::thread::spawn(move || {
+            b_store.read_snapshot(|s| {
+                let first = s.meta_get("guard").expect("B first read");
+                ready_tx.send(()).expect("ready");
+                go_rx
+                    .recv_timeout(Duration::from_secs(60))
+                    .expect("go signal");
+                let second = s.meta_get("guard").expect("B second read");
+                (first, second)
+            })
+        });
+        ready_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("B began its snapshot");
+        drop(a);
+        writer
+            .meta_set("guard", "after")
+            .expect("write after B's snapshot began");
+        go_tx.send(()).expect("go");
+        let (first, second) = b.join().expect("B").expect("B's snapshot");
+        assert_eq!(first.as_deref(), Some("before"));
+        assert_eq!(
+            second.as_deref(),
+            Some("before"),
+            "A's guard ended B's snapshot: B read a write committed after it began"
+        );
+
+        drop(store);
+        let rt = tokio::runtime::Runtime::new().expect("tokio");
+        rt.block_on(async {
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .connect(&url)
+                .await
+                .expect("connect");
+            sqlx::raw_sql(&format!(
+                "DROP SCHEMA IF EXISTS {} CASCADE",
+                schema.quoted()
+            ))
+            .execute(&pool)
+            .await
+            .expect("drop schema");
+        });
+        drop(writer);
     }
 }

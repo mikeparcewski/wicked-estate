@@ -30,15 +30,16 @@ path = "src/main.rs"
 fastembed = ["wicked-estate/fastembed", "wicked-estate-retrieve/fastembed"]
 model2vec = ["wicked-estate/model2vec", "wicked-estate-retrieve/model2vec"]
 # The PostgresStore factory arm (ADR-003), as `wicked-estate/postgres` builds it into the CLI. The
-# release binaries enable it (estate#703, binaries.yml). The server still refuses a postgres://
-# graph spec at startup (main.rs, resolve_db_path) until its graph path can serve one.
-postgres = ["wicked-estate-store/postgres"]
+# release binaries enable it (estate#703, binaries.yml), and the server then serves a `?schema=`
+# Postgres graph spec. `sqlx` is the store's own (same version and features, so no second build);
+# only tests/postgres_mcp.rs reads it, to inspect the team database the server must not write.
+postgres = ["wicked-estate-store/postgres", "dep:sqlx"]
 
 [dependencies]
 wicked-estate-core.workspace = true
 wicked-estate-store.workspace = true
 wicked-estate-retrieve = { path = "../wicked-estate-retrieve", version = "0.40.0" }
-wicked-estate = { path = "../wicked-estate", version = "0.40.0", features = ["serve"] }
+wicked-estate = { path = "../wicked-estate", version = "0.40.0" }
 wicked-estate-extract = { path = "../wicked-estate-extract", version = "0.40.0" }
 wicked-estate-observe = { path = "../wicked-estate-observe", version = "0.40.0" }
 wicked-estate-memory = { path = "../wicked-estate-memory", version = "0.40.0" }
@@ -50,6 +51,7 @@ serde_json = { workspace = true }
 anyhow = { workspace = true }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "io-std"] }
+sqlx = { version = "0.8", features = ["postgres", "runtime-tokio-rustls"], optional = true }
 
 [dev-dependencies]
 wicked-estate-store = { workspace = true }
