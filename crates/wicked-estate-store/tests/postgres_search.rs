@@ -606,6 +606,50 @@ fn readonly_open_detects_pg_trgm_and_never_builds_its_index() {
     assert_eq!(ids(&ro, text("submitt")), vec!["x1::b_prompt"]);
 }
 
+/// The `schema_ddl_sha1` that main 524f04d (#731) records: the SHA-1 of its `SCHEMA`, which is this
+/// build's list without the two X1 statements (the `search_tsv` column and its GIN index).
+const MAIN_524F04D_DDL: &str = "41abaf02ae7edc5cb658e99919976dc003eab966";
+
+/// R-B r2 (W12): a read-only open runs no DDL, so it refuses a store that is not at this build's
+/// DDL, naming the fix, instead of opening one whose text queries fail on a missing `search_tsv`.
+/// One writable open brings the store up; it then opens read-only and searches.
+#[test]
+fn readonly_open_refuses_a_store_older_than_this_build() {
+    let Some(s) = Scratch::new("rostale") else {
+        return;
+    };
+    let mut store = s.open().expect("create");
+    seed(&mut store);
+    drop(store);
+    // The store as main 524f04d leaves it. Dropping the column drops idx_nodes_search_tsv too.
+    s.sql(&s.admin, "ALTER TABLE nodes DROP COLUMN search_tsv");
+    s.sql(
+        &s.admin,
+        &format!("UPDATE meta SET v = '{MAIN_524F04D_DDL}' WHERE k = 'schema_ddl_sha1'"),
+    );
+    let refusal = |what: &str| match PostgresStore::open_readonly(&s.app, &s.schema()) {
+        Ok(ro) => panic!(
+            "{what}: the read-only open must refuse; it opened, and a text query returned {:?}",
+            ro.find_symbols(&text("settle")).map(|hits| hits.len())
+        ),
+        Err(e) => e.to_string(),
+    };
+    let err = refusal("older store");
+    assert!(
+        err.contains(STORE_SCHEMA) && err.contains("writable open"),
+        "{err}"
+    );
+    assert!(!err.contains(&s.password), "{err}");
+    // A store with no recorded DDL version (written before #731) is refused the same way.
+    s.sql(&s.admin, "DELETE FROM meta WHERE k = 'schema_ddl_sha1'");
+    let err = refusal("no recorded version");
+    assert!(err.contains("writable open"), "{err}");
+
+    drop(s.open().expect("a writable open brings the store up"));
+    let ro = PostgresStore::open_readonly(&s.app, &s.schema()).expect("a current store opens");
+    assert_eq!(ids(&ro, text("settle")), vec!["x1::a_payment"]);
+}
+
 /// R-B r1 (W12): concurrent opens that each find DDL to run all succeed, and the store answers
 /// text queries afterwards. The search DDL (the generated column, its GIN index and, with pg_trgm
 /// installed, the trigram index) runs once, under the store's DDL lock; `CREATE ... IF NOT
