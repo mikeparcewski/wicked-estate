@@ -80,7 +80,7 @@ run keeps the same graph:
 export WICKED_ESTATE_DB="$PWD/.wicked-estate/graph.db"   # local runs use this
 export WICKED_RUNTIME=team                               # team runs use the URL
 export WICKED_STORE_URL=postgres://…
-wicked-estate stats                                      # the shared store (a --features postgres build)
+wicked-estate stats                                      # the shared store
 ```
 
 For the MCP server, the env form makes a team launch refuse to start with a
@@ -103,7 +103,7 @@ DDL in `PostgresStore::open`); there is no separate migration step.
 
 | Surface | Team mode | Notes |
 |---|---|---|
-| `wicked-estate` CLI (index / query / blast-radius / …) | ✅ with a `--features postgres` build | The `open_store`/`open_store_ext` factory has the PostgresStore arm (ADR-003). Default builds keep sqlx out; a resolved `postgres://` spec then errors with "requires the 'postgres' feature". |
+| `wicked-estate` CLI (index / query / blast-radius / …) | ✅ release binaries; a source build needs `--features postgres` | The `open_store`/`open_store_ext` factory has the PostgresStore arm (ADR-003). The release binaries are built with it (estate#703), and their smoke test opens a live Postgres over TLS. A source build without the feature keeps sqlx out; a resolved `postgres://` spec then errors with "requires the 'postgres' feature". |
 | Graph store layer (`GraphStore` contract) | ✅ | Full conformance suite passes against the team-resolved Postgres (`tests/team_runtime.rs`, run by the CI postgres job). Batches are one `READ COMMITTED` transaction — concurrent readers never see a torn batch (locked decision #8, PR #104). |
 | `wicked-estate-mcp` server | ❌ refuses to start; with `--db` it warns and serves the local store | Without `--db`, a team profile stops the server at startup: a missing or non-Postgres `WICKED_STORE_URL` is an error, and a Postgres one cannot be served yet. An explicit `--db` (the bundled plugin always passes one) outranks the profile: the server serves that local store and warns on stderr, in the `initialize` instructions and in the `tools/list` `_meta`. The MCP graph path is the SqlitePool, and the memory / knowledge / embedding stores open SQLite directly. **Follow-up: AsyncGraphStore-for-Postgres + PG homes for memory/knowledge.** |
 | wicked-vault | ❌ fails loud (CLI, pre-I/O) | Only store driver is `store_mode: 'in-repo'` (git-native — itself team-shareable through git). **Follow-up: a server-backed driver behind the `store_mode` seam.** |

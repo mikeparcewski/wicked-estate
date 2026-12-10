@@ -244,6 +244,7 @@ jobs:
           RUSTFLAGS: ${{ matrix.release_rustflags }}
         run: >
           cargo build --release --locked --target ${{ matrix.target }}
+          --features wicked-estate/postgres,wicked-estate-mcp/postgres
           -p wicked-estate -p wicked-estate-mcp --bin wicked-estate --bin wicked-estate-mcp
       - name: install smoke test
         shell: bash
@@ -289,6 +290,9 @@ jobs:
       # C5: the overlay's Postgres cross-edge store (`PgXedgeStore`) is its own `postgres` feature.
       - name: clippy the overlay with the postgres feature
         run: cargo clippy -p wicked-estate-overlay --features postgres --all-targets -- -D warnings
+      # The MCP's forward (estate#703: the release binaries build it).
+      - name: clippy the MCP server with the postgres feature (release build)
+        run: cargo clippy -p wicked-estate-mcp --features postgres --all-targets -- -D warnings
 
   # ── The compile guard above proves PostgresStore BUILDS; it does not prove it BEHAVES
   #    (#84). AGENTS.md §9 makes the GraphStore conformance kit the thing every store MUST
@@ -354,6 +358,39 @@ jobs:
           docker exec ${{ job.services.postgres.id }} createdb -U wicked estate_xedge
           cargo test -p wicked-estate-overlay --features postgres --test xedge_conformance
           cargo test -p wicked-estate-memory --features postgres --test xedge_backend
+
+  # ── The MCP server's tests with the postgres feature, against a live Postgres. The release
+  #    binaries build the server with it (estate#703), so its suite must pass with sqlx in the
+  #    build. TEST_POSTGRES_URL names a database of its own; no MCP test reads it yet, and the
+  #    MCP-over-Postgres tests run here when they land. A job beside postgres-conformance, not a
+  #    step in it: the two build different crates and run in parallel. ───────────────────────
+  postgres-mcp:
+    name: postgres MCP tests (live Postgres)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: wicked
+          POSTGRES_PASSWORD: wicked
+          POSTGRES_DB: estate_mcp
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U wicked -d estate_mcp"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          key: postgres-mcp
+      - name: cargo test wicked-estate-mcp --features postgres (live Postgres)
+        env:
+          TEST_POSTGRES_URL: postgres://wicked:wicked@localhost:5432/estate_mcp
+        run: cargo test -p wicked-estate-mcp --features postgres
 
   # ── SurrealStore is behind `--features surrealdb`, so — exactly like Postgres above —
   #    NOTHING in the default `gate` compiles it. It rotted the same way, only worse,

@@ -212,9 +212,11 @@ wicked-estate watch ./my-project --db graph.db
   edge-history log, and a resumable change-log (`subscribe`).
 - **Multi-repo** — federated `cross-graph` search + blast-radius across many repo graphs.
 - **Local or enterprise — same engine, swap one flag** — local-first **SQLite** by default (one
-  file, zero setup, perfect for a laptop or a CI job); point `--db` at **Postgres**
-  (`--features postgres`, `--db postgres://…`) for a shared team graph with concurrent writers and
-  server-side traversal. No re-index, no query changes — storage is a backend, not a rewrite. The DB
+  file, zero setup, perfect for a laptop or a CI job); point the `wicked-estate` CLI's `--db` at
+  **Postgres** (`--db postgres://…`; the release binaries include the backend, a source build
+  needs `--features postgres`) for a shared team graph with concurrent writers and
+  server-side traversal. The MCP server does not serve a Postgres store yet
+  ([docs/team-runtime.md](./docs/team-runtime.md)). No re-index, no query changes — storage is a backend, not a rewrite. The DB
   layer is swappable (the same seam SurrealDB will land behind).
 
 ## Architecture

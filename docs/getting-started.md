@@ -919,11 +919,12 @@ Cross-repo matching is name-based; package-aware cross-repo edge resolution is a
 ## 18. PostgreSQL backend
 
 The default storage backend is SQLite (`:memory:` or a file). For shared-team graphs or
-environments where multiple writers need concurrent access, build with the `postgres` feature and
-point `--db` at a PostgreSQL connection string.
+environments where multiple writers need concurrent access, point `--db` at a PostgreSQL
+connection string. The release binaries include the Postgres backend. A source build (or
+`cargo install`) needs the `postgres` feature.
 
 ```bash
-# Build with Postgres support
+# Only for a source build: the release binaries already have Postgres support
 cargo build --release --features postgres
 
 # Use any postgres:// or postgresql:// URL as the --db value
