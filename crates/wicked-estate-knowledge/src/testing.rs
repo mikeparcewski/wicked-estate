@@ -58,7 +58,11 @@ impl Durable {
         match backend() {
             Backend::Sqlite => {
                 let dir = tempfile::tempdir().expect("temp dir");
-                let spec = dir.path().join("knowledge.db").to_string_lossy().into_owned();
+                let spec = dir
+                    .path()
+                    .join("knowledge.db")
+                    .to_string_lossy()
+                    .into_owned();
                 Self {
                     spec,
                     _dir: Some(dir),

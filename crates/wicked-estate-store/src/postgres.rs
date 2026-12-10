@@ -1155,7 +1155,10 @@ impl PostgresStore {
     /// transaction-scoped, so an unbatched base-plane write would otherwise hold it only for the
     /// one statement that takes it — and a replacement could interleave between that writer's
     /// support check and its write. With a batch open, `f` simply joins it. On error the implicit
-    /// transaction is dropped, which rolls it back.
+    /// transaction is dropped, which rolls it back. Every write method runs through here when no
+    /// batch is open, so every write commits through `commit_batch` with its `data_version`
+    /// bump (C4); the response cache (`cache_put`) is the one write that does not: it is derived
+    /// data, keyed by `graph_version`.
     fn batch_open(&mut self) -> bool {
         self.batch
             .get_mut()
@@ -1400,6 +1403,9 @@ impl PostgresStore {
 
     /// Write an arbitrary string value to the `meta` table (insert or replace).
     pub fn meta_set(&mut self, key: &str, value: &str) -> Result<()> {
+        if !self.batch_open() {
+            return self.in_implicit_batch(|s| s.meta_set(key, value));
+        }
         let value = &*wicked_estate_core::redact::scrub(value);
         let mut h = self.conn()?;
         rt_block(
@@ -1425,6 +1431,9 @@ impl PostgresStore {
 
     /// Increment the graph version. All cache entries at prior versions become stale.
     pub fn bump_version(&mut self) -> Result<()> {
+        if !self.batch_open() {
+            return self.in_implicit_batch(|s| s.bump_version());
+        }
         let mut h = self.conn()?;
         rt_block(
             sqlx::query("UPDATE meta SET v = (v::BIGINT + 1)::TEXT WHERE k = 'graph_version'")
@@ -1432,6 +1441,21 @@ impl PostgresStore {
         )
         .map_err(st)?;
         Ok(())
+    }
+
+    /// C4: a value that moves whenever a write to this store commits, from any connection: the
+    /// `data_version` row of `meta`, bumped by `commit_batch` as the last statement of every
+    /// write transaction (every write method runs in one, [`Self::in_implicit_batch`]). A reader
+    /// compares it before and after a multi-step read, as with SQLite's `PRAGMA data_version`.
+    /// Unlike SQLite's, it also moves on this connection's own commits: that only makes such a
+    /// reader read again. `0` on a store no write has committed to since this build.
+    pub fn data_version(&self) -> Result<u64> {
+        match self.meta_get("data_version")? {
+            None => Ok(0),
+            Some(v) => v
+                .parse::<u64>()
+                .map_err(|e| Error::Storage(format!("data_version {v:?}: {e}"))),
+        }
     }
 
     // ── cache helpers ────────────────────────────────────────────────────────
@@ -1538,6 +1562,9 @@ impl PostgresStore {
     /// `upsert_unresolved_refs` writes; `from_sym` is stored as TEXT on this backend). Returns
     /// rows deleted. Backs the trait method of the same name on `GraphStoreMutExt`.
     pub fn delete_unresolved_refs(&mut self, refs: &[UnresolvedRef]) -> Result<usize> {
+        if !self.batch_open() {
+            return self.in_implicit_batch(|s| s.delete_unresolved_refs(refs));
+        }
         let mut h = self.conn()?;
         let mut deleted = 0usize;
         for r in refs {
@@ -1658,6 +1685,9 @@ impl PostgresStore {
     /// deletes commit together or none. (On PG `edges.source/target` are the symbol strings directly,
     /// so no sid indirection is needed.) Returns the number of node rows removed.
     pub fn remove_nodes(&mut self, ids: &[SymbolId]) -> Result<usize> {
+        if !self.batch_open() {
+            return self.in_implicit_batch(|s| s.remove_nodes(ids));
+        }
         if ids.is_empty() {
             return Ok(0);
         }
@@ -2118,6 +2148,19 @@ impl PostgresStore {
     }
 }
 
+/// The one `data_version` counter of every Postgres store kind (C4 for the graph, memory and
+/// knowledge stores, C5 for the cross-edge overlay): the statement that bumps the `data_version`
+/// row of the `meta` table `meta` (as written in SQL, schema-qualified or not). A write
+/// transaction runs it as its LAST statement, so the bump commits with the write and only with
+/// it, and its row lock is held only from here to COMMIT. An upsert, so a store with no row yet
+/// (one created before C4) starts counting at its first write.
+pub fn bump_data_version_sql(meta: &str) -> String {
+    format!(
+        "INSERT INTO {meta} AS m (k, v) VALUES ('data_version', '1') \
+         ON CONFLICT (k) DO UPDATE SET v = (m.v::BIGINT + 1)::TEXT"
+    )
+}
+
 impl GraphWrite for PostgresStore {
     fn begin_batch(&mut self) -> Result<()> {
         // Locked decision #8: the graph batch is ONE real transaction at READ COMMITTED, so
@@ -2162,18 +2205,32 @@ impl GraphWrite for PostgresStore {
 
     fn commit_batch(&mut self) -> Result<()> {
         // No open batch → no-op (mirrors SqliteStore).
+        let read_only = self.read_only;
         let tx = self
             .batch
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        if let Some(tx) = tx {
-            rt_block(tx.commit()).map_err(st)?;
+        if let Some(mut tx) = tx {
+            rt_block(async {
+                // C4: the write's last statement bumps `data_version`, so the bump commits with
+                // the write and only with it (`PostgresStore::data_version`).
+                if !read_only {
+                    sqlx::query(&bump_data_version_sql("meta"))
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                tx.commit().await
+            })
+            .map_err(st)?;
         }
         Ok(())
     }
 
     fn upsert_nodes(&mut self, nodes: &[Node]) -> Result<()> {
+        if !self.batch_open() {
+            return self.in_implicit_batch(|s| s.upsert_nodes(nodes));
+        }
         let nodes =
             &*wicked_estate_core::redact::scrub_all(nodes, wicked_estate_core::redact::scrub_node);
         let mut h = self.conn()?;
@@ -2394,6 +2451,9 @@ impl GraphWrite for PostgresStore {
     }
 
     fn upsert_unresolved_refs(&mut self, refs: &[UnresolvedRef]) -> Result<()> {
+        if !self.batch_open() {
+            return self.in_implicit_batch(|s| s.upsert_unresolved_refs(refs));
+        }
         let refs =
             &*wicked_estate_core::redact::scrub_all(refs, wicked_estate_core::redact::scrub_ref);
         let mut h = self.conn()?;
@@ -2733,6 +2793,9 @@ impl GraphWrite for PostgresStore {
     }
 
     fn set_file_digest(&mut self, file: &str, digest: &str) -> Result<()> {
+        if !self.batch_open() {
+            return self.in_implicit_batch(|s| s.set_file_digest(file, digest));
+        }
         let mut h = self.conn()?;
         rt_block(
             sqlx::query(
@@ -2748,6 +2811,9 @@ impl GraphWrite for PostgresStore {
     }
 
     fn set_file_content(&mut self, file: &str, text: &str) -> Result<()> {
+        if !self.batch_open() {
+            return self.in_implicit_batch(|s| s.set_file_content(file, text));
+        }
         let text = &*wicked_estate_core::redact::scrub(text);
         let sha = git_blob_sha(text);
         let mut h = self.conn()?;
@@ -2818,6 +2884,9 @@ impl GraphWrite for PostgresStore {
     }
 
     fn log_change(&mut self, op: ChangeOp, target: &str) -> Result<()> {
+        if !self.batch_open() {
+            return self.in_implicit_batch(|s| s.log_change(op, target));
+        }
         let op_str = match op {
             ChangeOp::Upsert => "upsert",
             ChangeOp::Remove => "remove",
@@ -2840,6 +2909,9 @@ impl GraphWrite for PostgresStore {
         requirement: Option<&str>,
         validation: Option<&wicked_estate_core::ValidationClaim>,
     ) -> Result<()> {
+        if !self.batch_open() {
+            return self.in_implicit_batch(|s| s.set_node_semantics(symbol, description, requirement, validation));
+        }
         let description = wicked_estate_core::redact::scrub_opt(description);
         let requirement = wicked_estate_core::redact::scrub_opt(requirement);
         let (description, requirement) = (description.as_deref(), requirement.as_deref());
@@ -2935,6 +3007,9 @@ impl GraphWrite for PostgresStore {
         symbol: &SymbolId,
         semantics: &NodeSemantics,
     ) -> Result<()> {
+        if !self.batch_open() {
+            return self.in_implicit_batch(|s| s.restore_node_semantics(symbol, semantics));
+        }
         // All five columns in one statement: the original validator and time kept (not
         // re-stamped), while description/requirement pass through the same redaction backstop
         // `set_node_semantics` uses (#438). No-op when the symbol is not a node.
@@ -2961,6 +3036,9 @@ impl GraphWrite for PostgresStore {
     }
 
     fn annotate(&mut self, symbol: &SymbolId, mut annotation: Annotation) -> Result<()> {
+        if !self.batch_open() {
+            return self.in_implicit_batch(|s| s.annotate(symbol, annotation));
+        }
         wicked_estate_core::redact::scrub_annotation(&mut annotation);
         let mut h = self.conn()?;
         rt_block(async {
@@ -3023,6 +3101,9 @@ impl GraphWrite for PostgresStore {
         ty: Option<&str>,
         key: &str,
     ) -> Result<usize> {
+        if !self.batch_open() {
+            return self.in_implicit_batch(|s| s.delete_annotations(symbol, ty, key));
+        }
         let mut h = self.conn()?;
         let n = rt_block(async {
             // $2 IS NULL → key-only (all types); otherwise scope to (type = $2, key = $3).
@@ -3048,6 +3129,9 @@ impl GraphWrite for PostgresStore {
         generation: u64,
         facts: &[SupportFact],
     ) -> Result<SupportReplacement> {
+        if !self.batch_open() {
+            return self.in_implicit_batch(|s| s.replace_edge_supports(owner, generation, facts));
+        }
         let facts = wicked_estate_core::support::scrub_facts(facts)?;
         let incoming = normalize_facts(&facts)?;
         let mut h = self.conn()?;

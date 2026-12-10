@@ -663,6 +663,13 @@ mod postgres {
         let w = PgXedgeStore::open(&url, &schema).unwrap();
         w.put_edge(&XEdge::about("m", "c", 1)).unwrap();
         let r = PgXedgeStore::open_readonly(&url, &schema).unwrap();
-        assert_eq!(r.in_edges("estate", "c", &[]).unwrap().len(), 1);
+        assert_eq!(r.reader().in_edges("estate", "c", &[]).unwrap().len(), 1);
+        // C7: the read-only handle refuses every write, and writes nothing.
+        let err = r
+            .put_edge(&XEdge::about("m2", "c", 1))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("read-only"), "{err}");
+        assert_eq!(r.len().unwrap(), 1, "nothing was written");
     }
 }

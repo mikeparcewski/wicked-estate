@@ -162,17 +162,58 @@ mod postgres {
         assert_eq!(store.meta_get(&format!("{key}_absent")).unwrap(), None);
     }
 
-    /// No exact Postgres equivalent of `PRAGMA data_version` exists yet (C4), so the store says
-    /// so instead of returning a number that cannot see another session's commit.
+    /// C4: `data_version` moves when a write commits on ANOTHER handle, through every write path
+    /// the engines use (unbatched writes run in an implicit transaction that bumps it, a batch
+    /// bumps it at commit), and never for an uncommitted batch or a rolled-back one.
     #[test]
-    fn postgres_data_version_fails_loud() {
+    fn postgres_data_version_moves_on_another_handles_commit() {
+        use wicked_estate_core::GraphWrite as _;
         let Some(url) = url() else { return };
         let _g = LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let store: Box<dyn DomainStore> = Box::new(open(&url).unwrap());
-        let err = store.data_version().unwrap_err().to_string();
-        assert!(err.contains("data_version"), "names the capability: {err}");
+        let t = tag();
+        let reader: Box<dyn DomainStore> = Box::new(open(&url).unwrap());
+        let mut w = open(&url).unwrap();
+        let mut seen = reader.data_version().unwrap();
+        let moved = |what: &str, seen: &mut u64| {
+            let now = reader.data_version().unwrap();
+            assert_ne!(now, *seen, "{what} moves data_version");
+            *seen = now;
+        };
+        w.upsert_nodes(&[node(&t), node(&format!("{t}b"))]).unwrap();
+        moved("upsert_nodes", &mut seen);
+        w.meta_set(&format!("domain_store_probe_{t}"), "1").unwrap();
+        moved("meta_set", &mut seen);
+        w.upsert_edges(&[wicked_estate_core::Edge::new(
+            sym(&t),
+            sym(&format!("{t}b")),
+            wicked_estate_core::EdgeKind::Calls,
+            wicked_estate_core::ResolutionTier::Heuristic,
+            "test",
+        )])
+        .unwrap();
+        moved("upsert_edges", &mut seen);
+        w.remove_nodes(&[sym(&format!("{t}b"))]).unwrap();
+        moved("remove_nodes", &mut seen);
+
+        // A batch moves it once, at commit; until then the reader sees the old value.
+        w.begin_batch().unwrap();
+        w.upsert_nodes(&[node(&format!("{t}c"))]).unwrap();
+        assert_eq!(reader.data_version().unwrap(), seen, "uncommitted");
+        w.commit_batch().unwrap();
+        moved("a committed batch", &mut seen);
+
+        // A rolled-back batch leaves it.
+        w.begin_batch().unwrap();
+        w.upsert_nodes(&[node(&format!("{t}d"))]).unwrap();
+        w.rollback_batch().unwrap();
+        assert_eq!(reader.data_version().unwrap(), seen, "rolled back");
+
+        assert_eq!(
+            w.remove_nodes(&[sym(&t), sym(&format!("{t}c"))]).unwrap(),
+            2
+        );
     }
 
     /// Capability-honest: PG reports `vector_search: false`, so nothing is stored and `nearest`

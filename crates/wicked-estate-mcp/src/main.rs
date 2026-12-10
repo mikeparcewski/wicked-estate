@@ -242,6 +242,38 @@ fn postgres_domain_store(
     )
 }
 
+/// The cross-edge store `spec` names (C7): a `postgres://…?schema=` spec opens the Postgres
+/// overlay, read-only (no DDL; every write refused) for a `--readonly` server; any other spec the
+/// local SQLite file, as before. A build without the `postgres` feature refuses a Postgres spec,
+/// never opening it as a SQLite path (the domain stores' rule, `domain_store`).
+fn open_xedge(spec: &str, read_only: bool) -> anyhow::Result<std::sync::Arc<dyn XedgeWrite>> {
+    let wicked_estate_store::StoreBackend::Postgres { url } =
+        wicked_estate_store::StoreBackend::parse(spec)
+    else {
+        return Ok(std::sync::Arc::new(XedgeStore::open(spec)?));
+    };
+    postgres_xedge(&url, read_only)
+}
+
+#[cfg(feature = "postgres")]
+fn postgres_xedge(url: &str, read_only: bool) -> anyhow::Result<std::sync::Arc<dyn XedgeWrite>> {
+    use wicked_estate_overlay::PgXedgeStore;
+    let (url, schema) = wicked_estate_store::split_pg_spec(url)?;
+    Ok(std::sync::Arc::new(if read_only {
+        PgXedgeStore::open_readonly(&url, &schema)?
+    } else {
+        PgXedgeStore::open(&url, &schema)?
+    }))
+}
+
+#[cfg(not(feature = "postgres"))]
+fn postgres_xedge(_url: &str, _read_only: bool) -> anyhow::Result<std::sync::Arc<dyn XedgeWrite>> {
+    anyhow::bail!(
+        "a postgres:// store needs a wicked-estate-mcp built with the `postgres` feature (the \
+         release binaries are)"
+    )
+}
+
 fn is_scheme_spec(spec: &str) -> bool {
     spec.split_once(':').is_some_and(|(head, _)| {
         head.len() > 1
@@ -545,14 +577,13 @@ async fn serve() -> Result<()> {
                 })?;
             }
         }
-        let xedge: std::sync::Arc<dyn XedgeWrite> =
-            std::sync::Arc::new(XedgeStore::open(&xedge_path).map_err(|e| {
-                anyhow::anyhow!(
-                    "xedge store unavailable ({}): {}",
-                    wicked_estate_store::display_spec(&xedge_path),
-                    wicked_estate_store::scrub_spec(&e.to_string(), &xedge_path)
-                )
-            })?);
+        let xedge = open_xedge(&xedge_path, read_only).map_err(|e| {
+            anyhow::anyhow!(
+                "xedge store unavailable ({}): {}",
+                wicked_estate_store::display_spec(&xedge_path),
+                wicked_estate_store::scrub_spec(&e.to_string(), &xedge_path)
+            )
+        })?;
         let mem_engine = MemoryEngine::open(&memory_path)
             .map_err(|e| {
                 anyhow::anyhow!(

@@ -32,7 +32,11 @@ model2vec = ["wicked-estate/model2vec", "wicked-estate-retrieve/model2vec"]
 # The PostgresStore factory arm (ADR-003), as `wicked-estate/postgres` builds it into the CLI. The
 # release binaries enable it (estate#703, binaries.yml). The server still refuses a postgres://
 # graph spec at startup (main.rs, resolve_db_path) until its graph path can serve one.
-postgres = ["wicked-estate-store/postgres", "wicked-estate-knowledge/postgres"]
+postgres = [
+    "wicked-estate-store/postgres",
+    "wicked-estate-knowledge/postgres",
+    "wicked-estate-overlay/postgres",
+]
 
 [dependencies]
 wicked-estate-core.workspace = true
