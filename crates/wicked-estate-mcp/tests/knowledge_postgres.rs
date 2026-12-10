@@ -169,6 +169,35 @@ fn refusal_requests() -> Vec<Value> {
     ]
 }
 
+/// Every knowledge open failure, the local engine's own included, is reported through one path:
+/// named as the knowledge store's, with the spec scrubbed.
+#[test]
+fn a_knowledge_store_that_cannot_open_is_named_as_the_knowledge_store() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("knowledge-is-a-directory");
+    std::fs::create_dir(&dir).unwrap();
+    let served = run(
+        home.path(),
+        dir.to_str().unwrap(),
+        None,
+        &[],
+        &refusal_requests(),
+    );
+    let reason = domains_reason(&served.responses[0])
+        .unwrap_or_else(|| panic!("no reason on the wire: {}", served.responses[0]));
+    assert!(
+        reason.contains("knowledge store unavailable"),
+        "the reason names the knowledge store: {reason}"
+    );
+    assert!(
+        !tool_names(&served.responses[0])
+            .iter()
+            .any(|n| n.starts_with("knowledge.")),
+        "no knowledge tool is served: {}",
+        served.responses[0]
+    );
+}
+
 #[cfg(not(feature = "postgres"))]
 #[test]
 fn a_postgres_knowledge_spec_is_refused_without_the_postgres_feature() {
@@ -323,28 +352,56 @@ fn two_servers_share_one_postgres_knowledge_store() {
         linked.responses[0]
     );
 
+    // A --readonly server whose knowledge schema holds no store, beside a local cross-edge
+    // store that opens: the knowledge store alone is refused, never created or replaced.
+    let ro_missing = tempfile::tempdir().unwrap();
+    let missing = run(
+        ro_missing.path(),
+        &format!("{url}{sep}schema=kmiss_{tag}"),
+        None,
+        &["--readonly"],
+        &refusal_requests(),
+    );
+    assert_refused(
+        ro_missing.path(),
+        &missing,
+        "knowledge",
+        "knowledge store unavailable",
+    );
+
+    let ro_word = format!("zqr{tag}");
     for (home, args) in [
         (tempfile::tempdir().unwrap(), &[][..]),
         (ro_home, &["--readonly"][..]),
     ] {
-        let read = run(
-            home.path(),
-            &spec,
-            Some(&xedge),
-            args,
-            &[
-                call(
-                    1,
-                    "knowledge.recall",
-                    json!({ "query": word, "token_budget": 2000 }),
-                ),
-                call(
-                    2,
-                    "knowledge.recall_about_code",
-                    json!({ "code_ids": [code] }),
-                ),
-            ],
-        );
+        let read_only = !args.is_empty();
+        let mut requests = vec![
+            call(
+                1,
+                "knowledge.recall",
+                json!({ "query": word, "token_budget": 2000 }),
+            ),
+            call(
+                2,
+                "knowledge.recall_about_code",
+                json!({ "code_ids": [code] }),
+            ),
+        ];
+        if read_only {
+            requests.push(call(
+                3,
+                "knowledge.write",
+                json!({ "content": format!("The {ro_word} note."), "class": "concept" }),
+            ));
+        }
+        let read = run(home.path(), &spec, Some(&xedge), args, &requests);
+        if read_only {
+            let w = &read.responses[2];
+            assert!(
+                w.get("error").is_some() || w["result"]["isError"] == true,
+                "a read-only server refuses a knowledge write: {w}"
+            );
+        }
         let text = read.responses[0]["result"]["content"][0]["text"]
             .as_str()
             .unwrap_or_else(|| panic!("no recall result ({args:?}): {}", read.responses[0]));
@@ -373,4 +430,24 @@ fn two_servers_share_one_postgres_knowledge_store() {
             "the writer kept no local {file}"
         );
     }
+
+    // The refused write left nothing in the shared store.
+    let after = run(
+        writer_home.path(),
+        &spec,
+        Some(&xedge),
+        &[],
+        &[call(
+            1,
+            "knowledge.recall",
+            json!({ "query": ro_word, "token_budget": 2000 }),
+        )],
+    );
+    let text = after.responses[0]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no recall result: {}", after.responses[0]));
+    assert!(
+        !text.contains(&ro_word),
+        "the read-only server wrote nothing: {text}"
+    );
 }

@@ -1359,6 +1359,59 @@ mod tests {
         );
     }
 
+    /// Text that does not compress (Postgres compresses a long value before it indexes it, so
+    /// repetitive text would never reach an index's size limit): `len` base64 characters.
+    fn incompressible(len: usize, mut x: u64) -> String {
+        const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        (0..len)
+            .map(|i| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                // A space now and then, so the text is words a text index can split.
+                if i % 9 == 8 {
+                    ' '
+                } else {
+                    B64[(x % 64) as usize] as char
+                }
+            })
+            .collect()
+    }
+
+    /// A chunk of `len` incompressible characters is stored and recalled. The chunk is its
+    /// node's name, so no store index over names may refuse it.
+    fn long_chunk_round_trips(len: usize) {
+        let tail = format!("tailword{len}zq");
+        let chunk = format!("{} {tail}", incompressible(len, len as u64 * 7919));
+        let mut e = crate::testing::engine().unwrap();
+        e.ingest(
+            "Long",
+            std::slice::from_ref(&chunk),
+            "wiki:long",
+            "wiki://long",
+            1,
+        )
+        .unwrap_or_else(|err| panic!("a {len}-character chunk is stored: {err}"));
+        let hits = e.recall(&tail, 20_000, None, 2).unwrap();
+        assert!(
+            hits.iter().any(|h| h.content == chunk),
+            "the {len}-character chunk is recalled: {} hits",
+            hits.len()
+        );
+    }
+
+    /// An 800-word chunk (the document chunker's cap), over a B-tree entry's 2704 bytes.
+    #[test]
+    fn an_800_word_chunk_is_stored_and_recalled() {
+        long_chunk_round_trips(7_200);
+    }
+
+    /// A chunk over any index entry's 8191 bytes.
+    #[test]
+    fn a_chunk_over_8191_bytes_is_stored_and_recalled() {
+        long_chunk_round_trips(10_000);
+    }
+
     /// WAL checkpointing (perf #5): the engine forwards `checkpoint_truncate` to its own
     /// single-writer store — the `-wal` file must end up empty and recall must survive it.
     #[test]
@@ -1659,8 +1712,8 @@ mod tests {
 
     #[test]
     fn separate_store_means_own_fts() {
-        // DEC-1 / B3: the knowledge store is a distinct SqliteStore — code/memory nodes never appear
-        // here. all_nodes only ever returns k* nodes (no dilution is even possible).
+        // DEC-1 / B3: the knowledge store is a store of its own (a file or a schema): code/memory
+        // nodes never appear here. all_nodes only ever returns k* nodes (no dilution is possible).
         let mut e = crate::testing::engine().unwrap();
         e.ingest("D", &["one chunk".into()], "s", "src", 1).unwrap();
         let all = e.all_nodes(None, None).unwrap();

@@ -23,32 +23,45 @@ pub enum Backend {
     Postgres(String),
 }
 
-/// The backend `WICKED_TEST_KNOWLEDGE_BACKEND` selects. Panics on any value it cannot honour.
+/// The backend `WICKED_TEST_KNOWLEDGE_BACKEND` selects. Panics on any value it cannot honour,
+/// so a run asked for Postgres can never quietly become a SQLite run.
 pub fn backend() -> Backend {
-    match std::env::var(BACKEND_VAR).as_deref() {
-        Err(_) | Ok("") | Ok("sqlite") => Backend::Sqlite,
-        Ok("postgres") => {
+    match std::env::var(BACKEND_VAR) {
+        Err(std::env::VarError::NotPresent) => Backend::Sqlite,
+        Err(e) => panic!("{BACKEND_VAR}: {e}"),
+        Ok(v) if v.is_empty() || v == "sqlite" => Backend::Sqlite,
+        Ok(v) if v == "postgres" => {
             #[cfg(not(feature = "postgres"))]
             panic!("{BACKEND_VAR}=postgres needs a build with the `postgres` feature");
             #[cfg(feature = "postgres")]
-            Backend::Postgres(
-                std::env::var("TEST_POSTGRES_URL")
-                    .unwrap_or_else(|_| panic!("{BACKEND_VAR}=postgres needs TEST_POSTGRES_URL")),
-            )
+            Backend::Postgres(postgres_url(std::env::var("TEST_POSTGRES_URL")))
         }
         Ok(other) => panic!("{BACKEND_VAR}={other:?}: expected `sqlite` or `postgres`"),
     }
 }
 
-/// True when the suite runs on Postgres.
-pub fn on_postgres() -> bool {
-    matches!(backend(), Backend::Postgres(_))
+/// `TEST_POSTGRES_URL` as the Postgres backend's base URL: present, a `postgres://` URL, and
+/// without a `schema=` of its own (every store adds a fresh one).
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+fn postgres_url(var: Result<String, std::env::VarError>) -> String {
+    let url = var.unwrap_or_else(|e| panic!("{BACKEND_VAR}=postgres needs TEST_POSTGRES_URL: {e}"));
+    if !(url.starts_with("postgres://") || url.starts_with("postgresql://")) {
+        panic!("{BACKEND_VAR}=postgres: TEST_POSTGRES_URL must be a postgres:// URL");
+    }
+    let query = url.split_once('?').map(|(_, q)| q).unwrap_or("");
+    if query.split('&').any(|kv| kv.starts_with("schema=")) {
+        panic!(
+            "{BACKEND_VAR}=postgres: TEST_POSTGRES_URL must not carry a schema= (each store takes a fresh one)"
+        );
+    }
+    url
 }
 
 /// A store this suite can open, and open again (a second engine on the same store, or the same
 /// store after a restart): a temp file on SQLite, a fresh schema on Postgres.
 pub struct Durable {
     spec: String,
+    postgres: bool,
     _dir: Option<tempfile::TempDir>,
 }
 
@@ -65,6 +78,7 @@ impl Durable {
                     .into_owned();
                 Self {
                     spec,
+                    postgres: false,
                     _dir: Some(dir),
                 }
             }
@@ -72,6 +86,7 @@ impl Durable {
                 let sep = if url.contains('?') { '&' } else { '?' };
                 Self {
                     spec: format!("{url}{sep}schema={}", fresh_schema()),
+                    postgres: true,
                     _dir: None,
                 }
             }
@@ -85,7 +100,10 @@ impl Durable {
 
     /// An engine on this store (each call is a new engine and a new connection to the store).
     pub fn open(&self) -> KnowledgeEngine {
-        open_spec(&self.spec)
+        if self.postgres {
+            return open_postgres(&self.spec);
+        }
+        KnowledgeEngine::open(&self.spec).expect("knowledge engine on the test store")
     }
 }
 
@@ -105,16 +123,19 @@ pub fn engine() -> wicked_estate_core::Result<KnowledgeEngine> {
     }
 }
 
-fn open_spec(spec: &str) -> KnowledgeEngine {
-    #[cfg(feature = "postgres")]
-    if spec.starts_with("postgres://") || spec.starts_with("postgresql://") {
-        let (url, schema) = wicked_estate_store::split_pg_spec(spec).expect("a test store spec");
-        let store = wicked_estate_store::PostgresStore::open(&url, &schema)
-            .unwrap_or_else(|e| panic!("open the Postgres test store {schema}: {e}"));
-        return KnowledgeEngine::with_backend(Box::new(store), spec)
-            .expect("knowledge engine on Postgres");
-    }
-    KnowledgeEngine::open(spec).expect("knowledge engine on the test store")
+/// The backend's choice, never the spec's shape, decides the store: a Postgres `Durable` opens
+/// only through here.
+#[cfg(feature = "postgres")]
+fn open_postgres(spec: &str) -> KnowledgeEngine {
+    let (url, schema) = wicked_estate_store::split_pg_spec(spec).expect("a test store spec");
+    let store = wicked_estate_store::PostgresStore::open(&url, &schema)
+        .unwrap_or_else(|e| panic!("open the Postgres test store {schema}: {e}"));
+    KnowledgeEngine::with_backend(Box::new(store), spec).expect("knowledge engine on Postgres")
+}
+
+#[cfg(not(feature = "postgres"))]
+fn open_postgres(_spec: &str) -> KnowledgeEngine {
+    unreachable!("backend() refuses postgres without the `postgres` feature")
 }
 
 /// A schema name no other store in any run uses: process id, a per-process counter and the
@@ -132,4 +153,33 @@ fn fresh_schema() -> String {
         NEXT.fetch_add(1, Ordering::Relaxed),
         nanos
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::env::VarError;
+
+    #[test]
+    fn a_postgres_url_is_required_and_must_not_carry_a_schema() {
+        let ok = "postgres://u@h:5/db?sslmode=disable";
+        assert_eq!(postgres_url(Ok(ok.into())), ok);
+        assert_eq!(
+            postgres_url(Ok("postgresql://h/db".into())),
+            "postgresql://h/db"
+        );
+        for bad in [
+            Err(VarError::NotPresent),
+            Ok(String::new()),
+            Ok("/tmp/knowledge.db".into()),
+            Ok("postgres://h/db?schema=s".into()),
+            Ok("postgres://h/db?sslmode=disable&schema=s".into()),
+        ] {
+            let shown = format!("{bad:?}");
+            assert!(
+                std::panic::catch_unwind(|| postgres_url(bad)).is_err(),
+                "accepted {shown}"
+            );
+        }
+    }
 }

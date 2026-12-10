@@ -596,10 +596,11 @@ async fn serve() -> Result<()> {
         // C7: a `postgres://…?schema=` knowledge spec opens on the team database. One that
         // cannot open is reported (domains_unavailable), never replaced by a local store.
         let know_engine = match domain_store(&knowledge_path, read_only) {
-            Some(store) => {
-                store.and_then(|store| Ok(KnowledgeEngine::with_backend(store, &knowledge_path)?))
-            }
-            None => Ok(KnowledgeEngine::open(&knowledge_path)?),
+            // No `?` inside the arms: every error, the engine's own too, goes through the scrub.
+            Some(store) => store.and_then(|store| {
+                KnowledgeEngine::with_backend(store, &knowledge_path).map_err(anyhow::Error::from)
+            }),
+            None => KnowledgeEngine::open(&knowledge_path).map_err(anyhow::Error::from),
         }
         .map_err(|e: anyhow::Error| {
             anyhow::anyhow!(
