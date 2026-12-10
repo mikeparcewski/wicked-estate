@@ -377,10 +377,12 @@ fn a_writable_server_serves_a_postgres_graph() {
     admin.drop_schema(&schema);
 }
 
-/// A `--readonly` server on a team graph writes nothing: not the response cache, not a name-miss
-/// row, no DDL (its DDL version is set stale first, and an index dropped, so a writable open would
-/// rewrite both), no schema. It still answers from the graph, from a warm cache too. Opened through
-/// the team profile (`WICKED_RUNTIME=team` + `WICKED_STORE_URL`), the other route to a spec.
+/// A `--readonly` server on a team graph writes nothing: not the response cache (it answers
+/// queries no run cached, which a writable server would store), not a name-miss row, no DDL, no
+/// schema. It still answers from the graph, from a warm cache too. Then the store's DDL version is
+/// set stale and an index dropped, so a writable open would rewrite both: a `--readonly` server
+/// refuses that store through `open_readonly`'s DDL check (#730) and still writes nothing. Opened
+/// through the team profile (`WICKED_RUNTIME=team` + `WICKED_STORE_URL`), the other route to a spec.
 #[test]
 fn a_readonly_server_writes_nothing_to_postgres() {
     let Some(url) = url() else { return };
@@ -397,12 +399,6 @@ fn a_readonly_server_writes_nothing_to_postgres() {
         &[],
         &[initialize(), call("SearchEntity", search_args("Order"))],
     );
-    admin.exec(&format!(
-        "UPDATE \"{schema}\".meta SET v = 'stale' WHERE k = 'schema_ddl_sha1'"
-    ));
-    admin.exec(&format!(
-        "DROP INDEX \"{schema}\".idx_annotations_last_verified"
-    ));
     let before = admin.fingerprint(&schema);
     assert!(
         before.iter().any(|l| l.starts_with("cache=1:")),
@@ -450,6 +446,27 @@ fn a_readonly_server_writes_nothing_to_postgres() {
         admin.fingerprint(&schema),
         before,
         "a --readonly server wrote to the team database"
+    );
+
+    admin.exec(&format!(
+        "UPDATE \"{schema}\".meta SET v = 'stale' WHERE k = 'schema_ddl_sha1'"
+    ));
+    admin.exec(&format!(
+        "DROP INDEX \"{schema}\".idx_annotations_last_verified"
+    ));
+    let stale = admin.fingerprint(&schema);
+    let r = run(home.path(), &["--readonly"], &team, &calls[..3]);
+    let meta = &r.responses[1]["result"]["_meta"]["wicked-estate/graph"];
+    assert_eq!(meta["available"], json!(false), "{}", r.responses[1]);
+    let refused = r.responses[2].to_string();
+    assert!(
+        refused.contains("refused") && refused.contains("not at this build's DDL"),
+        "{refused}"
+    );
+    assert_eq!(
+        admin.fingerprint(&schema),
+        stale,
+        "a --readonly server ran DDL on a stale team store"
     );
     admin.drop_schema(&schema);
 }

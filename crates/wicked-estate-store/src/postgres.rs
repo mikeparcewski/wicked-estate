@@ -22,7 +22,14 @@
 //!   an f32-epsilon tolerance (see `graph_store_suite`'s annotation block).
 //! - `TEXT` for JSON columns (same round-trip fidelity as SQLite)
 //! - No zstd compression for content — Postgres applies page-level compression internally
-//! - Full-text search via `ILIKE` (upgrade to `pg_trgm` / `tsvector` in a future pass)
+//! - Ranked text search (wicked-estate X1, operator ruling D-5): a generated `search_tsv` column
+//!   over name / signature / doc with a GIN index, ranked by `ts_rank_cd`. That is NOT BM25 (the
+//!   SQLite store's FTS5 ranker): the two agree on the orders `conformance::text_search_suite`
+//!   pins, not on every score. No extension is needed. When an admin has installed `pg_trgm`
+//!   (`wicked-estate team provision --extensions pg_trgm`), the open detects it and adds a fuzzy
+//!   name leg whose rows follow the phrase matches; `text_search_suite` pins the baseline
+//!   (`tsvector`) contract. [`PostgresStore::search_mode`] reports which mode this process runs
+//!   in.
 
 use sha1::{Digest as Sha1Digest, Sha1};
 use sqlx::Row;
@@ -411,6 +418,325 @@ fn name_prefix_sql(bounded: bool) -> &'static str {
     }
 }
 
+/// The token separators of the text search: every ASCII character that is not a letter or digit
+/// (FTS5's unicode61 separators, ASCII part). Non-ASCII text goes to Postgres' parser as is. The
+/// generated `search_tsv` column in [`SCHEMA`] spells the same class; a unit test pins that.
+const TOKEN_SPLIT: &str = r"[\x01-\x2f\x3a-\x40\x5b-\x60\x7b-\x7f]+";
+
+/// A text query matches a node when the phrase occurs inside ONE field: the whole vector is
+/// searched first (that uses the GIN index), then each field's weight on its own.
+const TEXT_HIT: &str = "(n.search_tsv @@ q.q AND (ts_filter(n.search_tsv, '{a}') @@ q.q \
+     OR ts_filter(n.search_tsv, '{b}') @@ q.q OR ts_filter(n.search_tsv, '{c}') @@ q.q))";
+
+/// How a [`PostgresStore`] answers a text query (operator ruling D-5). Fixed when the store opens
+/// and reported by [`PostgresStore::search_mode`]: installing or dropping `pg_trgm` changes it
+/// for processes started afterwards, never under a running one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchMode {
+    /// The baseline, on any Postgres with no extension: the `search_tsv` phrase match, ranked by
+    /// `ts_rank_cd` (cover density with log-length normalization; not BM25).
+    Tsvector,
+    /// The baseline plus a fuzzy name leg from `pg_trgm` (installed in `schema`): names that
+    /// contain the query as a literal substring, or are trigram-similar to it (`<%`), follow the
+    /// baseline matches, ordered by `word_similarity`.
+    TsvectorTrgm { schema: String },
+}
+
+impl SearchMode {
+    /// The name the CLI and the MCP report.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SearchMode::Tsvector => "tsvector",
+            SearchMode::TsvectorTrgm { .. } => "tsvector+pg_trgm",
+        }
+    }
+}
+
+/// `ident` as a quoted SQL identifier.
+fn quote_ident(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+/// `text` as a `LIKE` pattern that matches it anywhere, with `\`, `%` and `_` taken literally
+/// (used with `ESCAPE '\'`).
+fn like_contains(text: &str) -> String {
+    let mut p = String::with_capacity(text.len() + 2);
+    p.push('%');
+    for c in text.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            p.push('\\');
+        }
+        p.push(c);
+    }
+    p.push('%');
+    p
+}
+
+/// The schema `pg_trgm` is installed in, or `None` when it is not installed in this database.
+async fn pg_trgm_schema<'e, E: sqlx::PgExecutor<'e>>(ex: E) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar(
+        "SELECT n.nspname::text FROM pg_extension e \
+         JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'pg_trgm'",
+    )
+    .fetch_optional(ex)
+    .await
+}
+
+/// The statement [`PostgresStore::find_symbols`] runs (X1), appended to `qb` (empty, or a
+/// test's `EXPLAIN `). One statement
+/// for every query shape: `kinds`, `language`, `scope_prefix` and `limit` are all SQL predicates,
+/// so the limit cuts the filtered, ordered list. A `text` query is the [`TEXT_HIT`] phrase match
+/// over `search_tsv` (name / signature / doc only, never the stored JSON), ordered by
+/// `ts_rank_cd` and then symbol; `exact_name` does not apply to it, as on SQLite. In
+/// [`SearchMode::TsvectorTrgm`] the fuzzy name leg's rows follow every phrase match, ordered by
+/// `word_similarity`; an empty text gets no fuzzy leg (its `%%` pattern would match every name).
+/// Without `text`: `exact_name` or every node, by symbol.
+fn symbol_query(
+    query: &SymbolQuery,
+    mode: &SearchMode,
+    mut qb: sqlx::QueryBuilder<'static, sqlx::Postgres>,
+) -> Result<sqlx::QueryBuilder<'static, sqlx::Postgres>> {
+    let mut kind_strs: Vec<String> = Vec::with_capacity(query.kinds.len());
+    for k in &query.kinds {
+        // `nodes.kind` holds serde_json::to_string(&NodeKind); bind the same form.
+        kind_strs.push(serde_json::to_string(k)?);
+    }
+    let trgm = match (mode, query.text.as_deref()) {
+        (SearchMode::TsvectorTrgm { schema }, Some(text)) if !text.is_empty() => {
+            Some(quote_ident(schema))
+        }
+        _ => None,
+    };
+    if let Some(text) = &query.text {
+        qb.push("WITH q AS (SELECT phraseto_tsquery('simple', regexp_replace(")
+            .push_bind(text.clone())
+            .push(format!(", '{TOKEN_SPLIT}', ' ', 'g')) AS q) "))
+            .push("SELECT n.data FROM nodes n, q WHERE (")
+            .push(TEXT_HIT);
+        if let Some(ext) = &trgm {
+            qb.push(" OR n.name ILIKE ")
+                .push_bind(like_contains(text))
+                .push(" ESCAPE '\\' OR ")
+                .push_bind(text.clone())
+                .push(format!(" OPERATOR({ext}.<%) n.name"));
+        }
+        qb.push(")");
+    } else {
+        qb.push("SELECT n.data FROM nodes n WHERE TRUE");
+        if let Some(name) = &query.exact_name {
+            qb.push(" AND n.name = ").push_bind(name.clone());
+        }
+    }
+    if !kind_strs.is_empty() {
+        qb.push(" AND n.kind = ANY(").push_bind(kind_strs).push(")");
+    }
+    if let Some(lang) = &query.language {
+        qb.push(" AND n.language = ").push_bind(lang.0.clone());
+    }
+    // `Scope::path_in_prefix` on the stored `scope.as_path()`, as its string form
+    // (`scope::path_in_prefix`, which the struct walk is pinned to): the prefix itself or a
+    // descendant at a segment boundary; the empty prefix is every scope.
+    if let Some(prefix) = query.scope_prefix.as_deref().filter(|p| !p.is_empty()) {
+        qb.push(" AND (n.scope = ")
+            .push_bind(prefix.to_string())
+            .push(" OR starts_with(n.scope, ")
+            .push_bind(format!("{prefix}/"))
+            .push("))");
+    }
+    if let Some(text) = &query.text {
+        // Equal field weights, as FTS5's bm25() without weights; normalization 1 divides by
+        // 1 + log(length), so at one match a short node ranks above a long one.
+        let rank = "ts_rank_cd('{1,1,1,1}', n.search_tsv, q.q, 1)";
+        qb.push(" ORDER BY ");
+        match &trgm {
+            None => {
+                qb.push(rank).push(" DESC, ");
+            }
+            Some(ext) => {
+                // Phrase matches first, by rank; then the fuzzy-only rows, by similarity alone
+                // (a phrase that spans two fields scores in `rank` but is not a match).
+                qb.push(format!(
+                    "CASE WHEN {TEXT_HIT} THEN {rank} END DESC NULLS LAST, "
+                ))
+                .push(format!("{ext}.word_similarity("))
+                .push_bind(text.clone())
+                .push(", n.name) DESC, ");
+            }
+        }
+        qb.push("n.symbol COLLATE \"C\"");
+    } else {
+        qb.push(" ORDER BY n.symbol");
+    }
+    if let Some(limit) = query.limit {
+        qb.push(" LIMIT ")
+            .push_bind(i64::try_from(limit).unwrap_or(i64::MAX));
+    }
+    Ok(qb)
+}
+
+/// `pg_trgm` as an open of this store finds it (D-5).
+enum Trgm {
+    /// Not installed in this database.
+    Absent,
+    /// Installed in the named schema, and the store has `idx_nodes_name_trgm`.
+    Indexed(String),
+    /// Installed in the named schema; the store has no `idx_nodes_name_trgm` yet.
+    Unindexed(String),
+}
+
+/// Where `pg_trgm` stands for the store `conn`'s session points at. One catalog read, no lock.
+/// `Err` (the message the open fails with) when it is installed in a schema this role may not
+/// use: the fuzzy leg could not run, and running the baseline instead would be a silent switch.
+async fn trgm_state(conn: &mut sqlx::PgConnection) -> std::result::Result<Trgm, String> {
+    let row: Option<(String, bool, bool)> = sqlx::query_as(
+        "SELECT n.nspname::text, has_schema_privilege(n.oid, 'USAGE'), \
+                to_regclass('idx_nodes_name_trgm') IS NOT NULL \
+         FROM pg_catalog.pg_extension e \
+         JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'pg_trgm'",
+    )
+    .fetch_optional(conn)
+    .await
+    .map_err(|e| e.to_string())?;
+    match row {
+        None => Ok(Trgm::Absent),
+        Some((schema, false, _)) => Err(format!(
+            "pg_trgm is installed in schema {schema}, which this role may not use; grant it USAGE \
+             on that schema, or have an admin drop the extension to run the tsvector baseline"
+        )),
+        Some((schema, true, true)) => Ok(Trgm::Indexed(schema)),
+        Some((schema, true, false)) => Ok(Trgm::Unindexed(schema)),
+    }
+}
+
+/// Build `idx_nodes_name_trgm` (on `pg_trgm` installed in `schema`) unless it exists. Runs under
+/// the store's DDL advisory lock, as [`create_store_if_needed`] does, and re-checks inside it:
+/// two opens that both found it missing build it once. It is not in [`SCHEMA`] because it
+/// exists only where the extension does. `Err` is the message the open fails with.
+async fn create_trgm_index_if_needed(
+    conn: &mut sqlx::PgConnection,
+    schema: &str,
+) -> std::result::Result<(), String> {
+    let exists: bool = sqlx::query_scalar("SELECT to_regclass('idx_nodes_name_trgm') IS NOT NULL")
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| e.to_string())?;
+    if exists {
+        return Ok(());
+    }
+    let ddl = format!(
+        "CREATE INDEX idx_nodes_name_trgm ON nodes USING gin (name {}.gin_trgm_ops)",
+        quote_ident(schema)
+    );
+    let Err(e) = sqlx::query(&ddl).execute(&mut *conn).await else {
+        return Ok(());
+    };
+    let code = e
+        .as_database_error()
+        .and_then(|d| d.code())
+        .map(|c| c.to_string());
+    Err(if code.as_deref() == Some("42501") {
+        format!(
+            "pg_trgm is installed, but the fuzzy name index is missing and this role may not \
+             build it ({e}); open the store once as the owner of the nodes table, or have an \
+             admin drop the extension to run the tsvector baseline"
+        )
+    } else {
+        format!(
+            "pg_trgm is installed (schema {schema}) but the fuzzy name index could not be built \
+             ({e})"
+        )
+    })
+}
+
+/// Extensions `wicked-estate team provision --extensions` may install. The statement for each is
+/// fixed here; nothing from the command line reaches the SQL text.
+pub const PROVISIONABLE_EXTENSIONS: &[&str] = &["pg_trgm"];
+
+/// What [`provision_extensions`] did for one extension.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProvisionOutcome {
+    pub extension: &'static str,
+    /// The schema it is installed in.
+    pub schema: String,
+    /// It was already installed; nothing changed.
+    pub already_installed: bool,
+}
+
+/// Install `extensions` (each one of [`PROVISIONABLE_EXTENSIONS`]) in the database at `url`, as
+/// the role in `url` (D-5). Meant for an admin role, run outside the app: the app itself never
+/// creates an extension, it only detects one when it opens ([`SearchMode`]). Opens one
+/// connection and runs no store DDL.
+pub fn provision_extensions(url: &str, extensions: &[&str]) -> Result<Vec<ProvisionOutcome>> {
+    let mut wanted: Vec<&'static str> = Vec::new();
+    for ext in extensions {
+        let Some(known) = PROVISIONABLE_EXTENSIONS.iter().find(|k| **k == *ext) else {
+            return Err(Error::Invalid(format!(
+                "cannot provision extension {ext:?}: supported: {}",
+                PROVISIONABLE_EXTENSIONS.join(", ")
+            )));
+        };
+        if !wanted.contains(known) {
+            wanted.push(known);
+        }
+    }
+    if wanted.is_empty() {
+        return Err(Error::Invalid(format!(
+            "name an extension to provision: {}",
+            PROVISIONABLE_EXTENSIONS.join(", ")
+        )));
+    }
+    let scrub = |e: sqlx::Error| Error::Storage(crate::scrub_spec(&e.to_string(), url));
+    rt_block(async {
+        use sqlx::Connection;
+        let mut conn = sqlx::PgConnection::connect(url).await.map_err(scrub)?;
+        let mut out = Vec::new();
+        for ext in wanted {
+            // Only pg_trgm is provisionable today; its statement is a constant.
+            debug_assert_eq!(ext, "pg_trgm");
+            if let Some(schema) = pg_trgm_schema(&mut conn).await.map_err(scrub)? {
+                out.push(ProvisionOutcome {
+                    extension: ext,
+                    schema,
+                    already_installed: true,
+                });
+                continue;
+            }
+            if let Err(e) = sqlx::query("CREATE EXTENSION IF NOT EXISTS pg_trgm")
+                .execute(&mut conn)
+                .await
+            {
+                let denied = e
+                    .as_database_error()
+                    .and_then(|d| d.code())
+                    .is_some_and(|c| c == "42501");
+                return Err(if denied {
+                    Error::Invalid(format!(
+                        "this role may not install {ext}: run `team provision` as a superuser, or \
+                         as a role with CREATE on this database (pg_trgm is a trusted extension \
+                         on Postgres 13+) ({})",
+                        crate::scrub_spec(&e.to_string(), url)
+                    ))
+                } else {
+                    scrub(e)
+                });
+            }
+            let schema = pg_trgm_schema(&mut conn)
+                .await
+                .map_err(scrub)?
+                .ok_or_else(|| {
+                    Error::Storage(format!("{ext} is not installed after CREATE EXTENSION"))
+                })?;
+            out.push(ProvisionOutcome {
+                extension: ext,
+                schema,
+                already_installed: false,
+            });
+        }
+        conn.close().await.map_err(scrub)?;
+        Ok(out)
+    })
+}
+
 /// Every DDL statement of a store, run in order by [`create_store`] (split by [`split_ddl`]).
 /// To add DDL, append an idempotent statement here (`IF NOT EXISTS` forms) and nowhere else:
 /// its SHA-1 is [`schema_ddl_version`], so the change makes each store's next writable open run
@@ -455,6 +781,23 @@ CREATE INDEX IF NOT EXISTS idx_nodes_name_folded ON nodes ((translate(name, 'ABC
 CREATE INDEX IF NOT EXISTS idx_nodes_kind ON nodes(kind);
 CREATE INDEX IF NOT EXISTS idx_nodes_file ON nodes(file);
 CREATE INDEX IF NOT EXISTS idx_nodes_scope ON nodes(scope);
+-- X1 ranked text search: one tsvector per node over the fields SQLite's FTS5 table indexes (name,
+-- signature, doc; never the rest of the JSON). Each field gets its own weight (A, B, C) so a phrase
+-- can be held to one field, as FTS5 holds it to one column. ASCII punctuation (the class is
+-- TOKEN_SPLIT below) becomes a space first, so `prompt_submit.py` is the tokens prompt, submit,
+-- py, as FTS5's unicode61 splits it; Postgres' own parser would keep it as one file-name token.
+-- Each field is capped at 10922 characters: at most 5461 tokens each, so the three together stay
+-- within tsvector's 16383 positions (a phrase near the end of the doc keeps distinct positions)
+-- and far under its 1 MB size, so an oversized doc comment can never fail a node write. The JSON
+-- escape \u0000 (a NUL, which the TEXT column holds but jsonb refuses anywhere in a document)
+-- is read as \uFFFD; the replacement keeps the JSON valid whatever precedes it. Adding the
+-- column rewrites an existing nodes table once, on the first writer open after an upgrade.
+ALTER TABLE nodes ADD COLUMN IF NOT EXISTS search_tsv tsvector GENERATED ALWAYS AS (
+  setweight(to_tsvector('simple'::regconfig, regexp_replace(left(name, 10922), '[\x01-\x2f\x3a-\x40\x5b-\x60\x7b-\x7f]+', ' ', 'g')), 'A')
+  || setweight(to_tsvector('simple'::regconfig, regexp_replace(left(COALESCE(replace(data, '\u0000', '\uFFFD')::jsonb->>'signature', ''), 10922), '[\x01-\x2f\x3a-\x40\x5b-\x60\x7b-\x7f]+', ' ', 'g')), 'B')
+  || setweight(to_tsvector('simple'::regconfig, regexp_replace(left(COALESCE(replace(data, '\u0000', '\uFFFD')::jsonb->>'doc', ''), 10922), '[\x01-\x2f\x3a-\x40\x5b-\x60\x7b-\x7f]+', ' ', 'g')), 'C')
+) STORED;
+CREATE INDEX IF NOT EXISTS idx_nodes_search_tsv ON nodes USING GIN (search_tsv);
 
 -- Multi-file symbol contributions (M4 / Option A — wicked-estate#152), mirroring the SQLite
 -- node_files table (see schema.sql there for the full rationale). One (symbol, file) row per
@@ -662,6 +1005,8 @@ pub struct PostgresStore {
     /// it; another thread sharing the handle reads on pooled connections. Locked after `batch`.
     snapshot_owner: std::sync::Mutex<Option<std::thread::ThreadId>>,
     history_enabled: bool,
+    /// Detected once, at open (D-5); see [`SearchMode`].
+    search_mode: SearchMode,
 }
 
 /// Connection handle resolved per method call: the open batch transaction when one exists,
@@ -762,21 +1107,29 @@ impl PostgresStore {
     /// records the DDL version. That runs under a session advisory lock per schema, re-checked
     /// inside it: concurrent `CREATE ... IF NOT EXISTS` race on Postgres. The DDL is not one
     /// transaction: holding every table lock until the last statement would deadlock against a
-    /// writer whose batch is open.
+    /// writer whose batch is open. With `pg_trgm` installed and the store's fuzzy name index
+    /// missing, the same lock builds it ([`create_trgm_index_if_needed`]).
     pub fn open(url: &str, schema: &crate::PgSchema) -> Result<Self> {
         let pool = shared_pool(&checked_url(url)?)?;
         let search_path = store_search_path(schema);
-        rt_block(async {
+        let trgm_err = |e: String| Error::Storage(crate::scrub_spec(&e, url));
+        let search_mode = rt_block(async {
             let mut conn = pool.acquire().await.map_err(st)?;
             session_setup(&mut conn, &search_path, false)
                 .await
                 .map_err(st)?;
             let version = schema_ddl_version();
-            if schema_current(&mut conn, schema, &version)
+            // D-5: the text search mode is fixed here, for the life of this store.
+            let trgm = trgm_state(&mut conn).await.map_err(trgm_err)?;
+            let current = schema_current(&mut conn, schema, &version)
                 .await
-                .map_err(st)?
-            {
-                return Ok(());
+                .map_err(st)?;
+            match trgm {
+                Trgm::Absent if current => return Ok(SearchMode::Tsvector),
+                Trgm::Indexed(ext) if current => {
+                    return Ok(SearchMode::TsvectorTrgm { schema: ext });
+                }
+                _ => {}
             }
             let key = format!("wicked-estate:ddl:{}", schema.name());
             sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
@@ -784,7 +1137,21 @@ impl PostgresStore {
                 .execute(&mut *conn)
                 .await
                 .map_err(st)?;
-            let created = create_store_if_needed(&mut conn, schema, &version).await;
+            let created = async {
+                create_store_if_needed(&mut conn, schema, &version)
+                    .await
+                    .map_err(|e| ddl_error(schema, e))?;
+                match trgm {
+                    Trgm::Absent => Ok::<_, Error>(SearchMode::Tsvector),
+                    Trgm::Indexed(ext) | Trgm::Unindexed(ext) => {
+                        create_trgm_index_if_needed(&mut conn, &ext)
+                            .await
+                            .map_err(trgm_err)?;
+                        Ok(SearchMode::TsvectorTrgm { schema: ext })
+                    }
+                }
+            }
+            .await;
             let unlocked = sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
                 .bind(&key)
                 .execute(&mut *conn)
@@ -793,21 +1160,23 @@ impl PostgresStore {
                 // A connection that may still hold the lock never goes back to the pool.
                 conn.close_on_drop();
             }
-            created.map_err(|e| ddl_error(schema, e))?;
+            let mode = created?;
             unlocked.map_err(st)?;
-            Ok::<_, Error>(())
+            Ok::<_, Error>(mode)
         })?;
         let mut store = Self::with_pool(pool, search_path, false);
         store.history_enabled = store.meta_get("history_enabled")?.is_some_and(|v| v == "1");
+        store.search_mode = search_mode;
         Ok(store)
     }
 
     /// Open the existing store in `schema` read-only (A5): no DDL, no schema creation, no meta
     /// write, and every session and batch is a read-only transaction, so a write fails at the
-    /// server. A schema that lacks any store table is refused; it is never created here. Only
-    /// the tables' presence is checked, not the DDL version or the columns: a store an older
-    /// build wrote opens, and a column it lacks fails the query that reads it. A writable open
-    /// brings it up to date. The session flag is the app's own guard; a read-only database role is the deployment's.
+    /// server. A schema that lacks any store table is refused; it is never created here. So is a
+    /// store not at this build's DDL ([`schema_ddl_version`] in `meta`, absent or different):
+    /// this build's statements may read a column it lacks (X1's `search_tsv`), and a read-only
+    /// open cannot add it. One writable open by this build brings the store up to date. The
+    /// session flag is the app's own guard; a read-only database role is the deployment's.
     pub fn open_readonly(url: &str, schema: &crate::PgSchema) -> Result<Self> {
         let pool = shared_pool(&checked_url(url)?)?;
         let mut store = Self::with_pool(pool, store_search_path(schema), true);
@@ -840,7 +1209,33 @@ impl PostgresStore {
                 missing.join(", ")
             )));
         }
+        let version = schema_ddl_version();
+        let recorded = store.meta_get(SCHEMA_DDL_KEY)?;
+        if recorded.as_deref() != Some(version.as_str()) {
+            let short = |v: &str| v.chars().take(12).collect::<String>();
+            return Err(Error::Invalid(format!(
+                "Postgres schema {} is not at this build's DDL (recorded: {}; this build: {}), and \
+                 a read-only open runs no DDL; one writable open by this build (for example \
+                 `wicked-estate stats` on this store) brings the store up to date",
+                schema.name(),
+                recorded
+                    .as_deref()
+                    .map_or_else(|| "none".to_string(), short),
+                short(&version)
+            )));
+        }
         store.history_enabled = store.meta_get("history_enabled")?.is_some_and(|v| v == "1");
+        // D-5, detection only: with no fuzzy name index yet (a writable open builds it), this
+        // store runs, and reports, the tsvector baseline.
+        let trgm = {
+            let mut h = store.conn()?;
+            rt_block(trgm_state(h.as_conn()))
+                .map_err(|e| Error::Storage(crate::scrub_spec(&e, url)))?
+        };
+        store.search_mode = match trgm {
+            Trgm::Indexed(ext) => SearchMode::TsvectorTrgm { schema: ext },
+            Trgm::Absent | Trgm::Unindexed(_) => SearchMode::Tsvector,
+        };
         Ok(store)
     }
 
@@ -853,6 +1248,7 @@ impl PostgresStore {
             batch: std::sync::Mutex::new(None),
             snapshot_owner: std::sync::Mutex::new(None),
             history_enabled: false,
+            search_mode: SearchMode::Tsvector,
         }
     }
 
@@ -975,6 +1371,11 @@ impl PostgresStore {
             rt_block(tx.commit()).map_err(st)?;
         }
         Ok(r)
+    }
+
+    /// The text search mode this store detected when it opened (D-5).
+    pub fn search_mode(&self) -> &SearchMode {
+        &self.search_mode
     }
 
     /// Resolve the connection every statement in the calling method executes on: the open
@@ -2881,107 +3282,22 @@ impl GraphRead for PostgresStore {
         Ok(nodes)
     }
 
+    /// One statement for every query shape (X1); see [`symbol_query`].
     fn find_symbols(&self, query: &SymbolQuery) -> Result<Vec<Node>> {
+        let mut qb = symbol_query(query, &self.search_mode, sqlx::QueryBuilder::new(""))?;
         let mut h = self.conn()?;
-        let mut nodes: Vec<Node> = if let Some(text) = &query.text {
-            let pattern = format!("%{text}%");
-            rt_block(async {
-                let rows = sqlx::query(
-                    "SELECT data FROM nodes WHERE name ILIKE $1 OR data ILIKE $1 ORDER BY symbol",
-                )
-                .bind(&pattern)
-                .fetch_all(h.as_conn())
-                .await?;
-                let mut v = Vec::new();
-                for row in rows {
-                    let json: String = row.try_get("data")?;
-                    if let Ok(n) = serde_json::from_str::<Node>(&json) {
-                        v.push(n);
-                    }
-                }
-                Ok::<Vec<Node>, sqlx::Error>(v)
-            })
-            .map_err(st)?
-        } else if let Some(name) = &query.exact_name {
-            rt_block(async {
-                let rows = sqlx::query("SELECT data FROM nodes WHERE name = $1 ORDER BY symbol")
-                    .bind(name)
-                    .fetch_all(h.as_conn())
-                    .await?;
-                let mut v = Vec::new();
-                for row in rows {
-                    let json: String = row.try_get("data")?;
-                    if let Ok(n) = serde_json::from_str::<Node>(&json) {
-                        v.push(n);
-                    }
-                }
-                Ok::<Vec<Node>, sqlx::Error>(v)
-            })
-            .map_err(st)?
-        } else if !query.kinds.is_empty() {
-            // INDEXED by-kind retrieval: push `kinds` into SQL so `idx_nodes_kind` is used
-            // (O(matches), not a full scan). `nodes.kind` stores serde_json::to_string(&NodeKind),
-            // so bind each kind in that same form. The Rust `retain` below stays as a backstop.
-            let mut kind_strs: Vec<String> = Vec::with_capacity(query.kinds.len());
-            for k in &query.kinds {
-                kind_strs.push(serde_json::to_string(k)?);
-            }
-            rt_block(async {
-                let rows =
-                    sqlx::query("SELECT data FROM nodes WHERE kind = ANY($1) ORDER BY symbol")
-                        .bind(&kind_strs[..])
-                        .fetch_all(h.as_conn())
-                        .await?;
-                let mut v = Vec::new();
-                for row in rows {
-                    let json: String = row.try_get("data")?;
-                    if let Ok(n) = serde_json::from_str::<Node>(&json) {
-                        v.push(n);
-                    }
-                }
-                Ok::<Vec<Node>, sqlx::Error>(v)
-            })
-            .map_err(st)?
-        } else {
-            rt_block(async {
-                let rows = sqlx::query("SELECT data FROM nodes ORDER BY symbol")
-                    .fetch_all(h.as_conn())
-                    .await?;
-                let mut v = Vec::new();
-                for row in rows {
-                    let json: String = row.try_get("data")?;
-                    if let Ok(n) = serde_json::from_str::<Node>(&json) {
-                        v.push(n);
-                    }
-                }
-                Ok::<Vec<Node>, sqlx::Error>(v)
-            })
-            .map_err(st)?
-        };
-
-        // Apply remaining filters in Rust. Scope is filtered before the limit truncate below, so a
-        // scoped query never leaks another scope's rows into/out of the top-k (multi-tenant isolation).
-        nodes.retain(|n| {
-            if let Some(prefix) = &query.scope_prefix {
-                if !n.scope.path_in_prefix(prefix) {
-                    return false;
+        rt_block(async {
+            let rows = qb.build().fetch_all(h.as_conn()).await?;
+            let mut v = Vec::with_capacity(rows.len());
+            for row in rows {
+                let json: String = row.try_get("data")?;
+                if let Ok(n) = serde_json::from_str::<Node>(&json) {
+                    v.push(n);
                 }
             }
-            if !query.kinds.is_empty() && !query.kinds.contains(&n.kind) {
-                return false;
-            }
-            if let Some(lang) = &query.language {
-                if &n.language != lang {
-                    return false;
-                }
-            }
-            true
-        });
-
-        if let Some(limit) = query.limit {
-            nodes.truncate(limit);
-        }
-        Ok(nodes)
+            Ok::<Vec<Node>, sqlx::Error>(v)
+        })
+        .map_err(st)
     }
 
     fn neighbors(&self, id: &SymbolId, dir: Direction) -> Result<Vec<Edge>> {
@@ -3596,7 +3912,20 @@ impl SymbolIndex for PostgresStore {
 
 #[cfg(test)]
 mod ddl_tests {
-    use super::{SCHEMA, split_ddl};
+    use super::{SCHEMA, TOKEN_SPLIT, like_contains, split_ddl};
+
+    /// The generated `search_tsv` column splits each of its three fields on the class the query
+    /// splits on, so a query token and a stored token are cut the same way.
+    #[test]
+    fn search_tsv_splits_on_the_query_token_class() {
+        assert_eq!(SCHEMA.matches(&format!("'{TOKEN_SPLIT}'")).count(), 3);
+    }
+
+    #[test]
+    fn like_contains_takes_metacharacters_literally() {
+        assert_eq!(like_contains("a_b%c\\d"), "%a\\_b\\%c\\\\d%");
+        assert_eq!(like_contains(""), "%%");
+    }
 
     #[test]
     fn split_ddl_ignores_semicolons_in_comments() {
@@ -3630,6 +3959,85 @@ mod ddl_tests {
                 "unbalanced quotes (would error in PG): {stmt}"
             );
         }
+    }
+}
+
+/// X1 on a live Postgres (skips without `TEST_POSTGRES_URL`; holds the conformance suite's
+/// advisory lock): the statement `find_symbols` runs for a text query is answered from
+/// `idx_nodes_search_tsv`, not a scan of `nodes`.
+#[cfg(test)]
+mod text_query_plan_tests {
+    use super::{PostgresStore, SearchMode, symbol_query};
+    use sqlx::Row;
+    use wicked_estate_core::SymbolQuery;
+
+    #[test]
+    fn the_text_query_searches_the_gin_index() {
+        let url = match std::env::var("TEST_POSTGRES_URL") {
+            Ok(u) => u,
+            Err(_) => {
+                eprintln!("text_query_plan_tests: TEST_POSTGRES_URL not set — skipping");
+                return;
+            }
+        };
+        const LEASE_KEY: i64 = 0x5749_434B; // "WICK", the key tests/postgres_conformance.rs holds
+        let rt = tokio::runtime::Runtime::new().expect("tokio");
+        let pool = rt
+            .block_on(
+                sqlx::postgres::PgPoolOptions::new()
+                    .max_connections(1)
+                    .connect(&url),
+            )
+            .expect("connect");
+        rt.block_on(
+            sqlx::query("SELECT pg_advisory_lock($1)")
+                .bind(LEASE_KEY)
+                .execute(&pool),
+        )
+        .expect("lease");
+        let schema = crate::PgSchema::parse("pgt_text_query_plan").expect("schema");
+        drop(PostgresStore::open(&url, &schema).expect("open postgres store"));
+        // No other indexed predicate (a `kinds` filter on a small table may rightly plan
+        // `idx_nodes_kind` instead): with sequential scans off, only the GIN index can answer.
+        let query = SymbolQuery {
+            text: Some("prompt_submit".into()),
+            limit: Some(10),
+            ..Default::default()
+        };
+        let plan: Vec<String> = rt.block_on(async {
+            let mut conn = pool.acquire().await.expect("conn");
+            // Two statements: the simple query protocol (`raw_sql`), not a prepared one.
+            let set = format!(
+                "SET search_path TO {}; SET enable_seqscan = off",
+                schema.quoted()
+            );
+            sqlx::raw_sql(&set).execute(&mut *conn).await.expect("set");
+            let rows = symbol_query(
+                &query,
+                &SearchMode::Tsvector,
+                sqlx::QueryBuilder::new("EXPLAIN "),
+            )
+            .expect("statement")
+            .build()
+            .fetch_all(&mut *conn)
+            .await
+            .expect("explain");
+            sqlx::raw_sql("RESET enable_seqscan; RESET search_path")
+                .execute(&mut *conn)
+                .await
+                .expect("reset");
+            rows.iter()
+                .map(|r| r.try_get::<String, _>(0).expect("plan line"))
+                .collect()
+        });
+        rt.block_on(
+            sqlx::query("SELECT pg_advisory_unlock($1)")
+                .bind(LEASE_KEY)
+                .execute(&pool),
+        )
+        .expect("unlock");
+        let plan = plan.join("\n");
+        assert!(plan.contains("idx_nodes_search_tsv"), "{plan}");
     }
 }
 

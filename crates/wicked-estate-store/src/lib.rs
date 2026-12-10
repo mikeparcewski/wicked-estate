@@ -1801,6 +1801,13 @@ pub fn open_store(spec: &str) -> Result<Box<dyn GraphStore>> {
 /// Object-safe (all methods take/return concrete types via `&str` / `Option<String>`).
 /// Implemented for every concrete store shipped in this crate.
 pub trait GraphStoreMutExt: GraphStore {
+    /// The text search this store runs, detected when it opened, for the CLI (`stats`) and the
+    /// MCP (`tools/list` `_meta`) to report (operator ruling D-5: no silent switch). `SqliteStore`:
+    /// `fts5` (BM25). `PostgresStore`: `tsvector`, or `tsvector+pg_trgm` once an admin has
+    /// installed pg_trgm. `None` for a store with no text index (`MemStore`, a substring scan).
+    fn text_search_mode(&self) -> Option<&'static str> {
+        None
+    }
     /// Increment the graph version, invalidating all prior cache entries.
     fn version_bump(&mut self);
     /// Write an arbitrary key→value pair to the meta store (survives across sessions).
@@ -1985,6 +1992,9 @@ pub(crate) fn unresolved_site_key(
 }
 
 impl GraphStoreMutExt for SqliteStore {
+    fn text_search_mode(&self) -> Option<&'static str> {
+        Some("fts5")
+    }
     fn migrate_text_redaction(&mut self) -> wicked_estate_core::Result<Option<RedactionReport>> {
         SqliteStore::migrate_text_redaction(self).map(Some)
     }
@@ -2219,6 +2229,9 @@ pub fn open_store_read(spec: &str) -> wicked_estate_core::Result<Box<dyn GraphSt
 
 #[cfg(feature = "postgres")]
 impl GraphStoreMutExt for PostgresStore {
+    fn text_search_mode(&self) -> Option<&'static str> {
+        Some(self.search_mode().as_str())
+    }
     fn version_bump(&mut self) {
         let _ = self.bump_version();
     }
@@ -2241,8 +2254,8 @@ impl GraphStoreMutExt for PostgresStore {
         PostgresStore::redaction_pending(self)
     }
 
-    /// PostgresStore uses column-level trigram index — no separate FTS shadow table.
-    /// Identical to `upsert_nodes`.
+    /// PostgresStore's text search reads `nodes.search_tsv`, a generated column Postgres keeps
+    /// current on every node write — no separate FTS table. Identical to `upsert_nodes`.
     fn upsert_nodes_skip_fts(
         &mut self,
         nodes: &[wicked_estate_core::Node],
@@ -2251,7 +2264,7 @@ impl GraphStoreMutExt for PostgresStore {
         self.upsert_nodes(nodes)
     }
 
-    /// PostgresStore uses column-level trigram index — no separate FTS table to rebuild.
+    /// Nothing to rebuild: `nodes.search_tsv` is a generated column (see `upsert_nodes_skip_fts`).
     fn bulk_rebuild_fts_for_files(&mut self, _files: &[&str]) -> wicked_estate_core::Result<()> {
         Ok(())
     }

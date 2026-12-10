@@ -420,6 +420,13 @@ fn local_with_an_explicit_db_does_not_warn() {
     );
     assert_eq!(s.search["resolved"], json!(true), "{}", s.search);
     assert!(!s.stderr.contains("WICKED_RUNTIME"), "{}", s.stderr);
+    // D-5: the served SQLite graph names its search.
+    assert_eq!(
+        s.tools_list["result"]["_meta"]["wicked-estate/search"],
+        json!({"mode": "fts5"}),
+        "{}",
+        s.tools_list
+    );
     assert!(
         s.initialize["result"].get("instructions").is_none(),
         "{}",

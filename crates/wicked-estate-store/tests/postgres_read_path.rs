@@ -286,7 +286,7 @@ fn a_store_pending_redaction_serves_no_cached_answer() {
 }
 
 /// A5 wiring: the factory's read-only open of a Postgres spec runs no DDL, creates no schema and
-/// writes nothing; a missing schema is refused.
+/// writes nothing; a missing schema is refused, and so is a store not at this build's DDL (#730).
 #[test]
 fn the_factory_read_only_open_writes_nothing() {
     let Some(url) = url() else { return };
@@ -307,16 +307,28 @@ fn the_factory_read_only_open_writes_nothing() {
 
     let mut writer = open_store_ext(&spec).expect("writer");
     writer.upsert_nodes(&[node("seen")]).expect("seed");
-    // Set the DDL version back: a writable open would now re-run the DDL and rewrite it.
-    admin.exec(&format!(
-        "UPDATE \"{schema}\".meta SET v = 'stale' WHERE k = 'schema_ddl_sha1'"
-    ));
     let mut ro = open_store_readonly(&spec).expect("read-only open");
     assert_eq!(ro.all_nodes().expect("read").len(), 1);
     assert!(
         ro.meta_put("x", "1").is_err(),
         "a write through a read-only open must fail"
     );
+    assert_eq!(
+        admin.text(&format!("SELECT v FROM \"{schema}\".meta WHERE k = 'x'")),
+        None
+    );
+    drop(ro);
+
+    // Set the DDL version back: a writable open would now re-run the DDL and rewrite it. The
+    // read-only open refuses the store instead, and runs nothing.
+    admin.exec(&format!(
+        "UPDATE \"{schema}\".meta SET v = 'stale' WHERE k = 'schema_ddl_sha1'"
+    ));
+    let err = match open_store_readonly(&spec) {
+        Ok(_) => panic!("a read-only open of a stale store succeeded"),
+        Err(e) => e.to_string(),
+    };
+    assert!(err.contains("not at this build's DDL"), "{err}");
     assert_eq!(
         admin
             .text(&format!(

@@ -842,6 +842,11 @@ pub struct ServerStatus {
     /// store. Never silent: it rides the `initialize` `instructions` and the `tools/list` `_meta`.
     /// Carries no URL or credential.
     pub store_profile_warning: Option<String>,
+    /// The text search the served graph store runs (operator ruling D-5), from
+    /// `GraphStoreMutExt::text_search_mode`: `fts5` (SQLite), `tsvector` or `tsvector+pg_trgm`
+    /// (Postgres). Detected when the store opened; it rides the `tools/list` `_meta` as
+    /// `wicked-estate/search`. `None` = no graph store is served.
+    pub search_mode: Option<String>,
 }
 
 impl ServerStatus {
@@ -862,6 +867,12 @@ impl ServerStatus {
     /// This status with the team-profile override `warning` reported (wicked-estate#725).
     pub fn with_store_profile_warning(mut self, warning: impl Into<String>) -> Self {
         self.store_profile_warning = Some(warning.into());
+        self
+    }
+
+    /// This status with the served graph store's text search `mode` reported (D-5).
+    pub fn with_search_mode(mut self, mode: impl Into<String>) -> Self {
+        self.search_mode = Some(mode.into());
         self
     }
 
@@ -1552,6 +1563,9 @@ fn tools_list_unified(
     }
 
     let mut result = json!({"tools": tools});
+    if let Some(mode) = &status.search_mode {
+        result["_meta"]["wicked-estate/search"] = json!({ "mode": mode });
+    }
     if let Some(warning) = &status.store_profile_warning {
         result["_meta"]["wicked-estate/store"] = json!({
             "profile_overridden": true,
@@ -3256,6 +3270,37 @@ mod tests {
                 .starts_with("EMBED-MISMATCH:"),
             "diagnostic must be EMBED-MISMATCH"
         );
+    }
+
+    /// D-5: `ServerStatus::search_mode` rides `tools/list` `_meta` as `wicked-estate/search`, in
+    /// the same shape for every store (`fts5` SQLite; `tsvector` / `tsvector+pg_trgm` Postgres),
+    /// read-only or not; absent when no mode is set.
+    #[test]
+    fn search_mode_rides_tools_list_meta() {
+        let store = wicked_estate_store::MemStore::new();
+        let list = |status: &ServerStatus, read_only: bool| {
+            handle_request_unified_status(
+                &store,
+                &tools_list_req(),
+                &McpContext::default(),
+                None,
+                None,
+                read_only,
+                status,
+            )
+        };
+        for mode in ["fts5", "tsvector", "tsvector+pg_trgm"] {
+            for read_only in [false, true] {
+                let l = list(&ServerStatus::default().with_search_mode(mode), read_only);
+                assert_eq!(
+                    l["result"]["_meta"]["wicked-estate/search"],
+                    json!({ "mode": mode }),
+                    "{l}"
+                );
+            }
+        }
+        let l = list(&ServerStatus::default(), false);
+        assert!(l["result"].get("_meta").is_none(), "{l}");
     }
 
     #[test]

@@ -463,6 +463,13 @@ async fn serve() -> Result<()> {
     if let Some(reason) = &graph_refused {
         status = status.with_graph_unavailable(reason.clone());
     }
+    // D-5: report the search the served graph runs (`fts5` SQLite, `tsvector` or
+    // `tsvector+pg_trgm` Postgres). A refused graph serves nothing to search.
+    if graph_refused.is_none() {
+        if let Some(mode) = sync_store.text_search_mode() {
+            status = status.with_search_mode(mode);
+        }
+    }
     if let Some(reason) = semantic_unavailable {
         status = status.with_semantic_unavailable(reason);
     }
