@@ -208,19 +208,25 @@ jobs:
   #    outside Linux before. fmt and clippy stay on `gate` (platform-independent except cfg'd code,
   #    which this build compiles under -D warnings). Failures are fixed, never skipped. ────────────
   gate-os:
-    name: gate-os (${{ matrix.os }})
+    name: gate-os (${{ matrix.check }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          # arm64. The check is named after the label, so `-latest` keeps the required check
-          # `gate-os (macos-latest)` stable across image moves (macos-14 was retired, #379).
-          - os: macos-latest
+          # x86_64 on the Intel image (#743): GitHub kept cancelling the arm64 `macos-latest` job
+          # before it started (0 steps, "not acquired by hosted runner", arm64 capacity), and
+          # binaries.yml already builds on macos-15-intel. `check` holds the check name apart from
+          # the runner label: the required-checks ruleset names `gate-os (macos-latest)`.
+          # arm64 (aarch64-apple-darwin on macos-latest) is built and smoke-tested only by
+          # binaries.yml: at every `v*` tag, and on a PR that changes the packaging.
+          - os: macos-15-intel
+            check: macos-latest
             py: python3
-            target: aarch64-apple-darwin
+            target: x86_64-apple-darwin
             release_rustflags: ''
           - os: windows-latest
+            check: windows-latest
             py: python
             target: x86_64-pc-windows-msvc
             release_rustflags: '-C target-feature=+crt-static'
