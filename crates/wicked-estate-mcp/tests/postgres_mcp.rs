@@ -459,8 +459,10 @@ fn a_readonly_server_writes_nothing_to_postgres() {
     let meta = &r.responses[1]["result"]["_meta"]["wicked-estate/graph"];
     assert_eq!(meta["available"], json!(false), "{}", r.responses[1]);
     let refused = r.responses[2].to_string();
+    // #730's detail ("not at this build's DDL") names `wicked-estate stats`, so with a password
+    // like CI's `wicked` the credential scrub withholds it; the refusal itself always shows.
     assert!(
-        refused.contains("refused") && refused.contains("not at this build's DDL"),
+        refused.contains("refused") && refused.contains("is not served read-only"),
         "{refused}"
     );
     assert_eq!(
