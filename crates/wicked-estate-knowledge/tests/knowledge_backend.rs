@@ -5,17 +5,27 @@
 //! The Postgres run shares its database with other runs and never drops tables: every scope and
 //! word it writes is unique to the run, and it erases what it wrote.
 
+use std::sync::Arc;
+
 use wicked_estate_knowledge::{
-    ForgetTarget, KClass, KNode, KnowledgeEngine, NeighborsQuery, Visible, XedgeStore,
+    ForgetTarget, KClass, KNode, KnowledgeEngine, NeighborsQuery, Visible, XEdge, XedgeStore,
+    XedgeWrite,
 };
+use wicked_estate_overlay::{Endpoint, TypedXEdge};
 use wicked_estate_store::{DomainStore, SqliteStore};
 
 /// `neighbors_ok`: whether the typed-neighbourhood walk can answer on this backend. It needs
 /// `data_version`, which Postgres refuses until scope item C4.
-fn round_trip(store: Box<dyn DomainStore>, spec: &str, tag: &str, neighbors_ok: bool) {
+fn round_trip(
+    store: Box<dyn DomainStore>,
+    spec: &str,
+    tag: &str,
+    neighbors_ok: bool,
+    xedge: Arc<dyn XedgeWrite>,
+) {
     let mut e = KnowledgeEngine::with_backend(store, spec)
         .expect("engine on the backend")
-        .with_xedge_store(std::sync::Arc::new(XedgeStore::in_memory().unwrap()));
+        .with_xedge_store(xedge.clone());
     let scope = format!("project:{tag}");
     let word = format!("zq{tag}");
 
@@ -54,16 +64,51 @@ fn round_trip(store: Box<dyn DomainStore>, spec: &str, tag: &str, neighbors_ok: 
     let out = e.out_edges(&note_sym).expect("out edges");
     assert!(out.iter().any(|x| x.target == doc), "the typed edge landed");
 
+    // Cross-edges the note owns go with it; another owner's typed edge stays.
+    let survivor = format!("survivor-{tag}");
+    xedge
+        .put_edge(&XEdge {
+            source: Endpoint::new("knowledge", note_sym.0.as_str(), 0),
+            target: Endpoint::new("estate", "code", 0),
+            rel: "about".into(),
+            confidence: 1.0,
+            provenance: "test".into(),
+        })
+        .unwrap();
+    for owner in [note_sym.0.as_str(), survivor.as_str()] {
+        xedge
+            .put_typed(&TypedXEdge {
+                source: Endpoint::new("knowledge", note_sym.0.as_str(), 0),
+                target: Endpoint::new("estate", "code", 0),
+                rel: "describes".into(),
+                owner: owner.to_string(),
+                confidence: 1.0,
+                meta: r#"{"repo":"r1"}"#.into(),
+            })
+            .unwrap();
+    }
+
+    // The walk reads the cross-edge store: from the note it finds the typed edge the note owns,
+    // and drops the one whose owner is not a live knowledge node. A code end is visible only
+    // with its repo's dep.
     let q = NeighborsQuery {
         store: "knowledge".into(),
         id: note_sym.0.clone(),
         rels: vec![],
         depth: 1,
-        visible: Visible::none(),
+        visible: Visible::from_deps(["repo:r1"]).unwrap(),
     };
     let walk = e.neighbors(&q, &SqliteStore::in_memory().unwrap());
     if neighbors_ok {
-        walk.expect("the walk answers on this backend");
+        let n = walk
+            .expect("the walk answers on this backend")
+            .expect("the note is known and visible");
+        let edges: Vec<(&str, &str, &str)> = n
+            .edges
+            .iter()
+            .map(|x| (x.rel.as_str(), x.to.1.as_str(), x.owner.as_str()))
+            .collect();
+        assert_eq!(edges, vec![("describes", "code", note_sym.0.as_str())]);
     } else {
         let err = walk
             .expect_err("the walk refuses without data_version")
@@ -75,6 +120,15 @@ fn round_trip(store: Box<dyn DomainStore>, spec: &str, tag: &str, neighbors_ok: 
         .forget(&ForgetTarget::ScopePrefix(scope.clone()))
         .expect("forget the run's scope");
     assert_eq!(report.forgotten, 3, "note, doc and its chunk");
+    let r = xedge.reader();
+    assert!(
+        r.out_edges("knowledge", &note_sym.0, &[])
+            .unwrap()
+            .is_empty()
+    );
+    assert!(r.typed_by_owner(&note_sym.0).unwrap().is_empty());
+    assert_eq!(r.typed_by_owner(&survivor).unwrap().len(), 1);
+    assert_eq!(xedge.delete_typed_by_owner(&survivor).unwrap(), 1);
     assert!(e.node(&note_sym).expect("node").is_none());
     assert_eq!(e.count(None, Some(&scope)).expect("count"), 0);
 }
@@ -85,7 +139,13 @@ fn sqlite_backend_round_trips() {
     let path = dir.path().join("k.db");
     let spec = path.to_str().unwrap();
     let store: Box<dyn DomainStore> = Box::new(SqliteStore::open(spec).unwrap());
-    round_trip(store, spec, "sqlite", true);
+    round_trip(
+        store,
+        spec,
+        "sqlite",
+        true,
+        Arc::new(XedgeStore::in_memory().unwrap()),
+    );
 }
 
 #[cfg(feature = "postgres")]
@@ -111,5 +171,49 @@ fn postgres_backend_round_trips() {
     let store: Box<dyn DomainStore> =
         Box::new(wicked_estate_store::PostgresStore::open(&url, &schema).expect("open postgres"));
     let sep = if url.contains('?') { '&' } else { '?' };
-    round_trip(store, &format!("{url}{sep}schema={schema}"), &tag, false);
+    round_trip(
+        store,
+        &format!("{url}{sep}schema={schema}"),
+        &tag,
+        false,
+        pg_xedge(&url, "estate_xedge_ktest_pg"),
+    );
+}
+
+/// The xedge overlay in a Postgres schema of its own (ruling D-2), one per test so a test's
+/// writes never move the version another test's `neighbors` walk compares; every row a run
+/// writes carries run-unique ids and is erased by the run.
+#[cfg(feature = "postgres")]
+fn pg_xedge(url: &str, schema: &str) -> Arc<dyn XedgeWrite> {
+    let schema = wicked_estate_store::PgSchema::parse(schema).unwrap();
+    Arc::new(wicked_estate_overlay::PgXedgeStore::open(url, &schema).expect("open pg xedge"))
+}
+
+/// SQLite knowledge with its cross-edges on Postgres: the `neighbors` walk answers, because both
+/// versions it compares exist (SQLite's `data_version` and the PG overlay's version row).
+#[cfg(feature = "postgres")]
+#[test]
+fn sqlite_knowledge_with_postgres_xedge_round_trips() {
+    let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
+        eprintln!("knowledge_backend: TEST_POSTGRES_URL not set — skipping");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("k.db");
+    let spec = path.to_str().unwrap();
+    let tag = format!(
+        "x{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let store: Box<dyn DomainStore> = Box::new(SqliteStore::open(spec).unwrap());
+    round_trip(
+        store,
+        spec,
+        &tag,
+        true,
+        pg_xedge(&url, "estate_xedge_ktest_sqlite"),
+    );
 }

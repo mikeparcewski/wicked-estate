@@ -152,7 +152,7 @@ fn cross_engine_recall_at_k(
         .enable_all()
         .build()
         .unwrap();
-    let reader = xedge.reader();
+    let reader = Arc::new(xedge.reader());
     rt.block_on(async move {
         tokio::task::spawn_blocking(move || {
             let overlay = OverlayReader::new(
@@ -246,7 +246,7 @@ fn overlay_traverse_multi_matches_union_of_traverse() {
         .enable_all()
         .build()
         .unwrap();
-    let reader = xedge.reader();
+    let reader = Arc::new(xedge.reader());
     rt.block_on(async move {
         tokio::task::spawn_blocking(move || {
             let overlay = OverlayReader::new(
