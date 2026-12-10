@@ -75,7 +75,14 @@ fn a_postgres_store_url_is_never_printed() {
     // The team store is WICKED_STORE_URL alone: no WICKED_RUNTIME (D-6).
     let team = [("WICKED_STORE_URL", url.as_str())];
     let team_bare = [("WICKED_STORE_URL", bare.as_str())];
-    let cases: [Case; 9] = [
+    // crew/garden's hand-off: the same URL in WICKED_STORE_URL and WICKED_ESTATE_DB (padded here,
+    // as a templated env can be). It is the team store: served, with no warning.
+    let padded = format!(" {url}\n");
+    let crew_pin = [
+        ("WICKED_STORE_URL", url.as_str()),
+        ("WICKED_ESTATE_DB", padded.as_str()),
+    ];
+    let cases: [Case; 11] = [
         // The URL as an explicit --db.
         (&["index", ".", "--db", &url], &[]),
         (&["stats", "--json", "--db", &url], &[]),
@@ -84,6 +91,9 @@ fn a_postgres_store_url_is_never_printed() {
         (&["index", "."], &team),
         (&["stats"], &team),
         (&["traverse", "caller"], &team),
+        // crew/garden's identical Postgres pin.
+        (&["stats"], &crew_pin),
+        (&["traverse", "caller"], &crew_pin),
         // A store that refuses the connection: the command fails, the error names no URL.
         (&["stats", "--db", &refused], &[]),
         // A URL that names no schema: refused before any connection, the error names no URL.
@@ -114,6 +124,13 @@ fn a_postgres_store_url_is_never_printed() {
             assert!(
                 !text.contains(&host),
                 "{shown:?}: the store URL reached {name}"
+            );
+        }
+        if env == team.as_slice() || env == crew_pin.as_slice() {
+            assert!(
+                !stderr.contains("WARNING"),
+                "{shown:?}: the team store was warned about: {}",
+                stderr.replace(&secret, "<redacted>")
             );
         }
         if no_schema {

@@ -1125,7 +1125,7 @@ function Storage() {
     ['Store', 'a local graph.db (one repo, or several with --repo)', 'a Postgres you host'],
     ['Writers', 'one writer, no daemon', 'the whole team, concurrently'],
     ['Setup', 'nothing to run', 'WICKED_STORE_URL=postgres://…?schema=…, on a --features postgres build'],
-    ['MCP server', 'serves it', 'not yet: it refuses team mode; with --db it warns and serves the local store'],
+    ['MCP server', 'serves it', 'not yet: it refuses the team store; with --db or WICKED_ESTATE_DB it warns and serves the local store'],
     ['Memory and knowledge', 'local SQLite', 'still local SQLite; not shared yet'],
   ]
   const mode = shared ? 'team' : 'solo'
@@ -1174,7 +1174,7 @@ function Storage() {
             { id: 'solo', name: 'SQLite · solo' }, { id: 'team', name: 'PostgreSQL · team' },
           ]} />
           <div className="store-cmd" data-storage-cmd>
-            <span className="stk"><span data-off={shared ? 'true' : undefined}>wicked-estate index . --db graph.db</span><span data-off={!shared ? 'true' : undefined}>WICKED_STORE_URL=… wicked-estate index .</span></span>
+            <span className="stk"><span data-off={shared ? 'true' : undefined}>wicked-estate index . --db graph.db</span><span data-off={!shared ? 'true' : undefined}>WICKED_STORE_URL=postgres://… wicked-estate index .</span></span>
           </div>
           <table className="store-t">
             <tbody>

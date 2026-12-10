@@ -1524,8 +1524,12 @@ pub struct ResolvedStore {
 /// `WICKED_STORE_URL` in the process environment. Thin env wrapper over
 /// [`resolve_store_spec_from`] (the unit-tested pure logic).
 pub fn resolve_store_spec(explicit: Option<&str>, default_spec: &str) -> Result<ResolvedStore> {
-    let store_url = std::env::var(STORE_URL_ENV).ok();
-    let estate_db = std::env::var("WICKED_ESTATE_DB").ok();
+    let store_url = env_text(STORE_URL_ENV)?;
+    // WICKED_ESTATE_DB is read only when it can be the store: an explicit spec outranks it.
+    let estate_db = match explicit.filter(|s| !s.is_empty()) {
+        Some(_) => None,
+        None => env_text("WICKED_ESTATE_DB")?,
+    };
     resolve_store_spec_from(
         explicit,
         store_url.as_deref(),
@@ -1534,8 +1538,41 @@ pub fn resolve_store_spec(explicit: Option<&str>, default_spec: &str) -> Result<
     )
 }
 
+/// A store variable's value. A value that is not UTF-8 is an error that names the variable (not
+/// its value): read as unset, it would silently select another store.
+fn env_text(name: &str) -> Result<Option<String>> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(Error::Invalid(format!(
+            "{name} is not valid UTF-8 (its value is not shown); refusing to guess which store \
+             it names"
+        ))),
+    }
+}
+
 fn is_postgres_spec(spec: &str) -> bool {
     matches!(StoreBackend::parse(spec), StoreBackend::Postgres { .. })
+}
+
+/// True when `spec`'s scheme names Postgres in any letter case. The store factory reads only a
+/// lowercase scheme as Postgres, so a spec this is true for and [`is_postgres_spec`] is false for
+/// would otherwise open as a local SQLite path.
+fn names_postgres(spec: &str) -> bool {
+    spec.split_once("://").is_some_and(|(scheme, _)| {
+        matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "postgres" | "postgresql"
+        )
+    })
+}
+
+/// The refusal for a Postgres spec, named by `source`, whose scheme is not lowercase.
+fn uppercase_scheme_error(source: &str) -> Error {
+    Error::Invalid(format!(
+        "{source} names a Postgres store with an uppercase scheme: use lowercase postgres:// or \
+         postgresql://"
+    ))
 }
 
 /// What [`display_spec`] prints for a spec it will not show.
@@ -1643,19 +1680,14 @@ pub fn scrub_spec(message: &str, spec: &str) -> String {
 /// case (an uppercase scheme is still a team store, refused by [`team_store_spec`], never a
 /// local path). `None` when it is unset, blank or names anything else.
 fn team_store_url(store_url: Option<&str>) -> Option<&str> {
-    let url = store_url.map(str::trim).filter(|u| !u.is_empty())?;
-    let scheme = url.split_once("://")?.0.to_ascii_lowercase();
-    matches!(scheme.as_str(), "postgres" | "postgresql").then_some(url)
+    store_url.map(str::trim).filter(|u| names_postgres(u))
 }
 
 /// The selected team store URL, checked before any connection: a lowercase scheme and exactly
 /// one `?schema=<name>` (no schema is assumed). The error names the variable, never its value.
 fn team_store_spec(url: &str) -> Result<String> {
     if !is_postgres_spec(url) {
-        return Err(Error::Invalid(format!(
-            "{STORE_URL_ENV} names a Postgres store with an uppercase scheme: use lowercase \
-             postgres:// or postgresql://"
-        )));
+        return Err(uppercase_scheme_error(STORE_URL_ENV));
     }
     split_pg_spec(url)
         .map_err(|e| Error::Invalid(format!("{STORE_URL_ENV} (the team store): {e}")))?;
@@ -1666,9 +1698,9 @@ fn team_store_spec(url: &str) -> Result<String> {
 fn local_over_team_warning(spec: &str, source: &str) -> String {
     format!(
         "{STORE_URL_ENV} names a team Postgres store, but {source} names the local store '{}': \
-         this process serves that LOCAL store, NOT the shared team store. Without {source}, \
-         the team store applies. To keep this store and silence this warning, unset \
-         {STORE_URL_ENV} for this process.",
+         this process serves that LOCAL store, NOT the shared team store. With no local pin \
+         (neither --db nor WICKED_ESTATE_DB), the team store applies. To keep this store and \
+         silence this warning, unset {STORE_URL_ENV} for this process.",
         display_spec(spec)
     )
 }
@@ -1696,6 +1728,11 @@ pub fn resolve_store_spec_from(
                 .map(|s| (s, "WICKED_ESTATE_DB"))
         });
     if let Some((spec, source)) = pinned {
+        // A pin can name Postgres too (crew's legacy WICKED_ESTATE_DB pin does): spelled with an
+        // uppercase scheme it is refused, never opened as a local path.
+        if names_postgres(spec) && !is_postgres_spec(spec) {
+            return Err(uppercase_scheme_error(source));
+        }
         let warning = (team.is_some() && !is_postgres_spec(spec))
             .then(|| local_over_team_warning(spec, source));
         return Ok(ResolvedStore {
@@ -2889,6 +2926,23 @@ mod store_selection_tests {
             );
             let r = resolve_store_spec_from(Some("/repo/g.db"), Some(url), None, DEFAULT).unwrap();
             assert!(r.warning.is_some(), "{url}");
+            // A pin spelled the same way is refused too, naming the pin (crew's legacy pin sets
+            // WICKED_ESTATE_DB and WICKED_STORE_URL to the same URL).
+            for (explicit, estate_db, store_url, source) in [
+                (Some(url), None, None, "--db"),
+                (None, Some(url), None, "WICKED_ESTATE_DB"),
+                (None, Some(url), Some(url), "WICKED_ESTATE_DB"),
+                (Some(url), None, Some(PG), "--db"),
+            ] {
+                let err = resolve_store_spec_from(explicit, store_url, estate_db, DEFAULT)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err.contains(source) && err.contains("lowercase"),
+                    "{source}: {err}"
+                );
+                assert!(!err.contains("u@h"), "{err}");
+            }
         }
     }
 
@@ -2927,6 +2981,7 @@ mod store_selection_tests {
             assert!(w.contains(source), "names where the store came from: {w}");
             assert!(w.contains("'/repo/g.db'"), "names the store it serves: {w}");
             assert!(w.contains("NOT the shared team store"), "{w}");
+            assert!(w.contains("neither --db nor WICKED_ESTATE_DB"), "{w}");
             assert!(!w.contains("WICKED_RUNTIME"), "{w}");
         }
         // A bare team URL is not opened under a local pin, so it is not an error there.

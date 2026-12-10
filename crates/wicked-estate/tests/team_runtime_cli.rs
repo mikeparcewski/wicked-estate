@@ -7,6 +7,7 @@
 //! three places a command reads `--db`: the shared parser (`stats`, `index`), a
 //! RetrievalTool-backed command (`traverse`) and the self-parsing `supports`.
 
+use std::ffi::OsStr;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -16,6 +17,17 @@ const TEAM_URL: &str =
 const BARE_URL: &str = "postgres://wicked:t3am-s3cret@pg.invalid:5432/estate";
 
 fn run(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    run_os(
+        dir,
+        args,
+        &env.iter()
+            .map(|&(k, v)| (k, OsStr::new(v)))
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// [`run`] with environment values that need not be UTF-8.
+fn run_os(dir: &Path, args: &[&str], env: &[(&str, &OsStr)]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_wicked-estate"));
     cmd.current_dir(dir)
         .args(args)
@@ -120,11 +132,53 @@ fn a_local_wicked_estate_db_under_a_team_store_url_is_served_with_a_warning() {
     }
 }
 
+/// crew (`estateChildEnv`) and garden (`child_env`) hand a Postgres graph to estate as
+/// WICKED_STORE_URL plus an IDENTICAL WICKED_ESTATE_DB. That pin names the team store itself: no
+/// warning, no refusal, and never the local default graph. Whether the store then opens depends
+/// on the build and the network (pg.invalid does not resolve); the live-PG test serves it.
+#[test]
+fn crews_identical_postgres_pin_selects_the_team_store_without_a_warning() {
+    let scratch = indexed();
+    let padded = format!(" {TEAM_URL}\n");
+    for estate_db in [TEAM_URL, padded.as_str()] {
+        for args in [
+            &["stats"][..],
+            &["traverse", "caller"],
+            &["supports", "owners"],
+        ] {
+            let out = run(
+                scratch.path(),
+                args,
+                &[
+                    ("WICKED_STORE_URL", TEAM_URL),
+                    ("WICKED_ESTATE_DB", estate_db),
+                ],
+            );
+            let err = stderr(&out);
+            assert!(!err.contains("WARNING"), "{args:?}: {err}");
+            assert!(
+                !err.contains("lowercase") && !err.contains("?schema="),
+                "{args:?}: {err}"
+            );
+            assert!(!err.contains("t3am-s3cret"), "{args:?}: credential printed");
+            assert!(!err.contains("pg.invalid"), "{args:?}: store URL printed");
+        }
+    }
+    assert!(
+        !scratch.path().join(".wicked-estate").exists(),
+        "the team store fell back to the local default graph"
+    );
+}
+
 #[test]
 fn wicked_runtime_selects_no_store() {
     // crew sets WICKED_RUNTIME=team for its own auth mode; estate ignores it, whatever it holds,
-    // with or without --db: no error, no warning, no mention.
+    // with --db, with WICKED_ESTATE_DB or with neither (the default graph): no error, no warning,
+    // no mention.
     let scratch = indexed();
+    let out = run(scratch.path(), &["index", "."], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(scratch.path().join(".wicked-estate/graph.db").exists());
     for value in ["team", "local", "prod", TEAM_URL] {
         for args in COMMANDS {
             for (args, env) in [
@@ -133,6 +187,7 @@ fn wicked_runtime_selects_no_store() {
                     bare(args),
                     vec![("WICKED_RUNTIME", value), ("WICKED_ESTATE_DB", "graph.db")],
                 ),
+                (bare(args), vec![("WICKED_RUNTIME", value)]),
             ] {
                 let out = run(scratch.path(), &args, &env);
                 let err = stderr(&out);
@@ -146,17 +201,125 @@ fn wicked_runtime_selects_no_store() {
 }
 
 #[test]
-fn a_store_url_that_does_not_name_postgres_is_inert() {
+fn wicked_runtime_never_silences_the_team_store() {
+    // Before D-6, WICKED_RUNTIME=local made a set WICKED_STORE_URL inert. Now no value does: the
+    // team store is still selected (here refused for its missing schema), and a local pin over it
+    // still warns.
     let scratch = indexed();
-    for url in ["mysql://u:t3am-s3cret@h/d", "sqlite://other.db", "other.db"] {
+    for value in ["local", "team", "prod"] {
+        let out = run(
+            scratch.path(),
+            &["stats"],
+            &[("WICKED_RUNTIME", value), ("WICKED_STORE_URL", BARE_URL)],
+        );
+        let err = stderr(&out);
+        assert!(!out.status.success(), "{value}: {err}");
+        assert!(err.contains("WICKED_STORE_URL"), "{value}: {err}");
         for args in COMMANDS {
-            let out = run(scratch.path(), args, &[("WICKED_STORE_URL", url)]);
-            let err = stderr(&out);
-            assert!(out.status.success(), "{args:?} {url}: {err}");
-            assert!(!err.contains("WARNING"), "{args:?} {url}: {err}");
-            assert!(!err.contains("t3am-s3cret"), "{args:?}: credential printed");
+            let out = run(
+                scratch.path(),
+                args,
+                &[("WICKED_RUNTIME", value), ("WICKED_STORE_URL", TEAM_URL)],
+            );
+            assert_served_with_a_warning(&out, args, "--db");
         }
     }
+}
+
+#[test]
+fn a_store_url_that_does_not_name_postgres_is_inert() {
+    // With --db, with WICKED_ESTATE_DB and with neither (the default graph): served, no warning.
+    let scratch = indexed();
+    let out = run(scratch.path(), &["index", "."], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    for url in ["mysql://u:t3am-s3cret@h/d", "sqlite://other.db", "other.db"] {
+        for args in COMMANDS {
+            for (args, env) in [
+                (args.to_vec(), vec![("WICKED_STORE_URL", url)]),
+                (
+                    bare(args),
+                    vec![("WICKED_STORE_URL", url), ("WICKED_ESTATE_DB", "graph.db")],
+                ),
+                (bare(args), vec![("WICKED_STORE_URL", url)]),
+            ] {
+                let out = run(scratch.path(), &args, &env);
+                let err = stderr(&out);
+                assert!(out.status.success(), "{args:?} {url}: {err}");
+                assert!(!err.contains("WARNING"), "{args:?} {url}: {err}");
+                assert!(!err.contains("t3am-s3cret"), "{args:?}: credential printed");
+            }
+        }
+    }
+    assert!(
+        !scratch.path().join("other.db").exists(),
+        "a non-Postgres store URL was opened"
+    );
+}
+
+#[test]
+fn a_postgres_pin_with_an_uppercase_scheme_is_refused_not_opened_as_a_path() {
+    let scratch = indexed();
+    let upper = TEAM_URL.replacen("postgres", "POSTGRES", 1);
+    for (args, env, source) in [
+        (vec!["stats", "--db", upper.as_str()], vec![], "--db"),
+        (
+            vec!["stats"],
+            vec![("WICKED_ESTATE_DB", upper.as_str())],
+            "WICKED_ESTATE_DB",
+        ),
+        (
+            vec!["stats"],
+            vec![
+                ("WICKED_ESTATE_DB", upper.as_str()),
+                ("WICKED_STORE_URL", upper.as_str()),
+            ],
+            "WICKED_ESTATE_DB",
+        ),
+    ] {
+        let out = run(scratch.path(), &args, &env);
+        let err = stderr(&out);
+        assert!(!out.status.success(), "{source}: {err}");
+        assert!(
+            err.contains(source) && err.contains("lowercase"),
+            "{source}: {err}"
+        );
+        assert!(!err.contains("t3am-s3cret"), "{source}: credential printed");
+        assert!(!err.contains("pg.invalid"), "{source}: store URL printed");
+    }
+    assert!(
+        !scratch.path().join("POSTGRES:").exists(),
+        "an uppercase Postgres spec was opened as a local path"
+    );
+}
+
+/// A store variable that is not UTF-8 is refused by name, never read as unset (which would
+/// silently select another store). WICKED_ESTATE_DB is read only when no --db outranks it.
+#[cfg(unix)]
+#[test]
+fn a_store_variable_that_is_not_utf8_is_refused_by_name() {
+    use std::os::unix::ffi::OsStrExt;
+    let scratch = indexed();
+    let bad = OsStr::from_bytes(b"postgres://wicked:t3am-s3cret\xff@pg.invalid/estate?schema=s");
+    for (args, key) in [
+        (&["stats", "--db", "graph.db"][..], "WICKED_STORE_URL"),
+        (&["stats"], "WICKED_STORE_URL"),
+        (&["stats"], "WICKED_ESTATE_DB"),
+    ] {
+        let out = run_os(scratch.path(), args, &[(key, bad)]);
+        let err = stderr(&out);
+        assert!(!out.status.success(), "{args:?} {key}: {err}");
+        assert!(
+            err.contains(key) && err.contains("UTF-8"),
+            "{args:?}: {err}"
+        );
+        assert!(!err.contains("t3am-s3cret"), "{args:?}: credential printed");
+    }
+    let out = run_os(
+        scratch.path(),
+        &["stats", "--db", "graph.db"],
+        &[("WICKED_ESTATE_DB", bad)],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
 }
 
 #[test]

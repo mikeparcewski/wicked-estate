@@ -175,6 +175,36 @@ fn a_team_store_url_is_the_graph_and_never_falls_back_to_local() {
     );
 }
 
+/// crew (`estateChildEnv`) and garden (`child_env`) hand a Postgres graph to estate as
+/// WICKED_STORE_URL plus an IDENTICAL WICKED_ESTATE_DB. That pin names the team store itself: no
+/// warning, no refusal of the pin, and never the local default graph.
+#[test]
+fn crews_identical_postgres_pin_selects_the_team_store_without_a_warning() {
+    let home = tempfile::tempdir().unwrap();
+    let padded = format!(" {TEAM_URL}\n");
+    for estate_db in [TEAM_URL, padded.as_str()] {
+        let (code, stderr) = refused(
+            home.path(),
+            &[],
+            &[
+                ("WICKED_STORE_URL", TEAM_URL),
+                ("WICKED_ESTATE_DB", estate_db),
+            ],
+        );
+        assert_ne!(code, 0, "{stderr}");
+        assert!(stderr.contains("cannot serve a Postgres store"), "{stderr}");
+        assert!(!stderr.contains("WARNING"), "{stderr}");
+        assert!(
+            !stderr.contains(SECRET) && !stderr.contains("pg.invalid"),
+            "{stderr}"
+        );
+    }
+    assert!(
+        !home.path().join(".wicked-estate").exists(),
+        "the team store fell back to the local default graph"
+    );
+}
+
 /// The text an agent and an operator can see: stderr, the `initialize` instructions and the
 /// `tools/list` `_meta` notice.
 fn assert_warns_local(s: &Served, graph: &Path, source: &str) {
@@ -280,13 +310,16 @@ fn a_local_wicked_estate_db_under_a_team_store_url_serves_it_and_warns() {
 
 #[test]
 fn wicked_runtime_selects_no_store() {
-    // crew sets WICKED_RUNTIME=team for its own auth mode and spawns this server with --db (or
-    // WICKED_ESTATE_DB): estate ignores the value, whatever it holds.
+    // crew sets WICKED_RUNTIME=team for its own auth mode and spawns this server with --db, with
+    // WICKED_ESTATE_DB, or with neither (the default graph): estate ignores the value, whatever
+    // it holds.
     let home = tempfile::tempdir().unwrap();
     let graph = home.path().join("graph.db");
     seed(&graph);
+    std::fs::create_dir(home.path().join(".wicked-estate")).unwrap();
+    seed(&home.path().join(".wicked-estate/graph.db"));
     let graph = graph.to_str().unwrap();
-    for value in ["team", "prod", TEAM_URL] {
+    for value in ["team", "local", "prod", TEAM_URL] {
         let s = served(home.path(), &["--db", graph], &[("WICKED_RUNTIME", value)]);
         assert_no_store_warning(&s, &format!("--db, WICKED_RUNTIME={value}"));
         let s = served(
@@ -295,7 +328,35 @@ fn wicked_runtime_selects_no_store() {
             &[("WICKED_RUNTIME", value), ("WICKED_ESTATE_DB", graph)],
         );
         assert_no_store_warning(&s, &format!("WICKED_ESTATE_DB, WICKED_RUNTIME={value}"));
+        let s = served(home.path(), &[], &[("WICKED_RUNTIME", value)]);
+        assert_no_store_warning(&s, &format!("default graph, WICKED_RUNTIME={value}"));
         assert!(!all_text(&s).contains(SECRET), "{}", all_text(&s));
+    }
+}
+
+#[test]
+fn wicked_runtime_never_silences_the_team_store() {
+    // Before D-6, WICKED_RUNTIME=local made a set WICKED_STORE_URL inert. Now no value does: the
+    // team store is still selected (here refused for its missing schema), and a local pin over it
+    // still warns.
+    let home = tempfile::tempdir().unwrap();
+    let graph = home.path().join("graph.db");
+    seed(&graph);
+    for value in ["local", "team", "prod"] {
+        let (code, stderr) = refused(
+            home.path(),
+            &[],
+            &[("WICKED_RUNTIME", value), ("WICKED_STORE_URL", BARE_URL)],
+        );
+        assert_ne!(code, 0, "{value}: {stderr}");
+        assert!(stderr.contains("WICKED_STORE_URL"), "{value}: {stderr}");
+        let s = served(
+            home.path(),
+            &["--db", graph.to_str().unwrap()],
+            &[("WICKED_RUNTIME", value), ("WICKED_STORE_URL", TEAM_URL)],
+        );
+        assert_eq!(s.search["resolved"], json!(true), "{}", s.search);
+        assert_warns_local(&s, &graph, "--db");
     }
 }
 
@@ -321,14 +382,44 @@ fn a_credential_never_reaches_any_surface() {
     }
     let graph = home.path().join("graph.db");
     seed(&graph);
-    // A non-Postgres store URL is not a team store: served, no warning, never echoed.
-    let s = served(
-        home.path(),
-        &["--db", graph.to_str().unwrap()],
-        &[("WICKED_STORE_URL", "mysql://u:t3am-s3cret@h/d")],
-    );
-    assert_no_store_warning(&s, "a mysql:// store URL");
-    assert!(!all_text(&s).contains(SECRET), "{}", all_text(&s));
+    // A non-Postgres store URL is not a team store: served (from --db, WICKED_ESTATE_DB or the
+    // default graph), no warning, never echoed.
+    std::fs::create_dir(home.path().join(".wicked-estate")).unwrap();
+    seed(&home.path().join(".wicked-estate/graph.db"));
+    let mysql = ("WICKED_STORE_URL", "mysql://u:t3am-s3cret@h/d");
+    for (args, env) in [
+        (vec!["--db", graph.to_str().unwrap()], vec![mysql]),
+        (
+            vec![],
+            vec![mysql, ("WICKED_ESTATE_DB", graph.to_str().unwrap())],
+        ),
+        (vec![], vec![mysql]),
+    ] {
+        let s = served(home.path(), &args, &env);
+        assert_no_store_warning(&s, &format!("a mysql:// store URL, {args:?}"));
+        assert!(!all_text(&s).contains(SECRET), "{}", all_text(&s));
+    }
+    // A Postgres pin with an uppercase scheme is refused naming the pin, not opened as a path.
+    let upper = TEAM_URL.replacen("postgres", "POSTGRES", 1);
+    for (args, env, source) in [
+        (vec!["--db", upper.as_str()], vec![], "--db"),
+        (
+            vec![],
+            vec![("WICKED_ESTATE_DB", upper.as_str())],
+            "WICKED_ESTATE_DB",
+        ),
+    ] {
+        let (code, stderr) = refused(home.path(), &args, &env);
+        assert_ne!(code, 0, "{source}: {stderr}");
+        assert!(
+            stderr.contains(source) && stderr.contains("lowercase"),
+            "{source}: {stderr}"
+        );
+        assert!(
+            !stderr.contains(SECRET) && !stderr.contains("pg.invalid"),
+            "{stderr}"
+        );
+    }
     // A domain store spec that cannot open: its reason rides initialize and tools/list, and
     // SQLite's open error (which names the path it tried, `sqlite://` dropped) is scrubbed.
     for spec in ["mysql://u:t3am-s3cret@h/d", "sqlite://u:t3am-s3cret@h/d"] {

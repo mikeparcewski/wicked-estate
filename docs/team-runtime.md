@@ -39,11 +39,21 @@ and the `tools/list` `_meta` (`wicked-estate/store`, with
 `team_store_overridden: true`), so the agent sees it too. To keep the local
 store and silence the warning, unset `WICKED_STORE_URL` for that process.
 
+A pin that names Postgres is not a local store, so it never warns.
+wicked-crew and wicked-garden hand a Postgres graph to estate as
+`WICKED_STORE_URL` plus an identical `WICKED_ESTATE_DB`; that pin is the team
+store itself. A Postgres `WICKED_ESTATE_DB` (or `--db`) that differs from
+`WICKED_STORE_URL` wins by rule 2 (or 1): the process serves the store the pin
+names, with no warning, and opens it with the same checks (it must name its
+schema, or the open fails before connecting).
+
 The team store fails loud, before any connection, when rule 3 selects it and
 it cannot be used: a URL without exactly one `?schema=<name>`, with a `#`
 fragment, or with an uppercase scheme (`POSTGRES://`) is an error that names
 `WICKED_STORE_URL`, never its value. No schema is assumed, and nothing falls
-back to a local store.
+back to a local store. A `--db` or `WICKED_ESTATE_DB` with an uppercase
+Postgres scheme is refused the same way (it is never opened as a local path),
+and a store variable whose value is not UTF-8 is an error that names it.
 
 Wherever either binary prints a store spec (stdout, stderr, an error, a bus
 event, an MCP response), it applies one rule (`display_spec`):
@@ -141,7 +151,7 @@ their store's schema only: `search_path` is that schema, then `pg_temp`, without
 |---|---|---|
 | `wicked-estate` CLI (index / query / blast-radius / …) | ✅ release binaries; a source build needs `--features postgres` | The `open_store`/`open_store_ext` factory has the PostgresStore arm (ADR-003). The release binaries are built with it (estate#703), and their smoke test opens a live Postgres over TLS. A source build without the feature keeps sqlx out; a resolved `postgres://` spec then errors with "requires the 'postgres' feature". |
 | Graph store layer (`GraphStore` contract) | ✅ | Full conformance suite passes against the team-resolved Postgres (`tests/team_runtime.rs`, run by the CI postgres job). Batches are one `READ COMMITTED` transaction — concurrent readers never see a torn batch (locked decision #8, PR #104). |
-| `wicked-estate-mcp` server | ❌ refuses to start; with `--db` it warns and serves the local store | With no local pin, a team store URL stops the server at startup: one that cannot be used (no `?schema=`, an uppercase scheme) is an error, and a usable one cannot be served yet. A local `--db` (the bundled plugin always passes one) or `WICKED_ESTATE_DB` outranks the team store: the server serves that local store and warns on stderr, in the `initialize` instructions and in the `tools/list` `_meta`. The MCP graph path is the SqlitePool, and the memory / knowledge / embedding stores open SQLite directly. **Follow-up: AsyncGraphStore-for-Postgres + PG homes for memory/knowledge.** |
+| `wicked-estate-mcp` server | ❌ refuses to start; with `--db` or `WICKED_ESTATE_DB` it warns and serves the local store | With no local pin, a team store URL stops the server at startup: one that cannot be used (no `?schema=`, an uppercase scheme) is an error, and a usable one cannot be served yet. A local `--db` (the bundled plugin always passes one) or `WICKED_ESTATE_DB` outranks the team store: the server serves that local store and warns on stderr, in the `initialize` instructions and in the `tools/list` `_meta`. The MCP graph path is the SqlitePool, and the memory / knowledge / embedding stores open SQLite directly. **Follow-up: AsyncGraphStore-for-Postgres + PG homes for memory/knowledge.** |
 | wicked-vault | ❌ fails loud (CLI, pre-I/O) | Only store driver is `store_mode: 'in-repo'` (git-native — itself team-shareable through git). **Follow-up: a server-backed driver behind the `store_mode` seam.** |
 | wicked-ledger | ❌ fails loud (`createDomainStore`) | JSON + better-sqlite3, no shared-store driver. **Follow-up: a Postgres driver behind `createDomainStore()`.** |
 | wicked-bus | stays local | The product is single-host. A PostgresBus cross-host transport is a future idea, closed until a multi-host team runtime is planned (wicked-bus#68; the go/no-go spike was wicked-bus#58). |
