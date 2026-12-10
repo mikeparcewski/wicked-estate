@@ -4366,10 +4366,11 @@ mod text_query_plan_tests {
         };
         let long = format!("wiki:{}", "a".repeat(300));
         // Knowledge recall's statement (`fts_list`, crates/wicked-estate-knowledge/src/engine.rs):
-        // the query text, the knowledge kinds and a canonical scope prefix. Memory recall sends no
-        // scope prefix to the store (it filters scope in Rust).
+        // the query text, recall's three kinds (`recall_kinds`: chunk, section, concept, in that
+        // order) and a canonical scope prefix. Memory recall sends no scope prefix to the store
+        // (it filters scope in Rust).
         let recall = SymbolQuery {
-            kinds: ["kdoc", "ksection", "kchunk", "kconcept"]
+            kinds: ["kchunk", "ksection", "kconcept"]
                 .into_iter()
                 .map(|k| NodeKind::Other(k.into()))
                 .collect(),
