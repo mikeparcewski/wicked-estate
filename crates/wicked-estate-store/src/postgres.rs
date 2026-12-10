@@ -491,37 +491,70 @@ fn bring_up_with<P, T>(
     Ok((pool, out))
 }
 
-/// The ASCII-only fold of `name` that `idx_nodes_name_folded` indexes, in byte order (#577).
+/// The ASCII-only fold of `name`, in byte order (#577).
 macro_rules! folded_name {
     () => {
         "translate(name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE \"C\""
     };
 }
 
-/// The name-prefix lookup statement (#358, #577): `$1` the folded prefix, then (when `bounded`)
-/// `$2` its successor as the exclusive upper bound, then the limit. Both bounds are plain range
-/// conditions on the indexed expression, so the planner searches `idx_nodes_name_folded`.
+/// The first [`NAME_HEAD_CHARS`] characters of the folded name: what `idx_nodes_name_folded_head`
+/// indexes (a whole name may be too long for a B-tree entry).
+macro_rules! folded_head {
+    () => {
+        "left(translate(name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 256) COLLATE \"C\""
+    };
+}
+
+/// The length of the indexed name head, in characters (the `256` in [`folded_head`]).
+const NAME_HEAD_CHARS: usize = 256;
+
+/// The name-prefix lookup statement (#358, #577). `bounded`: `$1`/`$2` bound the head (the
+/// prefix's head and its successor), `$3`/`$4` the whole folded name (the prefix and its
+/// successor), `$5` the limit. Open above: `$1` the head, `$2` the prefix, `$3` the limit. The
+/// head bounds are range conditions on the indexed expression, so the planner searches
+/// `idx_nodes_name_folded_head`. For a prefix of at most [`NAME_HEAD_CHARS`] characters the head
+/// bounds are exact, and the whole-name bounds a filter that drops nothing. A longer prefix ranges
+/// over one head, and the filter keeps the names that go on with the rest of it. The order is the
+/// whole folded name's: the head first, then the rest.
 fn name_prefix_sql(bounded: bool) -> &'static str {
     if bounded {
         concat!(
             "SELECT data FROM nodes WHERE ",
-            folded_name!(),
+            folded_head!(),
             " >= $1 AND ",
+            folded_head!(),
+            " < $2 AND ",
             folded_name!(),
-            " < $2 ORDER BY ",
+            " >= $3 AND ",
             folded_name!(),
-            ", name COLLATE \"C\", symbol COLLATE \"C\" LIMIT $3"
+            " < $4 ORDER BY ",
+            folded_head!(),
+            ", ",
+            folded_name!(),
+            ", name COLLATE \"C\", symbol COLLATE \"C\" LIMIT $5"
         )
     } else {
         concat!(
             "SELECT data FROM nodes WHERE ",
+            folded_head!(),
+            " >= $1 AND ",
             folded_name!(),
-            " >= $1 ORDER BY ",
+            " >= $2 ORDER BY ",
+            folded_head!(),
+            ", ",
             folded_name!(),
-            ", name COLLATE \"C\", symbol COLLATE \"C\" LIMIT $2"
+            ", name COLLATE \"C\", symbol COLLATE \"C\" LIMIT $3"
         )
     }
 }
+
+/// The first [`SCOPE_HEAD_CHARS`] characters of a node's scope, in byte order: what
+/// `idx_nodes_scope_head` indexes (a whole scope may be too long for a B-tree entry).
+const SCOPE_HEAD: &str = "left(n.scope, 256) COLLATE \"C\"";
+
+/// The length of the indexed scope head, in characters (the `256` in [`SCOPE_HEAD`]).
+const SCOPE_HEAD_CHARS: usize = 256;
 
 /// The token separators of the text search: every ASCII character that is not a letter or digit
 /// (FTS5's unicode61 separators, ASCII part). Non-ASCII text goes to Postgres' parser as is. The
@@ -641,12 +674,30 @@ fn symbol_query(
     // `Scope::path_in_prefix` on the stored `scope.as_path()`, as its string form
     // (`scope::path_in_prefix`, which the struct walk is pinned to): the prefix itself or a
     // descendant at a segment boundary; the empty prefix is every scope.
+    // Each arm first bounds the indexed scope head (`idx_nodes_scope_head`, in byte order whatever
+    // the database's collation), then checks the whole scope: exact for a scope of up to
+    // [`SCOPE_HEAD_CHARS`] characters, a recheck past it.
     if let Some(prefix) = query.scope_prefix.as_deref().filter(|p| !p.is_empty()) {
-        qb.push(" AND (n.scope = ")
+        let head = |s: &str| -> String { s.chars().take(SCOPE_HEAD_CHARS).collect() };
+        let below = format!("{prefix}/");
+        let below_head = head(&below);
+        qb.push(" AND ((")
+            .push(SCOPE_HEAD)
+            .push(" = ")
+            .push_bind(head(prefix))
+            .push(" AND n.scope = ")
             .push_bind(prefix.to_string())
-            .push(" OR starts_with(n.scope, ")
-            .push_bind(format!("{prefix}/"))
-            .push("))");
+            .push(") OR (")
+            .push(SCOPE_HEAD)
+            .push(" >= ")
+            .push_bind(below_head.clone());
+        // A head of all-maximal code points has no successor: the range is open above.
+        if let Some(hi) = crate::sqlite::prefix_successor(&below_head) {
+            qb.push(" AND ").push(SCOPE_HEAD).push(" < ").push_bind(hi);
+        }
+        qb.push(" AND starts_with(n.scope, ")
+            .push_bind(below)
+            .push(")))");
     }
     if let Some(text) = &query.text {
         // Equal field weights, as FTS5's bm25() without weights; normalization 1 divides by
@@ -871,21 +922,30 @@ CREATE TABLE IF NOT EXISTS nodes (
 );
 -- Idempotent migration for DBs created before `scope` existed. MUST run BEFORE any index on
 -- `scope` (DDL is split on semicolons, comment lines stripped first, executed in order): on a legacy nodes table the CREATE TABLE
--- is a no-op, so the column must be ADDed before `idx_nodes_scope` references it.
+-- is a no-op, so the column must be ADDed before `idx_nodes_scope_head` references it.
 ALTER TABLE nodes ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL DEFAULT '';
 -- A validated requirement must name WHO validated it, so the flag never travels alone. Added
 -- independently of each other and of `scope`: on a legacy nodes table the CREATE TABLE above is a
 -- no-op, so every column added after the original schema needs its own ADD.
 ALTER TABLE nodes ADD COLUMN IF NOT EXISTS requirement_validated_by TEXT;
 ALTER TABLE nodes ADD COLUMN IF NOT EXISTS requirement_validated_at BIGINT;
-CREATE INDEX IF NOT EXISTS idx_nodes_name ON nodes(name);
+-- A name can be long (a knowledge chunk or a memory is its node's name), and a B-tree entry over
+-- 2704 bytes fails the write. So no B-tree holds a whole name: exact-name lookups use a hash
+-- index, and prefix lookups a B-tree over the name's first 256 characters. The full-name B-trees
+-- of earlier builds are dropped (a store that holds no long name yet still has them).
+DROP INDEX IF EXISTS idx_nodes_name;
+DROP INDEX IF EXISTS idx_nodes_name_folded;
+CREATE INDEX IF NOT EXISTS idx_nodes_name_hash ON nodes USING hash (name);
 -- (#358, #577) Name-prefix lookups (`find_symbols_by_name_prefix`): a range over the ASCII-folded
--- name in byte order. The expression and collation must match the query's exactly for the planner
--- to use it; a database created before this gets it on its next open.
-CREATE INDEX IF NOT EXISTS idx_nodes_name_folded ON nodes ((translate(name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')) COLLATE "C");
+-- name's head in byte order. The expression and collation must match the query's exactly for the
+-- planner to use it, and a database created before this gets it on its next open.
+CREATE INDEX IF NOT EXISTS idx_nodes_name_folded_head ON nodes ((left(translate(name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 256)) COLLATE "C");
 CREATE INDEX IF NOT EXISTS idx_nodes_kind ON nodes(kind);
 CREATE INDEX IF NOT EXISTS idx_nodes_file ON nodes(file);
-CREATE INDEX IF NOT EXISTS idx_nodes_scope ON nodes(scope);
+-- Scopes come from callers with no length cap, and a scope-prefix lookup is a range, so the
+-- B-tree holds a scope's first 256 characters, in byte order whatever the database collation.
+DROP INDEX IF EXISTS idx_nodes_scope;
+CREATE INDEX IF NOT EXISTS idx_nodes_scope_head ON nodes ((left(scope, 256)) COLLATE "C");
 -- X1 ranked text search: one tsvector per node over the fields SQLite's FTS5 table indexes (name,
 -- signature, doc; never the rest of the JSON). Each field gets its own weight (A, B, C) so a phrase
 -- can be held to one field, as FTS5 holds it to one column. ASCII punctuation (the class is
@@ -1013,7 +1073,9 @@ CREATE TABLE IF NOT EXISTS unresolved_refs (
 -- pre-existing rows read back span-zero until their file is re-persisted — no data rewrite.
 ALTER TABLE unresolved_refs ADD COLUMN IF NOT EXISTS start_byte BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE unresolved_refs ADD COLUMN IF NOT EXISTS end_byte BIGINT NOT NULL DEFAULT 0;
-CREATE INDEX IF NOT EXISTS idx_unresolved_refs_name ON unresolved_refs(raw_name);
+-- The name as written at a reference site: no length cap, matched whole only (hash, as nodes.name).
+DROP INDEX IF EXISTS idx_unresolved_refs_name;
+CREATE INDEX IF NOT EXISTS idx_unresolved_refs_name_hash ON unresolved_refs USING hash (raw_name);
 CREATE INDEX IF NOT EXISTS idx_unresolved_refs_file ON unresolved_refs(file);
 -- Path's reached-set unresolved count (estate#348) looks rows up by source symbol.
 CREATE INDEX IF NOT EXISTS idx_unresolved_refs_from ON unresolved_refs(from_sym);
@@ -1072,8 +1134,11 @@ CREATE TABLE IF NOT EXISTS annotations (
   last_verified     BIGINT  NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_annotations_node ON annotations(node_sym);
-CREATE INDEX IF NOT EXISTS idx_annotations_key  ON annotations(key);
-CREATE INDEX IF NOT EXISTS idx_annotations_type ON annotations("type");
+-- Annotation keys and types are free text (`wicked-estate annotate --key`), matched whole only.
+DROP INDEX IF EXISTS idx_annotations_key;
+DROP INDEX IF EXISTS idx_annotations_type;
+CREATE INDEX IF NOT EXISTS idx_annotations_key_hash  ON annotations USING hash (key);
+CREATE INDEX IF NOT EXISTS idx_annotations_type_hash ON annotations USING hash ("type");
 CREATE INDEX IF NOT EXISTS idx_annotations_last_verified ON annotations(last_verified);
 "#;
 
@@ -3218,19 +3283,23 @@ impl GraphRead for PostgresStore {
 
     /// (#358) `translate` folds A-Z only — the exact ASCII fold `query::name_has_prefix` defines
     /// (Postgres `lower()`/`ILIKE` fold Unicode too, which would admit rows the other stores do
-    /// not). (#577) A byte-order range on `idx_nodes_name_folded`, bounded above by the prefix's
-    /// successor when it has one ([`name_prefix_sql`]); a `LIKE` on the folded name had no index
-    /// to use, so every lookup scanned `nodes`.
+    /// not). (#577) A byte-order range on `idx_nodes_name_folded_head`, bounded above by the
+    /// successor when there is one ([`name_prefix_sql`]); a `LIKE` on the folded name had no
+    /// index to use, so every lookup scanned `nodes`.
     fn find_symbols_by_name_prefix(&self, prefix: &str, limit: Option<usize>) -> Result<Vec<Node>> {
         let mut h = self.conn()?;
         let lo = prefix.to_ascii_lowercase();
-        let hi = crate::sqlite::prefix_successor(&lo);
+        let head: String = lo.chars().take(NAME_HEAD_CHARS).collect();
+        // Every successor of the head is one of the prefix too. Only a head of all-maximal code
+        // points has none; then the statement is open above and the retain below cuts the rest.
+        let bounds =
+            crate::sqlite::prefix_successor(&head).zip(crate::sqlite::prefix_successor(&lo));
         let sql_limit: Option<i64> = limit.map(|l| l as i64);
         let mut nodes = rt_block(async {
-            let q = sqlx::query(name_prefix_sql(hi.is_some())).bind(&lo);
-            let q = match &hi {
-                Some(hi) => q.bind(hi),
-                None => q,
+            let q = sqlx::query(name_prefix_sql(bounds.is_some())).bind(&head);
+            let q = match &bounds {
+                Some((head_hi, hi)) => q.bind(head_hi).bind(&lo).bind(hi),
+                None => q.bind(&lo),
             };
             let rows = q.bind(sql_limit).fetch_all(h.as_conn()).await?;
             let mut v = Vec::new();
@@ -3748,7 +3817,7 @@ impl GraphRead for PostgresStore {
     fn annotations_by_type(&self, ty: &str) -> Result<Vec<(SymbolId, Annotation)>> {
         let mut h = self.conn()?;
         rt_block(async {
-            // idx_annotations_type backs the WHERE; ordered by symbol then ts for determinism.
+            // idx_annotations_type_hash backs the WHERE; ordered by symbol then ts for determinism.
             let rows = sqlx::query(
                 "SELECT node_sym, key, value, confidence, provenance, author, ts, \"type\", source_type, extraction_method, last_verified \
                  FROM annotations \
@@ -3878,13 +3947,41 @@ impl SymbolIndex for PostgresStore {
 
 #[cfg(test)]
 mod ddl_tests {
-    use super::{SCHEMA, TOKEN_SPLIT, like_contains, split_ddl};
+    use super::{
+        NAME_HEAD_CHARS, SCHEMA, SCOPE_HEAD, SCOPE_HEAD_CHARS, TOKEN_SPLIT, like_contains,
+        split_ddl,
+    };
 
     /// The generated `search_tsv` column splits each of its three fields on the class the query
     /// splits on, so a query token and a stored token are cut the same way.
     #[test]
     fn search_tsv_splits_on_the_query_token_class() {
         assert_eq!(SCHEMA.matches(&format!("'{TOKEN_SPLIT}'")).count(), 3);
+    }
+
+    /// The prefix statement ranges on the expression the head index holds, spelled the same, and
+    /// its length is the one the lookup cuts the prefix to.
+    #[test]
+    fn the_head_index_is_the_expression_the_prefix_statement_ranges_on() {
+        let expr = folded_head!().trim_end_matches(" COLLATE \"C\"");
+        assert!(
+            SCHEMA.contains(&format!("(({expr}) COLLATE \"C\")")),
+            "{expr}"
+        );
+        assert!(expr.ends_with(&format!(", {NAME_HEAD_CHARS})")), "{expr}");
+    }
+
+    /// The scope lookup ranges on the expression the scope head index holds.
+    #[test]
+    fn the_scope_head_index_is_the_expression_the_scope_lookup_ranges_on() {
+        let expr = SCOPE_HEAD
+            .trim_end_matches(" COLLATE \"C\"")
+            .replace("n.scope", "scope");
+        assert!(
+            SCHEMA.contains(&format!("(({expr}) COLLATE \"C\")")),
+            "{expr}"
+        );
+        assert!(expr.ends_with(&format!(", {SCOPE_HEAD_CHARS})")), "{expr}");
     }
 
     #[test]
@@ -3937,13 +4034,14 @@ mod text_query_plan_tests {
     use sqlx::Row;
     use wicked_estate_core::SymbolQuery;
 
-    #[test]
-    fn the_text_query_searches_the_gin_index() {
+    /// The plans of `queries` on a fresh store in `schema`, with sequential scans off (so a
+    /// `Seq Scan` means no index can answer); `None` without `TEST_POSTGRES_URL`.
+    fn plans(schema: &str, queries: &[SymbolQuery]) -> Option<Vec<String>> {
         let url = match std::env::var("TEST_POSTGRES_URL") {
             Ok(u) => u,
             Err(_) => {
                 eprintln!("text_query_plan_tests: TEST_POSTGRES_URL not set — skipping");
-                return;
+                return None;
             }
         };
         const LEASE_KEY: i64 = 0x5749_434B; // "WICK", the key tests/postgres_conformance.rs holds
@@ -3961,16 +4059,9 @@ mod text_query_plan_tests {
                 .execute(&pool),
         )
         .expect("lease");
-        let schema = crate::PgSchema::parse("pgt_text_query_plan").expect("schema");
+        let schema = crate::PgSchema::parse(schema).expect("schema");
         drop(PostgresStore::open(&url, &schema).expect("open postgres store"));
-        // No other indexed predicate (a `kinds` filter on a small table may rightly plan
-        // `idx_nodes_kind` instead): with sequential scans off, only the GIN index can answer.
-        let query = SymbolQuery {
-            text: Some("prompt_submit".into()),
-            limit: Some(10),
-            ..Default::default()
-        };
-        let plan: Vec<String> = rt.block_on(async {
+        let plans = rt.block_on(async {
             let mut conn = pool.acquire().await.expect("conn");
             // Two statements: the simple query protocol (`raw_sql`), not a prepared one.
             let set = format!(
@@ -3978,23 +4069,30 @@ mod text_query_plan_tests {
                 schema.quoted()
             );
             sqlx::raw_sql(&set).execute(&mut *conn).await.expect("set");
-            let rows = symbol_query(
-                &query,
-                &SearchMode::Tsvector,
-                sqlx::QueryBuilder::new("EXPLAIN "),
-            )
-            .expect("statement")
-            .build()
-            .fetch_all(&mut *conn)
-            .await
-            .expect("explain");
+            let mut plans = Vec::new();
+            for query in queries {
+                let rows = symbol_query(
+                    query,
+                    &SearchMode::Tsvector,
+                    sqlx::QueryBuilder::new("EXPLAIN "),
+                )
+                .expect("statement")
+                .build()
+                .fetch_all(&mut *conn)
+                .await
+                .expect("explain");
+                plans.push(
+                    rows.iter()
+                        .map(|r| r.try_get::<String, _>(0).expect("plan line"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+            }
             sqlx::raw_sql("RESET enable_seqscan; RESET search_path")
                 .execute(&mut *conn)
                 .await
                 .expect("reset");
-            rows.iter()
-                .map(|r| r.try_get::<String, _>(0).expect("plan line"))
-                .collect()
+            plans
         });
         rt.block_on(
             sqlx::query("SELECT pg_advisory_unlock($1)")
@@ -4002,8 +4100,63 @@ mod text_query_plan_tests {
                 .execute(&pool),
         )
         .expect("unlock");
-        let plan = plan.join("\n");
-        assert!(plan.contains("idx_nodes_search_tsv"), "{plan}");
+        Some(plans)
+    }
+
+    #[test]
+    fn the_text_query_searches_the_gin_index() {
+        // No other indexed predicate (a `kinds` filter on a small table may rightly plan
+        // `idx_nodes_kind` instead): with sequential scans off, only the GIN index can answer.
+        let query = SymbolQuery {
+            text: Some("prompt_submit".into()),
+            limit: Some(10),
+            ..Default::default()
+        };
+        let Some(plans) = plans("pgt_text_query_plan", &[query]) else {
+            return;
+        };
+        assert!(plans[0].contains("idx_nodes_search_tsv"), "{}", plans[0]);
+    }
+
+    /// A scope-prefix lookup searches `idx_nodes_scope_head` in both of its arms (the scope
+    /// itself, and its descendants as a byte-order range), for a prefix inside the 256-character
+    /// head and for one past it. Knowledge recall's statement (its text plus a scope prefix)
+    /// scans no table either.
+    #[test]
+    fn the_scope_prefix_lookup_searches_the_scope_head_index() {
+        let scoped = |prefix: String, text: Option<&str>| SymbolQuery {
+            text: text.map(str::to_string),
+            scope_prefix: Some(prefix),
+            limit: Some(10),
+            ..Default::default()
+        };
+        let long = format!("wiki:{}", "a".repeat(300));
+        let Some(plans) = plans(
+            "pgt_scope_query_plan",
+            &[
+                scoped("org:acme".into(), None),
+                scoped(long.clone(), None),
+                scoped("org:acme".into(), Some("billing")),
+            ],
+        ) else {
+            return;
+        };
+        for (shape, plan) in [("short", &plans[0]), ("long", &plans[1])] {
+            assert!(!plan.contains("Seq Scan"), "{shape}: {plan}");
+            assert_eq!(
+                plan.matches("Index Scan on idx_nodes_scope_head").count(),
+                2,
+                "{shape}: both arms search the scope head: {plan}"
+            );
+        }
+        assert!(
+            plans[0].contains("'org:acme/'") && plans[0].contains("'org:acme0'"),
+            "{}",
+            plans[0]
+        );
+        let head = &long[..256];
+        assert!(plans[1].contains(&format!("= '{head}'")), "{}", plans[1]);
+        assert!(!plans[2].contains("Seq Scan"), "recall: {}", plans[2]);
     }
 }
 
@@ -4014,8 +4167,8 @@ mod name_prefix_plan_tests {
     use super::{PostgresStore, name_prefix_sql};
     use sqlx::Row;
 
-    /// Both name-prefix statements search `idx_nodes_name_folded`, which a writer open creates
-    /// on an existing database. Before #577 the lookup was a `LIKE` on the folded name with no
+    /// Both name-prefix statements search `idx_nodes_name_folded_head`, which a writer open
+    /// creates on an existing database. Before #577 the lookup was a `LIKE` on the folded name with no
     /// index to match it, so every lookup scanned `nodes`. `enable_seqscan = off` makes the
     /// planner take the index whenever it can, so a `Seq Scan` here means it cannot.
     #[test]
@@ -4044,7 +4197,8 @@ mod name_prefix_plan_tests {
         .expect("lease");
         let schema = crate::PgSchema::parse("pgf1_name_prefix_577").expect("schema");
         drop(PostgresStore::open(&url, &schema).expect("open postgres store"));
-        let plan = |bounded: bool| -> String {
+        // (head, head successor, prefix, prefix successor): the binds the lookup makes.
+        let plan = |bounded: bool, binds: [&str; 4]| -> String {
             let sql = format!("EXPLAIN {}", name_prefix_sql(bounded));
             rt.block_on(async {
                 let mut conn = pool.acquire().await.expect("conn");
@@ -4054,8 +4208,13 @@ mod name_prefix_plan_tests {
                     schema.quoted()
                 );
                 sqlx::raw_sql(&set).execute(&mut *conn).await.expect("set");
-                let q = sqlx::query(&sql).bind("alp");
-                let q = if bounded { q.bind("alq") } else { q };
+                let [head, head_hi, lo, hi] = binds;
+                let q = sqlx::query(&sql).bind(head);
+                let q = if bounded {
+                    q.bind(head_hi).bind(lo).bind(hi)
+                } else {
+                    q.bind(lo)
+                };
                 let rows = q
                     .bind(Some(10_i64))
                     .fetch_all(&mut *conn)
@@ -4071,22 +4230,26 @@ mod name_prefix_plan_tests {
                     .join("\n")
             })
         };
-        let bounded = plan(true);
-        let open_above = plan(false);
+        let bounded = plan(true, ["alp", "alq", "alp", "alq"]);
+        let open_above = plan(false, ["alp", "", "alp", ""]);
+        // A prefix longer than the 256-character head: the head bounds the index scan.
+        let (long, long_hi) = ("a".repeat(300), format!("{}b", "a".repeat(299)));
+        let (head, head_hi) = ("a".repeat(256), format!("{}b", "a".repeat(255)));
+        let long_plan = plan(true, [&head, &head_hi, &long, &long_hi]);
         let _ = rt.block_on(
             sqlx::query("SELECT pg_advisory_unlock($1)")
                 .bind(LEASE_KEY)
                 .execute(&pool),
         );
-        // The `Index Cond` of the scan on idx_nodes_name_folded: a bound the planner only
+        // The `Index Cond` of the scan on idx_nodes_name_folded_head: a bound the planner only
         // applies as a `Filter` would still walk every name past the prefix.
         let index_cond = |p: &str| -> String {
             let mut lines = p
                 .lines()
-                .skip_while(|l| !l.contains("idx_nodes_name_folded"));
+                .skip_while(|l| !l.contains("idx_nodes_name_folded_head"));
             assert!(
                 lines.next().is_some(),
-                "no scan on idx_nodes_name_folded: {p}"
+                "no scan on idx_nodes_name_folded_head: {p}"
             );
             lines
                 .find(|l| l.trim_start().starts_with("Index Cond:"))
@@ -4101,13 +4264,22 @@ mod name_prefix_plan_tests {
             cond.contains(">= 'alp'") && cond.contains("< 'alq'"),
             "both bounds are index conditions: {bounded}"
         );
+        // The whole-name bounds are a filter (the recheck past the head); the head's are not.
         assert!(
-            !bounded.lines().any(|l| l.contains("Filter:")),
-            "no bound left to a filter: {bounded}"
+            !bounded
+                .lines()
+                .any(|l| l.contains("Filter:") && l.contains("left(")),
+            "no head bound left to a filter: {bounded}"
         );
         assert!(
             index_cond(&open_above).contains(">= 'alp'"),
             "the lower bound is an index condition: {open_above}"
+        );
+        assert!(!long_plan.contains("Seq Scan"), "long prefix: {long_plan}");
+        let cond = index_cond(&long_plan);
+        assert!(
+            cond.contains(&format!(">= '{head}'")) && cond.contains(&format!("< '{head_hi}'")),
+            "a long prefix's head bounds are index conditions: {long_plan}"
         );
     }
 }

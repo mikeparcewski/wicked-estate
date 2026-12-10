@@ -217,3 +217,101 @@ fn sqlite_knowledge_with_postgres_xedge_round_trips() {
         pg_xedge(&url, "estate_xedge_ktest_sqlite"),
     );
 }
+
+/// `len` characters of text that does not compress (Postgres compresses a long value before it
+/// indexes it, so repetitive text would never reach an index entry's size limit): base64
+/// characters with a space after every 8th, so it is words a text index splits.
+fn incompressible(len: usize, mut x: u64) -> String {
+    const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    (0..len)
+        .map(|i| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            if i % 9 == 8 {
+                ' '
+            } else {
+                B64[(x % 64) as usize] as char
+            }
+        })
+        .collect()
+}
+
+/// A chunk of `len` incompressible characters is stored and recalled. The chunk is its node's
+/// name, so no store index over names may refuse it (#741).
+fn long_chunk_round_trips(store: Box<dyn DomainStore>, spec: &str, len: usize) {
+    let mut e = KnowledgeEngine::with_backend(store, spec).expect("engine on the backend");
+    let tail = format!("tailword{len}zq");
+    let chunk = format!("{} {tail}", incompressible(len, len as u64 * 7919));
+    e.ingest(
+        "Long",
+        std::slice::from_ref(&chunk),
+        "wiki:long",
+        "wiki://long",
+        1,
+    )
+    .unwrap_or_else(|err| panic!("a {len}-character chunk is stored: {err}"));
+    let hits = e.recall(&tail, 20_000, None, 2).expect("recall");
+    assert!(
+        hits.iter().any(|h| h.content == chunk),
+        "the {len}-character chunk is recalled: {} hits",
+        hits.len()
+    );
+}
+
+/// The sizes: an 800-word chunk (the document chunker's cap; 7200 bytes, over a B-tree entry's
+/// 2704) and one over any index entry's 8191 bytes.
+const LONG_CHUNKS: [usize; 2] = [7_200, 10_000];
+
+fn sqlite_long_chunk(len: usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("k.db");
+    let spec = path.to_str().unwrap();
+    long_chunk_round_trips(Box::new(SqliteStore::open(spec).unwrap()), spec, len);
+}
+
+#[test]
+fn sqlite_stores_and_recalls_an_800_word_chunk() {
+    sqlite_long_chunk(LONG_CHUNKS[0]);
+}
+
+#[test]
+fn sqlite_stores_and_recalls_a_chunk_over_8191_bytes() {
+    sqlite_long_chunk(LONG_CHUNKS[1]);
+}
+
+/// The same in a fresh knowledge schema on `TEST_POSTGRES_URL` (skips without one).
+#[cfg(feature = "postgres")]
+fn postgres_long_chunk(len: usize) {
+    let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
+        eprintln!("knowledge_backend: TEST_POSTGRES_URL not set — skipping");
+        return;
+    };
+    let tag = format!(
+        "long{len}_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let schema = wicked_estate_store::PgSchema::for_store(
+        wicked_estate_store::PgStoreKind::Knowledge,
+        Some(&tag),
+    )
+    .expect("schema name");
+    let store = wicked_estate_store::PostgresStore::open(&url, &schema).expect("open postgres");
+    let sep = if url.contains('?') { '&' } else { '?' };
+    long_chunk_round_trips(Box::new(store), &format!("{url}{sep}schema={schema}"), len);
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_stores_and_recalls_an_800_word_chunk() {
+    postgres_long_chunk(LONG_CHUNKS[0]);
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_stores_and_recalls_a_chunk_over_8191_bytes() {
+    postgres_long_chunk(LONG_CHUNKS[1]);
+}
