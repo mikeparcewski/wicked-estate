@@ -548,3 +548,80 @@ fn pg_trgm_in_its_own_schema_needs_usage_and_is_quoted() {
     seed(&mut store);
     assert_eq!(ids(&store, text("submitt")), vec!["x1::b_prompt"]);
 }
+
+/// R-B r1 (W12): concurrent first opens of a store written before `search_tsv` existed all
+/// succeed, and the store answers text queries afterwards. The search DDL (the generated column,
+/// its GIN index and, with pg_trgm installed, the trigram index) runs once, under the store's DDL
+/// lock; `CREATE ... IF NOT EXISTS` alone races. `with_trgm` also installs pg_trgm first.
+fn concurrent_upgrade_opens(tag: &str, with_trgm: bool) {
+    let Some(s) = Scratch::new(tag) else {
+        return;
+    };
+    {
+        let mut store = PostgresStore::open(&s.app).expect("first open");
+        let nodes: Vec<Node> = (0..2_000)
+            .map(|i| {
+                node(
+                    &format!("x1::up{i:05}"),
+                    NodeKind::Function,
+                    &format!("upgrade_target_{i}"),
+                    "src/up.rs",
+                    Some("an old row"),
+                )
+            })
+            .collect();
+        store.begin_batch().expect("batch");
+        store.upsert_nodes(&nodes).expect("rows");
+        store.commit_batch().expect("commit");
+    }
+    // The store as the build before X1 left it: no search column, no search indexes.
+    s.sql(&s.admin, "ALTER TABLE nodes DROP COLUMN search_tsv");
+    s.sql(&s.admin, "DROP INDEX IF EXISTS idx_nodes_name_trgm");
+    s.sql(&s.admin, "UPDATE meta SET v = 'pre-x1' WHERE k = 'schema_ddl_sha1'");
+    if with_trgm {
+        provision_extensions(&s.admin, &["pg_trgm"]).expect("provision");
+    }
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+    let handles: Vec<_> = (0..6)
+        .map(|_| {
+            let (url, barrier) = (s.app.clone(), barrier.clone());
+            std::thread::spawn(move || {
+                barrier.wait();
+                PostgresStore::open(&url).map(drop).map_err(|e| e.to_string())
+            })
+        })
+        .collect();
+    let results: Vec<_> = handles
+        .into_iter()
+        .map(|h| h.join().expect("open thread"))
+        .collect();
+    let failed: Vec<&String> = results.iter().filter_map(|r| r.as_ref().err()).collect();
+    assert!(failed.is_empty(), "concurrent upgrade opens failed: {failed:?}");
+    let store = PostgresStore::open(&s.app).expect("open after");
+    // The exact name ranks first; with pg_trgm the fuzzy leg also returns near names after it.
+    let hits = ids(&store, text("upgrade_target_17"));
+    assert_eq!(hits.first().map(|h| h.as_str()), Some("x1::up00017"), "{hits:?}");
+    if !with_trgm {
+        assert_eq!(hits, vec!["x1::up00017"]);
+    }
+    if with_trgm {
+        assert_eq!(store.text_search_mode(), Some("tsvector+pg_trgm"));
+        assert_eq!(
+            s.sql(
+                &s.admin,
+                "SELECT indexname::text FROM pg_indexes WHERE indexname = 'idx_nodes_name_trgm'"
+            ),
+            vec!["idx_nodes_name_trgm"]
+        );
+    }
+}
+
+#[test]
+fn concurrent_upgrade_opens_all_succeed() {
+    concurrent_upgrade_opens("race", false);
+}
+
+#[test]
+fn concurrent_upgrade_opens_with_pg_trgm_all_succeed() {
+    concurrent_upgrade_opens("racet", true);
+}
