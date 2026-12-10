@@ -116,6 +116,20 @@ processes); there is no separate migration step. An open of a store already at
 this build's DDL runs no DDL; after a DDL change, the next writable open runs it
 once.
 
+**Upgrade maintenance.** A DDL change can rebuild a table. The upgrade that
+moves names to hash and head indexes and reads long names whole for text search
+(estate#741, #745) rewrites `nodes`: the first writable open after it holds the
+table's lock until the rewrite is done, and other processes' reads and writes of
+the store wait. Measured on postgres:16: 30.0 s for 102,000 nodes (363 MB);
+the time grows with the table. Plan that open, for example one
+`wicked-estate stats` on the store, before the team's processes start.
+
+**Known limit: upgrade every seat on a store together; run one build per store**
+(Refs #747). A writable open by a build with different DDL runs its own DDL
+again. So two builds writing one store take turns rebuilding it, and each turn
+can rewrite `nodes` again. An older build's DDL can also fail on rows it could
+not have written, such as a name too long for its B-tree on `nodes.name`.
+
 Grants for the app role (a missing grant fails the open and names it; there is
 no fallback):
 
