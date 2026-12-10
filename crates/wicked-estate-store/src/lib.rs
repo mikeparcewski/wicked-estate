@@ -2195,7 +2195,7 @@ impl GraphStoreMutExt for PostgresStore {
         PostgresStore::redaction_pending(self)
     }
 
-    /// PostgresStore's text search reads `nodes.search_tsv`, a generated column Postgres keeps
+    /// PostgresStore's text search reads `nodes.search_tsv2`, a generated column Postgres keeps
     /// current on every node write — no separate FTS table. Identical to `upsert_nodes`.
     fn upsert_nodes_skip_fts(
         &mut self,
@@ -2205,7 +2205,7 @@ impl GraphStoreMutExt for PostgresStore {
         self.upsert_nodes(nodes)
     }
 
-    /// Nothing to rebuild: `nodes.search_tsv` is a generated column (see `upsert_nodes_skip_fts`).
+    /// Nothing to rebuild: `nodes.search_tsv2` is a generated column (see `upsert_nodes_skip_fts`).
     fn bulk_rebuild_fts_for_files(&mut self, _files: &[&str]) -> wicked_estate_core::Result<()> {
         Ok(())
     }
