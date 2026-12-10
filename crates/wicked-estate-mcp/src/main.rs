@@ -456,7 +456,9 @@ async fn serve() -> Result<()> {
         "xedge",
     );
 
-    // DES-001 §8.4: guard against two engines sharing the same file (data corruption).
+    // DES-001 §8.4: guard against two engines sharing the same store (data corruption). A file
+    // is keyed by its canonical path; a Postgres store by (url, schema), so two stores in one
+    // team database collide only when they name the same schema (`store_key`).
     {
         let paths: [(&str, &str); 4] = [
             ("estate", &graph_spec),
@@ -464,15 +466,10 @@ async fn serve() -> Result<()> {
             ("knowledge", &knowledge_path),
             ("xedge", &xedge_path),
         ];
-        let real: Vec<(&str, std::path::PathBuf)> = paths
+        let real: Vec<(&str, String)> = paths
             .iter()
             .filter(|(_, p)| *p != ":memory:")
-            .map(|(name, p)| {
-                (
-                    *name,
-                    std::fs::canonicalize(p).unwrap_or_else(|_| std::path::PathBuf::from(p)),
-                )
-            })
+            .map(|(name, p)| (*name, wicked_estate_store::store_key(p)))
             .collect();
         for i in 0..real.len() {
             for j in (i + 1)..real.len() {
@@ -481,7 +478,7 @@ async fn serve() -> Result<()> {
                         "Store path collision: '{}' and '{}' both resolve to '{}'",
                         real[i].0,
                         real[j].0,
-                        wicked_estate_store::display_spec(&real[i].1.to_string_lossy())
+                        wicked_estate_store::display_spec(&real[i].1)
                     );
                 }
             }

@@ -53,6 +53,19 @@ class PostgresProbe(unittest.TestCase):
         stderr = "Error: storage error: pool timed out while waiting for an open connection\n"
         self.assertIsNone(smoke.postgres_compiled_in(1, stderr))
 
+    def test_a_bare_url_schema_refusal_fails(self):
+        # What the CLI (built with the feature) prints for a Postgres spec without ?schema=
+        # (estate#731): it refuses the spec before any connect, so the probe must not pass.
+        stderr = ("Error: invalid argument: a Postgres store spec must name its schema: append "
+                  "?schema=<name> to the URL (one team database holds one schema per store and "
+                  "repo; the naming rule is estate_<kind> or estate_<kind>__<repo>_<hash>)\n")
+        self.assertEqual(smoke.postgres_compiled_in(1, stderr),
+                         "the error is not the store failing to connect")
+
+    def test_the_probe_names_a_schema(self):
+        # Without one the CLI refuses the probe before connecting (the test above).
+        self.assertIn("?schema=", smoke.POSTGRES_PROBE)
+
     def test_a_refused_io_error_passes(self):
         stderr = ("Error: storage error: error communicating with database: "
                   "Connection refused (os error 111)\n")

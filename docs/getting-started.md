@@ -927,14 +927,15 @@ connection string. The release binaries include the Postgres backend. A source b
 # Only for a source build: the release binaries already have Postgres support
 cargo build --release --features postgres
 
-# Use any postgres:// or postgresql:// URL as the --db value
-wicked-estate index . --db postgres://user:pass@localhost/wicked_graph
-wicked-estate query handleRequest --db postgres://user:pass@localhost/wicked_graph
-wicked-estate blast-radius handleRequest --db postgres://user:pass@localhost/wicked_graph
+# Use a postgres:// or postgresql:// URL that names its schema as the --db value
+wicked-estate index . --db postgres://user:pass@localhost/wicked_graph?schema=myrepo_graph
+wicked-estate query handleRequest --db postgres://user:pass@localhost/wicked_graph?schema=myrepo_graph
+wicked-estate blast-radius handleRequest --db postgres://user:pass@localhost/wicked_graph?schema=myrepo_graph
 ```
 
-The schema is created automatically on first use. All CLI commands that accept `--db` accept a
-Postgres URL.
+Every Postgres URL names its schema with `?schema=`; a URL without one is refused (the naming rule
+is in [team-runtime.md](team-runtime.md)). The schema and its tables are created on the first
+writable open. All CLI commands that accept `--db` accept a Postgres URL.
 
 ### Capabilities
 

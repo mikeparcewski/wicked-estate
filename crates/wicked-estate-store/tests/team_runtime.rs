@@ -54,25 +54,26 @@ impl Drop for PgTestLease {
     }
 }
 
-/// Drop every table the store creates so the run starts with a fresh schema
-/// (mirrors postgres_conformance.rs).
-fn drop_all_tables(url: &str) {
+/// A fresh schema for one test: dropped with everything in it, then handed to the open, which
+/// creates it again. The name is per test (the caller's tag), so a leftover from another run or
+/// test is never reused. `symbol_gen` is why a fresh one matters: its `had_node` marker is sticky
+/// by design, so a leftover row would flip first-insert epochs from 0 to 1.
+fn fresh_schema(url: &str, tag: &str) -> wicked_estate_store::PgSchema {
     use sqlx::postgres::PgPoolOptions;
+    let schema = wicked_estate_store::PgSchema::parse(&format!("team_{tag}")).expect("schema name");
     let rt = tokio::runtime::Runtime::new().expect("tokio");
     let pool = rt
         .block_on(PgPoolOptions::new().max_connections(1).connect(url))
         .expect("connect for cleanup");
-    rt.block_on(async {
-        sqlx::query(
-            "DROP TABLE IF EXISTS \
-             annotations, edge_history, changes, meta, cache, content, \
-             unresolved_refs, edges, nodes, node_files, files, symbol_gen, \
-             support_owners, edge_supports, edge_base CASCADE",
-        )
-        .execute(&pool)
-        .await
-    })
-    .expect("drop tables for fresh team-runtime run");
+    rt.block_on(
+        sqlx::query(&format!(
+            "DROP SCHEMA IF EXISTS {} CASCADE",
+            schema.quoted()
+        ))
+        .execute(&pool),
+    )
+    .expect("drop the test schema");
+    schema
 }
 
 #[test]
@@ -87,21 +88,34 @@ fn team_profile_resolution_drives_postgres_conformance() {
     let _lease = PgTestLease::acquire(&url);
 
     // 1. The seam: a team profile resolves to the shared Postgres URL — overriding an
-    //    ambient WICKED_ESTATE_DB and the local default (the coherent one-switch flip).
+    //    ambient WICKED_ESTATE_DB and the local default (the coherent one-switch flip). The team
+    //    URL names the store's schema (one team database, one schema per store and repo).
+    let schema = fresh_schema(&url, "team_profile");
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let team_url = format!("{url}{sep}schema={schema}");
     let spec = wicked_estate_store::resolve_store_spec_from(
         None,
         Some("team"),
-        Some(&url),
+        Some(&team_url),
         Some("/tmp/ambient-engineer-local.db"),
         ".wicked-estate/graph.db",
     )
     .expect("team profile resolves")
     .spec;
-    assert_eq!(spec, url, "team profile must resolve to WICKED_STORE_URL");
+    assert_eq!(
+        spec, team_url,
+        "team profile must resolve to WICKED_STORE_URL"
+    );
+
+    // A team URL that names no schema is refused by the factory: no schema is assumed.
+    let bare = match wicked_estate_store::open_store(&url) {
+        Ok(_) => panic!("a team URL without a schema opened"),
+        Err(e) => e.to_string(),
+    };
+    assert!(bare.contains("?schema="), "{bare}");
 
     // 2. The factory seam (ADR-003): the resolved spec opens through the same
     //    open_store entrypoint every binary uses — no caller-side special-casing.
-    drop_all_tables(&spec);
     let store = wicked_estate_store::open_store(&spec).expect("factory opens resolved spec");
     let caps = wicked_estate_core::GraphRead::capabilities(&*store);
     assert!(
@@ -116,8 +130,11 @@ fn team_profile_resolution_drives_postgres_conformance() {
 
     // 3. The contract: the full GraphStore conformance suite — the exact operations the
     //    local SQLite store is held to — against the team-resolved Postgres.
-    drop_all_tables(&spec);
-    let mut store = wicked_estate_store::PostgresStore::open(&spec).expect("open postgres store");
+    let schema = fresh_schema(&url, "team_profile");
+    let (store_url, spec_schema) = wicked_estate_store::split_pg_spec(&spec).expect("split spec");
+    assert_eq!(spec_schema, schema);
+    let mut store =
+        wicked_estate_store::PostgresStore::open(&store_url, &schema).expect("open postgres store");
     store.set_history_enabled(true).expect("enable history");
     wicked_estate_core::conformance::graph_store_suite(&mut store);
 }

@@ -122,6 +122,13 @@ mod postgres {
         u
     }
 
+    /// The tests' store: one schema of their own (every Postgres open names its schema), shared
+    /// across runs like the names below.
+    fn open(url: &str) -> wicked_estate_core::Result<PostgresStore> {
+        let schema = wicked_estate_store::PgSchema::parse("conf_domain_store")?;
+        PostgresStore::open(url, &schema)
+    }
+
     /// Run-unique names: the test shares its database with other runs and never drops tables.
     fn tag() -> String {
         let nanos = std::time::SystemTime::now()
@@ -137,7 +144,7 @@ mod postgres {
         let _g = LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut store: Box<dyn DomainStore> = Box::new(PostgresStore::open(&url).unwrap());
+        let mut store: Box<dyn DomainStore> = Box::new(open(&url).unwrap());
         rollback_discards(store.as_mut(), &tag());
     }
 
@@ -148,7 +155,7 @@ mod postgres {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let key = format!("domain_store_probe_{}", tag());
-        let mut concrete = PostgresStore::open(&url).unwrap();
+        let mut concrete = open(&url).unwrap();
         concrete.meta_set(&key, "7").unwrap();
         let store: Box<dyn DomainStore> = Box::new(concrete);
         assert_eq!(store.meta_get(&key).unwrap().as_deref(), Some("7"));
@@ -163,7 +170,7 @@ mod postgres {
         let _g = LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let store: Box<dyn DomainStore> = Box::new(PostgresStore::open(&url).unwrap());
+        let store: Box<dyn DomainStore> = Box::new(open(&url).unwrap());
         let err = store.data_version().unwrap_err().to_string();
         assert!(err.contains("data_version"), "names the capability: {err}");
     }
@@ -177,7 +184,7 @@ mod postgres {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let t = tag();
-        let mut store: Box<dyn DomainStore> = Box::new(PostgresStore::open(&url).unwrap());
+        let mut store: Box<dyn DomainStore> = Box::new(open(&url).unwrap());
         assert!(!store.capabilities().vector_search);
         store.upsert_nodes(&[node(&t)]).unwrap();
         store.set_embedding(&sym(&t), &[1.0, 0.0]).unwrap();
