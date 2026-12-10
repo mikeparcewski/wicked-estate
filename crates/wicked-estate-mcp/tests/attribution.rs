@@ -63,10 +63,10 @@ fn knowledge_recall_items_carry_source_on_wire() {
     let xedge = Arc::new(XedgeStore::in_memory().unwrap());
     let mut memory = MemoryEngine::in_memory()
         .unwrap()
-        .with_xedge_store(Arc::clone(&xedge));
+        .with_xedge_store(xedge.clone());
     let mut knowledge = KnowledgeEngine::in_memory()
         .unwrap()
-        .with_xedge_store(Arc::clone(&xedge));
+        .with_xedge_store(xedge.clone());
 
     // Ingest a document with a known, non-empty source.
     let _ing = call(
@@ -141,10 +141,10 @@ fn memory_recall_items_carry_item_scope_not_query_scope() {
     let xedge = Arc::new(XedgeStore::in_memory().unwrap());
     let mut memory = MemoryEngine::in_memory()
         .unwrap()
-        .with_xedge_store(Arc::clone(&xedge));
+        .with_xedge_store(xedge.clone());
     let mut knowledge = KnowledgeEngine::in_memory()
         .unwrap()
-        .with_xedge_store(Arc::clone(&xedge));
+        .with_xedge_store(xedge.clone());
 
     // Ordinary captures use a descendant of the pack-only org layer.
     let item_scope = "org:acme/unit:billing";

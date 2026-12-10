@@ -81,7 +81,10 @@ fn global_rt() -> &'static tokio::runtime::Runtime {
 ///   for the duration, so the executor thread is not blocked and the nested `block_on` is
 ///   allowed.
 /// - Anywhere else: blocks on the process-wide runtime directly.
-fn rt_block<F, T>(f: F) -> T
+///
+/// Public so another store kind on the [`shared_pool`] (the cross-edge overlay) drives it the
+/// same way.
+pub fn rt_block<F, T>(f: F) -> T
 where
     F: std::future::Future<Output = T>,
 {
@@ -108,10 +111,14 @@ const POOL_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 
 /// The process's pool for `url`: every store opened on one URL shares it, whatever its schema.
 /// The schema and the read-only mode are set on each checkout ([`session_setup`]), never baked
-/// into a connection. The first open on a URL connects; a failed connect is not cached.
-fn shared_pool(url: &str) -> Result<sqlx::PgPool> {
+/// into a connection. The first open on a URL connects; a failed connect is not cached. A URL
+/// that names a schema is refused ([`checked_url`]). Public for another store kind's read-only
+/// open (the cross-edge overlay), which takes the pool without [`bring_up`].
+pub fn shared_pool(url: &str) -> Result<sqlx::PgPool> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
+    let url = checked_url(url)?;
+    let url = url.as_str();
     static POOLS: OnceLock<Mutex<HashMap<String, sqlx::PgPool>>> = OnceLock::new();
     let pools = || {
         POOLS
@@ -264,15 +271,18 @@ fn checked_url(url: &str) -> Result<String> {
     Ok(url.to_string())
 }
 
-/// The meta key recording the DDL a schema was last brought up to: [`ddl_version`].
-const SCHEMA_DDL_KEY: &str = "schema_ddl_sha1";
+/// The meta key recording the DDL a schema was last brought up to: [`ddl_version`]. A read-only
+/// open of another store kind (the cross-edge overlay) compares it with [`SchemaDdl::version`].
+pub const SCHEMA_DDL_KEY: &str = "schema_ddl_sha1";
 
 /// What a writable open brings up in its Postgres schema. Every store kind that lives in a schema
 /// (the graph store here, the cross-edge overlay in its crate) is brought up by [`bring_up`], so
 /// schema creation, the DDL version gate, the advisory lock and the grants error are one path.
 pub struct SchemaDdl {
     /// `;`-separated statements, run with the session pointed at the schema (unqualified names).
-    /// They must create `meta(k TEXT PRIMARY KEY, v TEXT NOT NULL)`: the version lives there.
+    /// They must create `meta(k TEXT PRIMARY KEY, v TEXT NOT NULL)`, with exactly these types
+    /// (no collation): the version lives there, and every kind reads it with one SQL text on the
+    /// shared pool, where a cached statement whose result type changes is refused.
     /// Its SHA-1 is the version, so a change runs once, with no number to bump. The whole DDL
     /// runs again on every version change, and again after a failure part-way (it is not one
     /// transaction), so every statement must be idempotent (`IF NOT EXISTS`).
@@ -282,6 +292,13 @@ pub struct SchemaDdl {
     /// must be idempotent (`ON CONFLICT ... DO NOTHING`). They are not part of the version:
     /// changing only the seed runs nothing on a schema already at the DDL's version.
     pub seed: Vec<String>,
+}
+
+impl SchemaDdl {
+    /// The version [`bring_up`] records for this DDL under [`SCHEMA_DDL_KEY`].
+    pub fn version(&self) -> String {
+        ddl_version(self.ddl)
+    }
 }
 
 /// The DDL version of `ddl`: its SHA-1.
@@ -428,7 +445,7 @@ fn bring_up_with<P, T>(
     fast: impl FnOnce(&P) -> Option<T>,
     in_lock: impl AsyncFnOnce(&mut sqlx::PgConnection, P) -> Result<T>,
 ) -> Result<(sqlx::PgPool, T)> {
-    let pool = shared_pool(&checked_url(url)?)?;
+    let pool = shared_pool(url)?;
     let search_path = store_search_path(schema);
     let out = rt_block(async {
         let mut conn = pool.acquire().await.map_err(st)?;
@@ -1227,7 +1244,7 @@ impl PostgresStore {
     /// open cannot add it. One writable open by this build brings the store up to date. The
     /// session flag is the app's own guard; a read-only database role is the deployment's.
     pub fn open_readonly(url: &str, schema: &crate::PgSchema) -> Result<Self> {
-        let pool = shared_pool(&checked_url(url)?)?;
+        let pool = shared_pool(url)?;
         let mut store = Self::with_pool(pool, store_search_path(schema), true);
         // The tables themselves (ordinary or partitioned), looked up in the schema by name: a
         // view, an index or a temporary table of the same name is not the store's table.

@@ -68,7 +68,7 @@ fn engines(home: &Path) -> (MemoryEngine, KnowledgeEngine) {
     let xedge = Arc::new(XedgeStore::open(home.join("xedge.db").to_str().unwrap()).unwrap());
     let mem = MemoryEngine::open(home.join("memory.db").to_str().unwrap())
         .unwrap()
-        .with_xedge_store(Arc::clone(&xedge));
+        .with_xedge_store(xedge.clone());
     let know = KnowledgeEngine::open(home.join("knowledge.db").to_str().unwrap())
         .unwrap()
         .with_xedge_store(xedge);
