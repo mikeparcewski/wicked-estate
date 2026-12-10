@@ -328,6 +328,9 @@ fn default_embedder() -> Box<dyn Embedder> {
     Box::new(HashEmbedder::new(256))
 }
 
+/// A knowledge node with its vector, embedded before the writer lock is taken.
+type Embedded = (KNode, Vec<f32>);
+
 /// The writer name knowledge's write transactions serialize under
 /// ([`DomainStore::begin_serialized_write`]).
 const KNOWLEDGE_WRITER: &str = "knowledge";
@@ -502,7 +505,6 @@ impl KnowledgeEngine {
 
     /// An ingest's doc node and chunk nodes with their vectors, built without touching the store,
     /// so a serialized ingest embeds before it takes the writer lock.
-    #[allow(clippy::type_complexity)]
     fn embed_ingest(
         &self,
         title: &str,
@@ -510,7 +512,7 @@ impl KnowledgeEngine {
         scope: &str,
         source: &str,
         now: i64,
-    ) -> ((KNode, Vec<f32>), Vec<(KNode, Vec<f32>)>) {
+    ) -> (Embedded, Vec<Embedded>) {
         let embedded = |k: KNode| {
             let vec = self.embed(&k.content);
             (k, vec)
@@ -527,8 +529,8 @@ impl KnowledgeEngine {
     /// Write an embedded ingest: the doc, then each chunk followed by its `derived_from` edge.
     fn write_ingest(
         &mut self,
-        doc: &(KNode, Vec<f32>),
-        chunks: &[(KNode, Vec<f32>)],
+        doc: &Embedded,
+        chunks: &[Embedded],
     ) -> Result<(SymbolId, Vec<SymbolId>)> {
         let doc_sym = self.write_embedded(&doc.0, &doc.1)?;
         let mut chunk_syms = Vec::new();
