@@ -328,15 +328,50 @@ fn a_knowledge_approval_on_shared_memory_applies_to_a_shared_knowledge_store() {
     assert!(!pending(&eng, &pid));
 }
 
-/// An embedder that takes 20 ms a text, so a reflect pass is long enough for another host's
-/// write to land in the middle of it.
-struct SlowEmbedder(wicked_estate_retrieve::HashEmbedder);
+/// An embedder that marks its progress for the #737 race tests: it counts its calls, raises
+/// `started` on each, and on its first call first waits (at most 2 s) for `hold` to be raised.
+/// Each call also takes 20 ms, so a pass is long enough for another host's write to land in it.
+#[derive(Default, Clone)]
+struct Probe {
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    started: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    hold: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
 
-impl wicked_estate_retrieve::Embedder for SlowEmbedder {
+/// Wait (at most 2 s) until `flag` is raised; whether it was.
+fn wait_until(flag: &std::sync::atomic::AtomicBool) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+        if std::time::Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    true
+}
+
+struct ProbeEmbedder(wicked_estate_retrieve::HashEmbedder, Probe);
+
+impl ProbeEmbedder {
+    fn boxed(probe: &Probe) -> Box<Self> {
+        Box::new(Self(
+            wicked_estate_retrieve::HashEmbedder::new(256),
+            probe.clone(),
+        ))
+    }
+}
+
+impl wicked_estate_retrieve::Embedder for ProbeEmbedder {
     fn id(&self) -> &str {
         self.0.id()
     }
     fn embed(&self, text: &str) -> Vec<f32> {
+        use std::sync::atomic::Ordering;
+        let first = self.1.calls.fetch_add(1, Ordering::SeqCst) == 0;
+        self.1.started.store(true, Ordering::SeqCst);
+        if let (true, Some(hold)) = (first, &self.1.hold) {
+            wait_until(hold);
+        }
         std::thread::sleep(std::time::Duration::from_millis(20));
         self.0.embed(text)
     }
@@ -348,17 +383,19 @@ impl wicked_estate_retrieve::Embedder for SlowEmbedder {
 /// #737: `memory.reflect` on one host and an erase of the same scope on another must come out
 /// as if one ran after the other: either way the scope is empty afterwards. Unserialized, the
 /// reflect read the episodes, the erase removed them, and the reflect then wrote the facts and
-/// entities it derived back into the erased scope.
+/// entities it derived back into the erased scope. The erase is sent only once the reflect has
+/// read the episodes and begun writing (its first embedding), so every round is that race.
 #[test]
 fn a_reflect_racing_an_erase_on_another_host_leaves_the_scope_erased() {
+    use std::sync::atomic::Ordering;
     use wicked_estate_memory_core::MemoryApi;
     let Some((url, schema)) = team("r737") else {
         return;
     };
     let dir = tempfile::tempdir().unwrap();
-    let mut reflector = host(&url, &schema, &dir.path().join("a.db")).with_embedder(Box::new(
-        SlowEmbedder(wicked_estate_retrieve::HashEmbedder::new(256)),
-    ));
+    let probe = Probe::default();
+    let mut reflector =
+        host(&url, &schema, &dir.path().join("a.db")).with_embedder(ProbeEmbedder::boxed(&probe));
     let mut eraser = host(&url, &schema, &dir.path().join("b.db"));
     for round in 0..3 {
         let scope = Scope::parse(&format!("project:r737-{round}"));
@@ -373,12 +410,21 @@ fn a_reflect_racing_an_erase_on_another_host_leaves_the_scope_erased() {
                 ))
                 .unwrap();
         }
+        probe.started.store(false, Ordering::SeqCst);
+        let before = probe.calls.load(Ordering::SeqCst);
         std::thread::scope(|s| {
             let reflecting = s.spawn(|| MemoryApi::reflect(&mut reflector, &scope.as_path(), 2));
-            std::thread::sleep(std::time::Duration::from_millis(60));
+            assert!(
+                wait_until(&probe.started),
+                "round {round}: the reflect began writing"
+            );
             eraser.erase(&scope.as_path()).expect("erase");
             reflecting.join().unwrap().expect("reflect");
         });
+        assert!(
+            probe.calls.load(Ordering::SeqCst) > before,
+            "round {round}: the reflect derived and wrote memories"
+        );
         let left: Vec<String> = eraser
             .all_memories()
             .unwrap()
@@ -396,7 +442,9 @@ fn a_reflect_racing_an_erase_on_another_host_leaves_the_scope_erased() {
 
 /// #737: two hosts applying different versions of one pack at once must leave exactly one
 /// version's memories. Unserialized, both read the old version's set, each wrote its own rows and
-/// removed only the old ones, and the store kept the union of both versions.
+/// removed only the old ones, and the store kept the union of both versions. Host A's first
+/// write waits (at most 2 s) until host B has read the pack and begun writing, so every round is
+/// that race; serialized, B cannot begin until A commits, and A goes on after the bound.
 #[test]
 fn two_hosts_applying_one_pack_leave_one_version() {
     use wicked_estate_memory::{PackMemory, PackRef, apply_pack_memories, pack_memories};
@@ -404,9 +452,6 @@ fn two_hosts_applying_one_pack_leave_one_version() {
         return;
     };
     let dir = tempfile::tempdir().unwrap();
-    let slow = || Box::new(SlowEmbedder(wicked_estate_retrieve::HashEmbedder::new(256)));
-    let mut a = host(&url, &schema, &dir.path().join("a.db")).with_embedder(slow());
-    let mut b = host(&url, &schema, &dir.path().join("b.db")).with_embedder(slow());
     let rows = |prefix: &str| -> Vec<PackMemory> {
         (0..6)
             .map(|i| {
@@ -419,30 +464,39 @@ fn two_hosts_applying_one_pack_leave_one_version() {
             })
             .collect()
     };
-    for round in 0..3 {
+    for round in 0..2 {
+        let b_probe = Probe::default();
+        let a_probe = Probe {
+            hold: Some(b_probe.started.clone()),
+            ..Probe::default()
+        };
+        let mut seed = host(&url, &schema, &dir.path().join("s.db"));
         let pack = format!("p737r{round}");
-        apply_pack_memories(&mut a, &PackRef::new(&pack, "team", "1"), &rows("s")).unwrap();
+        apply_pack_memories(&mut seed, &PackRef::new(&pack, "team", "1"), &rows("s")).unwrap();
+        let mut a = host(&url, &schema, &dir.path().join("a.db"))
+            .with_embedder(ProbeEmbedder::boxed(&a_probe));
+        let mut b = host(&url, &schema, &dir.path().join("b.db"))
+            .with_embedder(ProbeEmbedder::boxed(&b_probe));
         std::thread::scope(|s| {
             let (pa, pb) = (pack.clone(), pack.clone());
             let ta =
                 s.spawn(|| apply_pack_memories(&mut a, &PackRef::new(pa, "team", "2"), &rows("a")));
+            // B starts once A is inside its application (A's first embedding).
+            assert!(wait_until(&a_probe.started), "round {round}: A began");
             let tb =
                 s.spawn(|| apply_pack_memories(&mut b, &PackRef::new(pb, "team", "3"), &rows("b")));
             ta.join().unwrap().expect("host A applied");
             tb.join().unwrap().expect("host B applied");
         });
-        let ids: Vec<String> = pack_memories(&a, &pack)
+        let ids: Vec<String> = pack_memories(&seed, &pack)
             .unwrap()
             .into_iter()
             .map(|m| m.id)
             .collect();
-        let one_version = ids.len() == 6
-            && (ids.iter().all(|id| id.starts_with('a'))
-                || ids.iter().all(|id| id.starts_with('b')));
-        assert!(
-            one_version,
-            "round {round}: the pack holds {} rows from more than one version: {ids:?}",
-            ids.len()
+        assert_eq!(
+            ids,
+            ["b0", "b1", "b2", "b3", "b4", "b5"],
+            "round {round}: one version, the last applied"
         );
     }
 }

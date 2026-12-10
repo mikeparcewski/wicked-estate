@@ -307,6 +307,12 @@ impl MemoryEngine {
         if episode.scope.is_memory_layer() || self.is_locked(&episode.symbol())? {
             return Ok(0);
         }
+        // The episode may have been read before this write began (an agent distils between the
+        // two): one erased or retired since, here or on another host of a shared store, yields
+        // nothing, so its content is never written back as facts (#737).
+        if self.hydrate(&[episode.symbol().0])?.is_empty() {
+            return Ok(0);
+        }
         let ex = distilled.unwrap_or_else(|| heuristic_extract(&episode.content));
         let ep_sym = episode.symbol();
 
@@ -480,8 +486,13 @@ impl MemoryEngine {
     ) -> Result<usize> {
         let mut groups: Vec<(Scope, Facets, Vec<Memory>)> = Vec::new();
         let mut kept = 0usize;
+        // The cluster may have been read before this write began: archive the members as they
+        // are now. One erased or retired since is left out (never written back), and one
+        // reinforced since keeps its counts (#737).
+        let ids: Vec<String> = cluster.iter().map(|m| m.symbol().0).collect();
+        let current = self.hydrate(&ids)?;
         // Scratch (Working kind or tier) is never archived, whatever its scope or age.
-        for m in cluster
+        for m in current
             .iter()
             .filter(|m| !is_scratch(m) && scope.is_ancestor_of(&m.scope))
         {
@@ -1746,5 +1757,109 @@ mod tests {
 
     fn eng_get(eng: &MemoryEngine, id: &SymbolId) -> wicked_estate_core::Node {
         eng.node(id).unwrap().unwrap()
+    }
+
+    /// #737: an agent reads an episode, then distils it; an erase or a retirement that lands in
+    /// between (here, or on another host of a shared store) must not have the episode's content
+    /// written back as facts.
+    #[test]
+    fn capture_facts_skips_an_episode_erased_or_retired_after_it_was_read() {
+        let mut eng = MemoryEngine::in_memory().unwrap();
+        let scope = Scope::parse("project:stale");
+        let erased = Memory::new(
+            MemKind::Episode,
+            Tier::Episodic,
+            scope.clone(),
+            "Alice prefers oat milk. She uses Stripe.",
+            1,
+        );
+        let retired = Memory::new(
+            MemKind::Episode,
+            Tier::Episodic,
+            scope.clone(),
+            "Bob prefers tea. He uses Plaid.",
+            1,
+        );
+        eng.capture(&erased).unwrap();
+        eng.capture(&retired).unwrap();
+        let read = eng.recall_episodic_batch(&scope).unwrap();
+        assert_eq!(read.len(), 2, "both episodes read");
+        eng.erase_id(&erased.id).unwrap().expect("erased");
+        eng.retire(&retired.id, 2).unwrap().expect("retired");
+        for episode in &read {
+            assert_eq!(
+                eng.capture_facts(episode, None, 3).unwrap(),
+                0,
+                "no facts from {:?}, which is gone",
+                episode.content
+            );
+        }
+        let left: Vec<String> = eng
+            .all_memories()
+            .unwrap()
+            .into_iter()
+            .map(|m| m.content)
+            .collect();
+        assert!(left.is_empty(), "nothing written back: {left:?}");
+    }
+
+    /// #737: a cluster read before the archive write must be archived as it is now: a member
+    /// erased since is not written back, and a member reinforced since keeps its counts.
+    #[test]
+    fn archive_cluster_archives_members_as_they_are_now() {
+        let mut eng = MemoryEngine::in_memory().unwrap();
+        let scope = Scope::parse("project:stale");
+        let kept = cap(
+            &mut eng,
+            MemKind::Fact,
+            Tier::Semantic,
+            &scope,
+            "the cache warms at boot",
+            1,
+        );
+        let gone = cap(
+            &mut eng,
+            MemKind::Fact,
+            Tier::Semantic,
+            &scope,
+            "the queue drains hourly",
+            1,
+        );
+        let cluster: Vec<Memory> = eng
+            .all_memories()
+            .unwrap()
+            .into_iter()
+            .filter(|m| scope.is_ancestor_of(&m.scope))
+            .collect();
+        assert_eq!(cluster.len(), 2);
+        let gone_id = cluster
+            .iter()
+            .find(|m| m.symbol() == gone)
+            .unwrap()
+            .id
+            .clone();
+        eng.erase_id(&gone_id).unwrap().expect("erased");
+        eng.reinforce(&kept, true, 2).unwrap();
+        eng.reinforce(&kept, true, 2).unwrap();
+        assert_eq!(eng.archive_cluster(&scope, &cluster, None, 3).unwrap(), 1);
+        assert!(
+            eng.node(&gone).unwrap().is_none(),
+            "the erased member stays erased"
+        );
+        let now = Memory::from_node(&eng_get(&eng, &kept)).unwrap();
+        assert_eq!(now.tier, Tier::Archival, "the live member is archived");
+        assert_eq!(now.reinforce_total, 2, "its reinforcements are kept");
+        let summaries: Vec<String> = eng
+            .all_memories()
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.kind == MemKind::Archive)
+            .map(|m| m.content)
+            .collect();
+        assert_eq!(summaries.len(), 1);
+        assert!(
+            !summaries[0].contains("queue drains"),
+            "the summary leaves the erased member out: {summaries:?}"
+        );
     }
 }

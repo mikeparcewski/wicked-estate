@@ -146,21 +146,30 @@ pub fn pack_memories(engine: &MemoryEngine, pack: &str) -> Result<Vec<PackMemory
 /// collisions are refused before any writes. Equal projection, version and layer are a no-op.
 /// Changed rows receive the application time as their capture timestamp.
 /// One serialized memory write (#737): on a shared store, no other host's memory write
-/// interleaves with the application, and its nodes and vectors land together.
+/// interleaves with the application, and its nodes and vectors land together. The removed
+/// memories' cross-store edges are deleted after that write commits, so a write that rolls back
+/// keeps its memories' edges.
 pub fn apply_pack_memories(
     engine: &mut MemoryEngine,
     pack: &PackRef,
     memories: &[PackMemory],
 ) -> Result<PackApplyReport> {
-    engine.serialized(|eng, _| apply_pack_memories_in_write(eng, pack, memories))
+    let (report, removed) =
+        engine.serialized(|eng, _| apply_pack_memories_in_write(eng, pack, memories))?;
+    if let Some(xedge) = &engine.xedge {
+        for id in &removed {
+            xedge.delete_by_src_id("memory", id)?;
+        }
+    }
+    Ok(report)
 }
 
-/// [`apply_pack_memories`] inside the serialized write.
+/// [`apply_pack_memories`] inside the serialized write; also returns the removed memory ids.
 fn apply_pack_memories_in_write(
     engine: &mut MemoryEngine,
     pack: &PackRef,
     memories: &[PackMemory],
-) -> Result<PackApplyReport> {
+) -> Result<(PackApplyReport, Vec<String>)> {
     if pack.id.trim().is_empty()
         || pack.id == "?"
         || pack.id.contains(['/', ':', '\0'])
@@ -256,16 +265,11 @@ fn apply_pack_memories_in_write(
         engine.ext.upsert(&memory)?;
         report.written += 1;
     }
+    let ids: Vec<String> = removed.iter().map(|id| id.0.clone()).collect();
     if !removed.is_empty() {
         engine.store.remove_nodes(&removed)?;
-        let ids: Vec<String> = removed.iter().map(|id| id.0.clone()).collect();
         engine.ext.remove(&ids)?;
-        if let Some(xedge) = &engine.xedge {
-            for id in &ids {
-                xedge.delete_by_src_id("memory", id)?;
-            }
-        }
     }
     report.erased = removed.len();
-    Ok(report)
+    Ok((report, ids))
 }
