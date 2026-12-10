@@ -1109,6 +1109,7 @@ pub fn handle_request_unified_status(
             }
             if read_only && tool == "proposal.submit" {
                 if let Some(path) = &status.memory_store_absent {
+                    let path = wicked_estate_store::display_spec(path);
                     return err_response(
                         &id,
                         -32603,

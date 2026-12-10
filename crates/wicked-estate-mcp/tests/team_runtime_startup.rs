@@ -351,14 +351,21 @@ fn a_credential_never_reaches_any_surface() {
         "{}",
         s.tools_list
     );
-    // A domain store spec that cannot open: its reason rides initialize and tools/list.
-    let s = served(
-        home.path(),
-        &["--db", graph.to_str().unwrap()],
-        &[("WICKED_MEMORY_DB", "mysql://u:t3am-s3cret@h/d")],
-    );
-    let text = all_text(&s);
-    assert!(!text.contains(SECRET), "{text}");
+    // A domain store spec that cannot open: its reason rides initialize and tools/list, and
+    // SQLite's open error (which names the path it tried, `sqlite://` dropped) is scrubbed.
+    for spec in ["mysql://u:t3am-s3cret@h/d", "sqlite://u:t3am-s3cret@h/d"] {
+        let s = served(
+            home.path(),
+            &["--db", graph.to_str().unwrap()],
+            &[("WICKED_MEMORY_DB", spec)],
+        );
+        let text = all_text(&s);
+        assert!(
+            text.contains("memory store unavailable"),
+            "{spec}: the open did not fail, so the check is vacuous: {text}"
+        );
+        assert!(!text.contains(SECRET), "{spec}: {text}");
+    }
 }
 
 #[test]

@@ -222,10 +222,11 @@ impl MemoryEngine {
             && wicked_estate_core::GraphRead::stats(&store)?.node_count > 0
         {
             use std::io::Write as _;
+            let shown = wicked_estate_store::display_spec(path);
             let _ = writeln!(
                 std::io::stderr(),
-                "REDACTION-PENDING: {path} holds text written before redaction; run \
-                 `wicked-estate redact-store --db {path}`"
+                "REDACTION-PENDING: {shown} holds text written before redaction; run \
+                 `wicked-estate redact-store --db {shown}`"
             );
         }
         let eng = Self::build(Box::new(store), MemExt::open(path)?);

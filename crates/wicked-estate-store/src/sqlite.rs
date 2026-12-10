@@ -1043,9 +1043,17 @@ fn st<E: std::fmt::Display>(e: E) -> Error {
 }
 
 /// A failed open: SQLite names the spec it was handed, which can be a misplaced URL carrying a
-/// password, so it is shown as [`crate::display_spec`] shows it (wicked-estate#725).
+/// password, so the message goes through [`crate::scrub_spec`] (wicked-estate#725). The SQLite
+/// error code is kept, so a withheld message still says why the open failed.
 fn open_failed(path: &std::path::Path, e: rusqlite::Error) -> Error {
-    Error::Storage(crate::scrub_spec(&e.to_string(), &path.to_string_lossy()))
+    let raw = e.to_string();
+    let message = crate::scrub_spec(&raw, &path.to_string_lossy());
+    match e {
+        rusqlite::Error::SqliteFailure(f, _) if message != raw => {
+            Error::Storage(format!("{message} (SQLite {:?})", f.code))
+        }
+        _ => Error::Storage(message),
+    }
 }
 
 /// Escape a user-supplied string for use in an FTS5 `MATCH` expression.

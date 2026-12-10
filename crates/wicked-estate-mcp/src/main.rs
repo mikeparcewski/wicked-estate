@@ -190,10 +190,11 @@ fn readonly_graph(read_only: bool, spec: &str) -> ReadonlyGraph {
     match SqliteStore::open_readonly_current(&path) {
         Ok(store) => ReadonlyGraph::Serve(path, store),
         Err(e) => ReadonlyGraph::Refuse(format!(
-            "the graph at '{}' is not served read-only ({e}). If its schema is older, a \
+            "the graph at '{}' is not served read-only ({}). If its schema is older, a \
              writer must re-index or migrate it (its owner does on its next write). Nothing was \
              written",
-            wicked_estate_store::display_spec(&path)
+            wicked_estate_store::display_spec(&path),
+            wicked_estate_store::scrub_spec(&e.to_string(), &path)
         )),
     }
 }
@@ -497,8 +498,9 @@ async fn serve() -> Result<()> {
             ] {
                 ensure_store_dir(path).map_err(|e| {
                     anyhow::anyhow!(
-                        "{store} store directory could not be created ({}): {e}",
-                        wicked_estate_store::display_spec(path)
+                        "{store} store directory could not be created ({}): {}",
+                        wicked_estate_store::display_spec(path),
+                        wicked_estate_store::scrub_spec(&e.to_string(), path)
                     )
                 })?;
             }

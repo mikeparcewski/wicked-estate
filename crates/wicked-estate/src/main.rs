@@ -107,9 +107,11 @@ fn codegraph_config(
     let Some(bundle) = args.str("codegraph") else {
         return Ok(None);
     };
-    if db.contains("://") {
+    // Its state dir is named after the spec, so a spec that is not a plain path (a URL, or one
+    // carrying a credential) would put that text in file names and messages.
+    if wicked_estate_store::display_spec(db) != db {
         anyhow::bail!(
-            "--codegraph needs a graph file (its state lives next to it), not {}",
+            "--codegraph needs a graph file path (its state lives next to it), not {}",
             wicked_estate_store::display_spec(db)
         );
     }
@@ -1873,7 +1875,15 @@ fn main() -> Result<()> {
                 };
                 SqliteStore::leave_in_delete_journal(&path)
                     .map_err(to_any)
-                    .with_context(|| format!("could not leave {path} in DELETE journal mode"))
+                    .map_err(|e| {
+                        anyhow::anyhow!(wicked_estate_store::scrub_spec(&e.to_string(), &path))
+                    })
+                    .with_context(|| {
+                        format!(
+                            "could not leave {} in DELETE journal mode",
+                            wicked_estate_store::display_spec(&path)
+                        )
+                    })
             };
             // (#246) Fail closed on a missing graph — after the arm's own usage checks, before the
             // open that would otherwise create an empty one.
@@ -5397,7 +5407,15 @@ fn parse_supports_args(raw: &[String]) -> Result<SupportsArgs> {
                 values.insert(key, v);
             }
             f if f.starts_with('-') => {
-                return Err(usage(format!("unknown flag {a:?} for `supports {sub}`")));
+                // An inline value is not echoed: `--db=<url>` would print the store URL (#725).
+                let shown = if inline.is_some() {
+                    format!("{f}=…")
+                } else {
+                    f.to_string()
+                };
+                return Err(usage(format!(
+                    "unknown flag {shown:?} for `supports {sub}`"
+                )));
             }
             other => {
                 return Err(usage(format!(

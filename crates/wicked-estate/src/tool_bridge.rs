@@ -669,7 +669,8 @@ pub fn run(cmd: &BridgedCommand, args: &[String], span: SpanEmitter<'_>) -> Resu
     let db = super::resolve_cli_store(inv.db.as_deref())?;
     // A read-only command never creates the graph it reads (see `require_existing_graph`).
     super::require_existing_graph(&db, cmd.name)?;
-    let mut store = wicked_estate_store::open_store_read(&db).map_err(super::to_any)?;
+    let mut store = wicked_estate_store::open_store_read(&db)
+        .map_err(|e| anyhow::anyhow!(wicked_estate_store::scrub_spec(&e.to_string(), &db)))?;
 
     let mut request = inv.request;
     let mut resolve = |given: &str| -> Result<Value> {

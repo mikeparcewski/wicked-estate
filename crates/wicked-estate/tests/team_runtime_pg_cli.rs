@@ -50,6 +50,16 @@ fn a_postgres_store_url_is_never_printed() {
     };
     let secret = password(&url).to_string();
     let host = url.split_once('@').unwrap().1.to_string();
+    // A short password (CI's is `wicked`) also occurs in ordinary output (`wicked-estate`), so
+    // only its URL form `:password@` is checked then; a long one is checked bare.
+    let leak = if secret.len() >= 12 {
+        secret.clone()
+    } else {
+        format!(":{secret}@")
+    };
+    // The same credentials against a port nothing listens on: the connect error is printed.
+    let (userinfo, _) = url.rsplit_once('@').unwrap();
+    let refused = format!("{userinfo}@127.0.0.1:1/estate_test");
     let scratch = tempfile::tempdir().unwrap();
     let dir = scratch.path();
     std::fs::write(
@@ -62,7 +72,7 @@ fn a_postgres_store_url_is_never_printed() {
         ("WICKED_RUNTIME", "team"),
         ("WICKED_STORE_URL", url.as_str()),
     ];
-    let cases: [Case; 6] = [
+    let cases: [Case; 7] = [
         // The URL as an explicit --db, under the local profile.
         (&["index", ".", "--db", &url], &[]),
         (&["stats", "--json", "--db", &url], &[]),
@@ -71,6 +81,8 @@ fn a_postgres_store_url_is_never_printed() {
         (&["index", "."], &team),
         (&["stats"], &team),
         (&["traverse", "caller"], &team),
+        // A store that refuses the connection: the command fails, the error names no URL.
+        (&["stats", "--db", &refused], &[]),
     ];
     for (args, env) in cases {
         let out = run(dir, args, env);
@@ -80,14 +92,16 @@ fn a_postgres_store_url_is_never_printed() {
         );
         let shown = args.iter().take(2).copied().collect::<Vec<_>>();
         // A failure message must not print the password either.
-        assert!(
+        let expect_ok = !args.contains(&refused.as_str());
+        assert_eq!(
             out.status.success(),
-            "{shown:?} failed: {}",
+            expect_ok,
+            "{shown:?}: {}",
             stderr.replace(&secret, "<redacted>")
         );
         for (name, text) in [("stdout", &stdout), ("stderr", &stderr)] {
             assert!(
-                !text.contains(&secret),
+                !text.contains(&leak),
                 "{shown:?}: the store password reached {name}"
             );
             assert!(
@@ -103,4 +117,11 @@ fn a_postgres_store_url_is_never_printed() {
             );
         }
     }
+    // Bus events that could not be delivered land in the dead-letter file: no URL there either.
+    let events = std::fs::read_to_string(dir.join("emit.ndjson")).unwrap_or_default();
+    assert!(
+        !events.contains(&leak),
+        "the store password reached a bus event"
+    );
+    assert!(!events.contains(&host), "the store URL reached a bus event");
 }

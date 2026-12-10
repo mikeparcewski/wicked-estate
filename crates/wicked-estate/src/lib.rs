@@ -880,14 +880,30 @@ fn minted_leaving(store: &dyn GraphStoreMutExt, files: &HashSet<String>) -> Resu
         // as unreadable rather than absent.
         Some(path) if path.starts_with("file:") || Path::new(&path).is_file() => {
             match wicked_estate_overlay::XedgeReader::open_read_only(&path) {
-                Ok(reader) => (Some(reader), format!("xedges read from {path}")),
+                Ok(reader) => (
+                    Some(reader),
+                    format!(
+                        "xedges read from {}",
+                        wicked_estate_store::display_spec(&path)
+                    ),
+                ),
                 Err(e) => (
                     None,
-                    format!("xedge.db at {path} unreadable ({e}), not counted"),
+                    format!(
+                        "xedge.db at {} unreadable ({}), not counted",
+                        wicked_estate_store::display_spec(&path),
+                        wicked_estate_store::scrub_spec(&e.to_string(), &path)
+                    ),
                 ),
             }
         }
-        Some(path) => (None, format!("no xedge.db at {path}")),
+        Some(path) => (
+            None,
+            format!(
+                "no xedge.db at {}",
+                wicked_estate_store::display_spec(&path)
+            ),
+        ),
         None => (None, "no xedge.db".to_string()),
     };
     let mut nodes = Vec::new();
@@ -5871,15 +5887,17 @@ pub fn cross_graph_search(db_paths: &[String], name: &str) -> FedResult {
         match open_read_store(db_path) {
             Err(e) => {
                 errors.push(format!(
-                    "{}: failed to open — {e}",
-                    wicked_estate_store::display_spec(db_path)
+                    "{}: failed to open — {}",
+                    wicked_estate_store::display_spec(db_path),
+                    wicked_estate_store::scrub_spec(&e.to_string(), db_path)
                 ));
             }
             Ok(store) => match search(store.as_ref(), name) {
                 Err(e) => {
                     errors.push(format!(
-                        "{}: search error — {e}",
-                        wicked_estate_store::display_spec(db_path)
+                        "{}: search error — {}",
+                        wicked_estate_store::display_spec(db_path),
+                        wicked_estate_store::scrub_spec(&e.to_string(), db_path)
                     ));
                 }
                 Ok(nodes) => {
@@ -5951,15 +5969,17 @@ pub fn cross_graph_blast_radius(
         match open_read_store(db_path) {
             Err(e) => {
                 errors.push(format!(
-                    "{}: failed to open — {e}",
-                    wicked_estate_store::display_spec(db_path)
+                    "{}: failed to open — {}",
+                    wicked_estate_store::display_spec(db_path),
+                    wicked_estate_store::scrub_spec(&e.to_string(), db_path)
                 ));
             }
             Ok(store) => match blast_radius_by_name(store.as_ref(), name, depth) {
                 Err(e) => {
                     errors.push(format!(
-                        "{}: blast-radius error — {e}",
-                        wicked_estate_store::display_spec(db_path)
+                        "{}: blast-radius error — {}",
+                        wicked_estate_store::display_spec(db_path),
+                        wicked_estate_store::scrub_spec(&e.to_string(), db_path)
                     ));
                 }
                 Ok(br) => {

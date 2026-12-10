@@ -21,8 +21,13 @@ pub struct WriterLock {
 /// Take the writer lock for the store file `db_path`, waiting up to `wait`. `command` names the
 /// refused command in the `WRITER-BUSY` error.
 pub fn acquire(db_path: &str, command: &str, wait: Duration) -> Result<WriterLock> {
-    let conn = Connection::open(lock_path(db_path))
-        .map_err(|e| Error::Storage(format!("writer lock: {e}")))?;
+    // The lock file is named after the store, so SQLite's open error can repeat the spec.
+    let conn = Connection::open(lock_path(db_path)).map_err(|e| {
+        Error::Storage(format!(
+            "writer lock: {}",
+            crate::scrub_spec(&e.to_string(), db_path)
+        ))
+    })?;
     conn.busy_timeout(wait)
         .map_err(|e| Error::Storage(format!("writer lock: {e}")))?;
     match conn.execute_batch("BEGIN EXCLUSIVE") {
@@ -37,7 +42,10 @@ pub fn acquire(db_path: &str, command: &str, wait: Duration) -> Result<WriterLoc
                 wait.as_secs()
             )))
         }
-        Err(e) => Err(Error::Storage(format!("writer lock: {e}"))),
+        Err(e) => Err(Error::Storage(format!(
+            "writer lock: {}",
+            crate::scrub_spec(&e.to_string(), db_path)
+        ))),
     }
 }
 

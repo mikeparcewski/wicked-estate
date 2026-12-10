@@ -1548,12 +1548,48 @@ fn is_scheme_name(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
+/// Keys whose value is a credential in a libpq `key=value` string or a URI query.
+const CREDENTIAL_KEYS: &[&str] = &["password=", "passwd=", "pwd=", "key=", "secret=", "token="];
+
+/// The parts of `spec` that may be a credential: the password of every `user:password@`
+/// userinfo in it (after a scheme's `//` or not), and the value of every [`CREDENTIAL_KEYS`] key.
+fn credential_parts(spec: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    for (at, _) in spec.match_indices('@') {
+        let start = spec[..at]
+            .rfind(['/', '\\', ' ', ';', ','])
+            .map_or(0, |i| i + 1);
+        let userinfo = &spec[start..at];
+        // `file:u:pw@h` has two colons: keep both readings of where the password starts.
+        if let (Some(first), Some(last)) = (userinfo.find(':'), userinfo.rfind(':')) {
+            parts.push(&userinfo[first + 1..]);
+            parts.push(&userinfo[last + 1..]);
+        }
+    }
+    // ASCII lowercasing keeps byte offsets, so an offset in `lower` is one in `spec`.
+    let lower = spec.to_ascii_lowercase();
+    for key in CREDENTIAL_KEYS {
+        for (at, _) in lower.match_indices(key) {
+            let value = &spec[at + key.len()..];
+            let end = value
+                .find([' ', '&', ';', '\'', '"'])
+                .unwrap_or(value.len());
+            parts.push(&value[..end]);
+        }
+    }
+    parts.retain(|p| !p.is_empty());
+    parts
+}
+
 /// How a store spec is shown in any output: stdout, stderr, an error, a bus event or an MCP
-/// response (wicked-estate#725). A plain path is shown as it is. A `scheme://` URL is shown by its
-/// scheme only (`postgres://…`), because a URL can carry a user and password. Anything else that
-/// could hold a credential (a `scheme:` URI, a libpq `key=value` string, `user@host`, a `?query`)
-/// is not shown at all.
+/// response (wicked-estate#725). A plain path is shown as it is, `@` or `=` in it included, and so
+/// is a `sqlite://<path>` spec (a path in URL dress). Any other `scheme://` URL is shown by its
+/// scheme only (`postgres://…`), because a URL can carry a user and password. A `scheme:` URI, or
+/// anything carrying a `user:password@` userinfo or a `password=` style key, is not shown at all.
 pub fn display_spec(spec: &str) -> String {
+    if spec.starts_with("sqlite://") && credential_parts(spec).is_empty() {
+        return spec.to_string();
+    }
     if let Some((scheme, _)) = spec.split_once("://") {
         return if is_scheme_name(scheme) {
             format!("{scheme}://…")
@@ -1564,21 +1600,40 @@ pub fn display_spec(spec: &str) -> String {
     let scheme_prefixed = spec
         .split_once(':')
         .is_some_and(|(head, _)| is_scheme_name(head));
-    if scheme_prefixed || spec.contains(['@', '?', '=']) {
+    if scheme_prefixed || !credential_parts(spec).is_empty() {
         HIDDEN_SPEC.to_string()
     } else {
         spec.to_string()
     }
 }
 
-/// `message` with every occurrence of `spec` shown as [`display_spec`] shows it: for an error a
-/// library built around the raw spec (SQLite's "unable to open database file: <path>").
+/// What [`scrub_spec`] returns for an error that still repeats part of a hidden spec.
+const WITHHELD_DETAIL: &str =
+    "<error detail not shown: it repeats part of a store spec that may carry credentials>";
+
+/// `message` safe to print for a spec [`display_spec`] would not show whole: for an error a
+/// library built around the spec it was handed. Every exact copy of `spec` is shown as
+/// `display_spec` shows it. A library can also print an altered spelling (SQLite drops
+/// `sqlite://`, collapses `//`, names a parent directory or a sibling file), so if the message
+/// still holds the spec's credential parts, or the text after its scheme, none of it is shown.
 pub fn scrub_spec(message: &str, spec: &str) -> String {
     let shown = display_spec(spec);
     if spec.is_empty() || shown == spec {
-        message.to_string()
+        return message.to_string();
+    }
+    let scrubbed = message.replace(spec, &shown);
+    let after_scheme = spec
+        .split_once("://")
+        .or_else(|| spec.split_once(':'))
+        .map(|(_, rest)| rest.trim_start_matches('/'));
+    let leaks = credential_parts(spec)
+        .into_iter()
+        .chain(after_scheme.filter(|rest| !rest.is_empty()))
+        .any(|part| scrubbed.contains(part));
+    if leaks {
+        WITHHELD_DETAIL.to_string()
     } else {
-        message.replace(spec, &shown)
+        scrubbed
     }
 }
 
@@ -2080,8 +2135,10 @@ pub fn open_store_read(spec: &str) -> wicked_estate_core::Result<Box<dyn GraphSt
                 Err(write_error) => {
                     SqliteStore::open_readonly_current(&path).map_err(|read_error| {
                         Error::Storage(format!(
-                            "could not open {path} read-write: {write_error}; \
-                             read-only: {read_error}"
+                            "could not open {} read-write: {}; read-only: {}",
+                            display_spec(&path),
+                            scrub_spec(&write_error.to_string(), &path),
+                            scrub_spec(&read_error.to_string(), &path)
                         ))
                     })?
                 }
@@ -3066,16 +3123,86 @@ mod runtime_profile_tests {
             "postgres://…"
         );
         assert_eq!(display_spec("postgresql://u@h/d"), "postgresql://…");
-        assert_eq!(display_spec("sqlite:///tmp/x.db"), "sqlite://…");
+        // `sqlite://<path>` is a path; it is hidden only when it carries a credential.
+        assert_eq!(display_spec("sqlite:///tmp/x.db"), "sqlite:///tmp/x.db");
+        assert_eq!(display_spec("sqlite://typo.db"), "sqlite://typo.db");
+        assert_eq!(display_spec("sqlite://u:s3cr3t-pw@h/d.db"), "sqlite://…");
         for hidden in [
             "host=h user=u password=s3cr3t-pw", // ggignore: made-up test value
+            "host=h user=u PASSWORD=s3cr3t-pw", // ggignore: made-up test value
             "u:s3cr3t-pw@h/d",
             "file:x.db?key=s3cr3t-pw",
             "u:s3cr3t-pw@h://d",
+            "graph.db?mode=ro&key=s3cr3t-pw",
         ] {
             let shown = display_spec(hidden);
             assert!(!shown.contains("s3cr3t-pw"), "{hidden} shown as {shown}");
         }
+        // A path with `@` or `=` but no credential is shown (agy r2: a home dir like
+        // `/home/me@corp` must not hide every store path from the bus and the errors).
+        for path in [
+            "/home/me@corp/.wicked-estate/graph.db",
+            r"C:\Users\me@corp\graph.db",
+            "/srv/a=b/graph.db",
+            "graph.db?mode=ro",
+        ] {
+            assert_eq!(display_spec(path), path);
+        }
+    }
+
+    #[test]
+    fn scrub_spec_hides_altered_spellings_of_a_credential_bearing_spec() {
+        use super::scrub_spec;
+        // ggignore: made-up test values throughout; none may survive a scrub.
+        let cases = [
+            // The exact spec.
+            (
+                "postgres://u:s3cr3t-pw@h/d",
+                "error connecting to postgres://u:s3cr3t-pw@h/d",
+            ),
+            // SQLite drops `sqlite://` and names the rest.
+            (
+                "sqlite://u:s3cr3t-pw@h/d.db",
+                "unable to open database file: u:s3cr3t-pw@h/d.db",
+            ),
+            // `//` collapsed, `file:` stripped, a parent directory, a sibling file.
+            (
+                "mysql://u:s3cr3t-pw@h/d",
+                "cannot open mysql:/u:s3cr3t-pw@h/d",
+            ),
+            ("file://u:s3cr3t-pw@h/d", "unable to open u:s3cr3t-pw@h"),
+            ("file:u:s3cr3t-pw@h/d", "no such dir: u:s3cr3t-pw@h"),
+            (
+                "mysql://u:s3cr3t-pw@h/d",
+                "cannot create mysql://u:s3cr3t-pw@h",
+            ),
+            (
+                "graph.db?key=s3cr3t-pw",
+                "cannot open graph.db?key=s3cr3t-pw.writer.lock",
+            ),
+            ("graph.db?key=s3cr3t-pw", "bad key s3cr3t-pw"),
+        ];
+        for (spec, message) in cases {
+            let scrubbed = scrub_spec(message, spec);
+            assert!(!scrubbed.contains("s3cr3t-pw"), "{spec}: {scrubbed}");
+        }
+        // A plain path is left alone, and a message that names none of a hidden spec's parts
+        // keeps its detail.
+        assert_eq!(
+            scrub_spec("unable to open database file: /x/graph.db", "/x/graph.db"),
+            "unable to open database file: /x/graph.db"
+        );
+        assert_eq!(
+            scrub_spec("connection refused", "postgres://u:s3cr3t-pw@h/d"),
+            "connection refused"
+        );
+        assert_eq!(
+            scrub_spec(
+                "bad spec postgres://u:s3cr3t-pw@h/d",
+                "postgres://u:s3cr3t-pw@h/d"
+            ),
+            "bad spec postgres://…"
+        );
     }
 }
 

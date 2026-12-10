@@ -208,6 +208,24 @@ fn a_credential_bearing_spec_or_profile_value_is_never_printed() {
             &["stats", "--db", "surrealdb://u:t3am-s3cret@h/d"],
             &[("WICKED_RUNTIME", "team"), ("WICKED_STORE_URL", TEAM_URL)],
         ),
+        // SQLite drops `sqlite://` and names the rest in its open error.
+        (&["stats", "--db", "sqlite://u:t3am-s3cret@h/d"], &[]),
+        (&["index", ".", "--db", "file://u:t3am-s3cret@h/d"], &[]),
+        // A flag value echoed back in a usage error.
+        (
+            &["supports", "owners", "--db=mysql://u:t3am-s3cret@h/d"],
+            &[],
+        ),
+        (
+            &[
+                "cross-graph",
+                "x",
+                "--dbs",
+                "graph.db,,mysql://u:t3am-s3cret@h/d",
+            ],
+            &[],
+        ),
+        (&["stats", "-x=mysql://u:t3am-s3cret@h/d"], &[]),
     ];
     for &(args, env) in cases {
         let out = run(scratch.path(), args, env);
@@ -226,5 +244,13 @@ fn a_credential_bearing_spec_or_profile_value_is_never_printed() {
                 args[0]
             );
         }
+    }
+    // Bus events that could not be delivered land in the dead-letter file: no spec there either.
+    if let Ok(events) = std::fs::read_to_string(scratch.path().join("emit.ndjson")) {
+        assert!(!events.contains(secret), "a credential reached a bus event");
+        assert!(
+            !events.contains("pg.invalid"),
+            "a store URL reached a bus event"
+        );
     }
 }

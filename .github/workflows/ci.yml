@@ -324,8 +324,12 @@ jobs:
       # index/stats/traverse against the live server.
       - name: cargo test wicked-estate --features postgres --test team_runtime_pg_cli (no store URL in output, #725)
         env:
-          TEST_POSTGRES_URL: postgres://wicked:wicked@localhost:5432/estate_test
-        run: cargo test -p wicked-estate --features postgres --test team_runtime_pg_cli
+          TEST_POSTGRES_URL: postgres://wicked:wicked@localhost:5432/estate_team_cli
+        # A database of its own: the conformance run above leaves its rows in estate_test, and
+        # `index` refuses a store holding text written before redaction (#405).
+        run: |
+          docker exec ${{ job.services.postgres.id }} createdb -U wicked estate_team_cli
+          cargo test -p wicked-estate --features postgres --test team_runtime_pg_cli
 
   # ── SurrealStore is behind `--features surrealdb`, so — exactly like Postgres above —
   #    NOTHING in the default `gate` compiles it. It rotted the same way, only worse,
