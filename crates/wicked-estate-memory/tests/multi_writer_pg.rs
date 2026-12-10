@@ -18,6 +18,7 @@ use wicked_estate_memory::MemoryEngine;
 use wicked_estate_memory_core::{
     ApproveOutcome, Facets, MemKind, Memory, ProposalState, Scope, Tier,
 };
+use wicked_estate_retrieve::{Embedder, HashEmbedder};
 use wicked_estate_store::{DomainStore, PgSchema, PgStoreKind, PostgresStore};
 
 /// Racing writers. The process pool holds 8 connections; each writer uses one at a time.
@@ -103,24 +104,50 @@ impl Pg {
         n: usize,
         work: impl Fn(usize, &mut MemoryEngine, &Gate) -> T + Sync,
     ) -> Vec<T> {
-        let gate = Gate {
-            ready: AtomicUsize::new(0),
-            stop: AtomicBool::new(false),
-        };
-        std::thread::scope(|s| {
-            let handles: Vec<_> = (0..n)
-                .map(|i| {
-                    let (gate, work) = (&gate, &work);
-                    s.spawn(move || {
-                        let _stop = StopOnPanic(gate);
-                        let mut e = self.engine(&format!("w{i}"));
-                        gate.wait_for(n);
-                        work(i, &mut e, gate)
-                    })
+        race(n, |i| self.engine(&format!("w{i}")), work)
+    }
+}
+
+/// Run `work` on `n` writers released together; each builds its engine with `setup` first.
+fn race<T: Send>(
+    n: usize,
+    setup: impl Fn(usize) -> MemoryEngine + Sync,
+    work: impl Fn(usize, &mut MemoryEngine, &Gate) -> T + Sync,
+) -> Vec<T> {
+    let gate = Gate {
+        ready: AtomicUsize::new(0),
+        stop: AtomicBool::new(false),
+    };
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..n)
+            .map(|i| {
+                let (gate, setup, work) = (&gate, &setup, &work);
+                s.spawn(move || {
+                    let _stop = StopOnPanic(gate);
+                    let mut e = setup(i);
+                    gate.wait_for(n);
+                    work(i, &mut e, gate)
                 })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    })
+}
+
+/// The default 256-d hash embedder, slowed down: it widens the gap between a capture's node
+/// write and its vector write, the gap an unserialized erase can fall into.
+struct SlowEmbedder(HashEmbedder);
+
+impl Embedder for SlowEmbedder {
+    fn id(&self) -> &str {
+        self.0.id()
+    }
+    fn embed(&self, text: &str) -> Vec<f32> {
+        std::thread::sleep(Duration::from_millis(20));
+        self.0.embed(text)
+    }
+    fn dim(&self) -> usize {
+        self.0.dim()
     }
 }
 
@@ -305,9 +332,10 @@ fn an_erased_memory_is_never_written_back() {
     }
 }
 
-/// Writers capture memories into one scope while another erases that scope: every capture that
-/// started after the erase is kept (no lost record), and no vector outlives its node (no orphan
-/// embedding: a capture's node and vector land together, so the erase removes both or neither).
+/// Writers capture memories into one scope while another erases that scope over and over: every
+/// capture that started after the last erase is kept (no lost record), and no vector outlives its
+/// node (no orphan embedding: a capture's node and vector land together, so an erase removes both
+/// or neither).
 #[test]
 fn a_capture_racing_an_erase_leaves_no_orphan_vector() {
     let Some(pg) = pg("a_capture_racing_an_erase_leaves_no_orphan_vector") else {
@@ -318,28 +346,43 @@ fn a_capture_racing_an_erase_leaves_no_orphan_vector() {
     for round in 0..ROUNDS {
         let scope = format!("project:mwe{round}");
         let erased = AtomicBool::new(false);
-        let kept = pg.race(WRITERS, |i, e, gate| {
-            let mut kept = Vec::new();
-            if i == 0 {
-                std::thread::sleep(std::time::Duration::from_millis(10 + round as u64 * 5));
-                e.erase(&scope).unwrap();
-                erased.store(true, Ordering::SeqCst);
-            } else {
-                let mut after = 0;
-                let mut n = 0;
-                while after < 3 && !gate.stopped() {
-                    let late = erased.load(Ordering::SeqCst);
-                    let m = memory(&scope, &format!("writer {i} note {n} ({round})"));
-                    e.capture(&m).unwrap();
-                    if late {
-                        after += 1;
-                        kept.push(m.symbol());
-                    }
-                    n += 1;
+        let kept = race(
+            WRITERS,
+            |i| {
+                let e = pg.engine(&format!("w{i}"));
+                if i == 0 {
+                    e
+                } else {
+                    e.with_embedder(Box::new(SlowEmbedder(HashEmbedder::new(256))))
                 }
-            }
-            kept
-        });
+            },
+            |i, e, gate| {
+                let mut kept = Vec::new();
+                if i == 0 {
+                    // Erase the scope again and again while the captures land: each erase is a
+                    // chance to fall between a capture's node and its vector.
+                    for _ in 0..20 {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        e.erase(&scope).unwrap();
+                    }
+                    erased.store(true, Ordering::SeqCst);
+                } else {
+                    let mut after = 0;
+                    let mut n = 0;
+                    while after < 3 && !gate.stopped() {
+                        let late = erased.load(Ordering::SeqCst);
+                        let m = memory(&scope, &format!("writer {i} note {n} ({round})"));
+                        e.capture(&m).unwrap();
+                        if late {
+                            after += 1;
+                            kept.push(m.symbol());
+                        }
+                        n += 1;
+                    }
+                }
+                kept
+            },
+        );
         captured_after.extend(kept.into_iter().flatten());
     }
     for sym in &captured_after {
