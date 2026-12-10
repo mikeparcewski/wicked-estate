@@ -446,4 +446,23 @@ mod tests {
             "cross-ON recalls every gold doc from its code seed"
         );
     }
+
+    /// The `DomainStore` methods the overlay cannot honour refuse; `meta_get` reads the home.
+    #[test]
+    fn domain_store_methods_read_home_meta_and_refuse_the_rest() {
+        use wicked_estate_store::GraphStoreMutExt;
+        let mut home = EstateMemStore::new();
+        home.meta_set_key("probe", "7");
+        let mut store: Box<dyn DomainStore> = Box::new(OverlayMemStore::new(
+            home,
+            "estate",
+            Arc::new(HashMap::new()),
+            XedgeStore::in_memory().unwrap(),
+            vec![],
+        ));
+        assert_eq!(store.meta_get("probe").unwrap().as_deref(), Some("7"));
+        assert_eq!(store.meta_get("absent").unwrap(), None);
+        assert!(store.rollback_batch().is_err());
+        assert!(store.data_version().is_err());
+    }
 }

@@ -5,11 +5,17 @@
 //! The Postgres run shares its database with other runs and never drops tables: every scope and
 //! word it writes is unique to the run, and it erases what it wrote.
 
-use wicked_estate_knowledge::{ForgetTarget, KClass, KNode, KnowledgeEngine};
+use wicked_estate_knowledge::{
+    ForgetTarget, KClass, KNode, KnowledgeEngine, NeighborsQuery, Visible, XedgeStore,
+};
 use wicked_estate_store::{DomainStore, SqliteStore};
 
-fn round_trip(store: Box<dyn DomainStore>, spec: &str, tag: &str) {
-    let mut e = KnowledgeEngine::with_backend(store, spec).expect("engine on the backend");
+/// `neighbors_ok`: whether the typed-neighbourhood walk can answer on this backend. It needs
+/// `data_version`, which Postgres refuses until scope item C4.
+fn round_trip(store: Box<dyn DomainStore>, spec: &str, tag: &str, neighbors_ok: bool) {
+    let mut e = KnowledgeEngine::with_backend(store, spec)
+        .expect("engine on the backend")
+        .with_xedge_store(std::sync::Arc::new(XedgeStore::in_memory().unwrap()));
     let scope = format!("project:{tag}");
     let word = format!("zq{tag}");
 
@@ -48,6 +54,23 @@ fn round_trip(store: Box<dyn DomainStore>, spec: &str, tag: &str) {
     let out = e.out_edges(&note_sym).expect("out edges");
     assert!(out.iter().any(|x| x.target == doc), "the typed edge landed");
 
+    let q = NeighborsQuery {
+        store: "knowledge".into(),
+        id: note_sym.0.clone(),
+        rels: vec![],
+        depth: 1,
+        visible: Visible::none(),
+    };
+    let walk = e.neighbors(&q, &SqliteStore::in_memory().unwrap());
+    if neighbors_ok {
+        walk.expect("the walk answers on this backend");
+    } else {
+        let err = walk
+            .expect_err("the walk refuses without data_version")
+            .to_string();
+        assert!(err.contains("data_version"), "names the gap: {err}");
+    }
+
     let report = e
         .forget(&ForgetTarget::ScopePrefix(scope.clone()))
         .expect("forget the run's scope");
@@ -62,7 +85,7 @@ fn sqlite_backend_round_trips() {
     let path = dir.path().join("k.db");
     let spec = path.to_str().unwrap();
     let store: Box<dyn DomainStore> = Box::new(SqliteStore::open(spec).unwrap());
-    round_trip(store, spec, "sqlite");
+    round_trip(store, spec, "sqlite", true);
 }
 
 #[cfg(feature = "postgres")]
@@ -81,5 +104,5 @@ fn postgres_backend_round_trips() {
     );
     let store: Box<dyn DomainStore> =
         Box::new(wicked_estate_store::PostgresStore::open(&url).expect("open postgres"));
-    round_trip(store, &url, &tag);
+    round_trip(store, &url, &tag, false);
 }

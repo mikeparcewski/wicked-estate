@@ -10,9 +10,11 @@ use crate::{SqliteStore, WalCheckpointStats};
 
 /// What the memory and knowledge engines require of a storage backend.
 pub trait DomainStore: GraphStore {
-    /// Store or replace the embedding vector for a symbol.
+    /// Store or replace the embedding vector for a symbol. A backend whose `capabilities()`
+    /// report `vector_search: false` stores nothing and returns `Ok`.
     fn set_embedding(&mut self, symbol: &SymbolId, vec: &[f32]) -> Result<()>;
-    /// The `k` nearest symbols to `query_vec` by cosine similarity.
+    /// The `k` nearest symbols to `query_vec` by cosine similarity. Empty on a backend whose
+    /// `capabilities()` report `vector_search: false`.
     fn nearest(&self, query_vec: &[f32], k: usize) -> Result<Vec<(SymbolId, f32)>>;
     /// Hard-delete nodes (with their FTS/vector rows and incident edges); returns rows removed.
     fn remove_nodes(&mut self, ids: &[SymbolId]) -> Result<usize>;

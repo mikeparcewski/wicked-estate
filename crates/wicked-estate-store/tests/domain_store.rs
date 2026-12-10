@@ -99,6 +99,10 @@ fn sqlite_checkpoint_truncate_through_the_trait_object() {
     store.upsert_nodes(&[node("walled")]).unwrap();
     let stats = store.checkpoint_truncate().unwrap();
     assert!(!stats.busy, "an uncontended checkpoint completes");
+    assert!(
+        stats.log_frames >= 0 && stats.checkpointed_frames >= 0,
+        "a real WAL checkpoint, not the no-WAL default: {stats:?}"
+    );
     assert!(store.get_node(&sym("walled")).unwrap().is_some());
 }
 
