@@ -61,6 +61,12 @@ fn provision_installs_pg_trgm_and_stats_reports_the_mode() {
     .unwrap();
     ok(&run(dir, &["index", ".", "--db", &url]), "index");
 
+    let password = url
+        .split_once("://")
+        .and_then(|(_, r)| r.split_once('@'))
+        .and_then(|(u, _)| u.split_once(':'))
+        .map(|(_, p)| format!(":{p}@"))
+        .expect("a URL with a password");
     let (text, mode) = stats_mode(dir, &url);
     assert!(text.contains("search mode: tsvector\n"), "{text}");
     assert_eq!(mode, "tsvector");
@@ -78,6 +84,7 @@ fn provision_installs_pg_trgm_and_stats_reports_the_mode() {
         ],
     );
     assert!(!out.status.success());
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(&password));
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("supported: pg_trgm"),
         "{}",
@@ -116,12 +123,6 @@ fn provision_installs_pg_trgm_and_stats_reports_the_mode() {
     let doc: serde_json::Value = serde_json::from_str(&out).expect("provision --json");
     assert_eq!(doc["provisioned"][0]["extension"], "pg_trgm");
     assert_eq!(doc["provisioned"][0]["already_installed"], false);
-    let password = url
-        .split_once("://")
-        .and_then(|(_, r)| r.split_once('@'))
-        .and_then(|(u, _)| u.split_once(':'))
-        .map(|(_, p)| format!(":{p}@"))
-        .expect("a URL with a password");
     assert!(!out.contains(&password), "the store URL reached stdout");
 
     let again = ok(

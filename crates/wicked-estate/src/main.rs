@@ -4437,6 +4437,10 @@ fn main() -> Result<()> {
             // extension in the team database; every estate process that opens the store after
             // that detects it and reports `tsvector+pg_trgm` (`stats`), processes already
             // running keep their mode. The baseline needs no extension.
+            let action = args.operand(0).unwrap_or_default();
+            if action != "provision" {
+                anyhow::bail!("unknown team action {action:?}");
+            }
             let extensions = args.list("extensions").unwrap_or_default();
             if !matches!(
                 wicked_estate_store::StoreBackend::parse(&db),
@@ -4462,11 +4466,18 @@ fn main() -> Result<()> {
                         row["schema"].as_str().unwrap_or_default(),
                     );
                 }
-                println!(
-                    "estate processes that open this store from now on run search mode \
-                     tsvector+pg_trgm (see `wicked-estate stats`); running ones keep their mode \
-                     until restarted"
-                );
+                let trgm = done
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|row| row["extension"] == "pg_trgm");
+                if trgm {
+                    println!(
+                        "estate processes that open this store from now on run search mode \
+                         tsvector+pg_trgm (see `wicked-estate stats`); running ones keep their \
+                         mode until restarted"
+                    );
+                }
             }
         }
         "plugins" => {

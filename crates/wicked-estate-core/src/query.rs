@@ -10,7 +10,8 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, Default)]
 pub struct SymbolQuery {
     /// Free-text query: a ranked phrase match over name/signature/doc in stores that support it
-    /// (SQLite: FTS5 BM25; Postgres: `tsvector` with `ts_rank_cd`, not BM25).
+    /// (SQLite: FTS5 BM25; Postgres: `tsvector` with `ts_rank_cd`, not BM25). A Postgres store
+    /// with pg_trgm installed appends fuzzy name matches after the phrase matches.
     pub text: Option<String>,
     /// Exact simple-name match.
     pub exact_name: Option<String>,

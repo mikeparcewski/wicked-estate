@@ -78,7 +78,7 @@ pub trait Resolver: Send + Sync {
 pub struct StoreCapabilities {
     /// Ranked full-text search runs inside the store (SQLite: FTS5 BM25; Postgres: `tsvector`
     /// ranked by `ts_rank_cd`, which is not BM25 — `conformance::text_search_suite` pins the
-    /// orders they share).
+    /// orders they share; with pg_trgm installed Postgres appends fuzzy name matches after them).
     pub full_text_search: bool,
     /// Vector / ANN search runs inside the store.
     pub vector_search: bool,

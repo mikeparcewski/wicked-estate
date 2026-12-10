@@ -51,6 +51,8 @@ struct Scratch {
     app: String,
     db: String,
     role: String,
+    /// The app role's password, for leak checks.
+    password: String,
 }
 
 impl Scratch {
@@ -90,6 +92,7 @@ impl Scratch {
             app,
             db,
             role,
+            password,
         })
     }
 
@@ -256,6 +259,93 @@ fn kinds_and_limit_apply_before_the_cut() {
         ..Default::default()
     };
     assert_eq!(ids(&store, q), vec!["x1::c00", "x1::c01", "x1::c02"]);
+
+    // `language` and `scope_prefix` cut before the limit too; a scope prefix ends at a segment
+    // boundary (`org:acme` is not `org:acme2`), as `Scope::path_in_prefix`.
+    let mut scoped = Vec::new();
+    for (id, scope, lang) in [
+        ("x1::s1", "org:acme", "rust"),
+        ("x1::s2", "org:acme/unit:pay", "rust"),
+        ("x1::s3", "org:acme2", "rust"),
+        ("x1::s4", "org:acme/unit:pay", "python"),
+    ] {
+        let mut n = node(id, NodeKind::Function, "gadget", "src/g.rs", None);
+        n.scope = wicked_estate_core::Scope::parse(scope);
+        n.language = Language::new(lang);
+        scoped.push(n);
+    }
+    store.upsert_nodes(&scoped).expect("upsert scoped");
+    let q = |prefix: &str, lang: Option<&str>, limit: Option<usize>| SymbolQuery {
+        text: Some("gadget".into()),
+        scope_prefix: Some(prefix.into()),
+        language: lang.map(Language::new),
+        limit,
+        ..Default::default()
+    };
+    assert_eq!(
+        ids(&store, q("org:acme", None, None)),
+        vec!["x1::s1", "x1::s2", "x1::s4"]
+    );
+    assert_eq!(
+        ids(&store, q("org:acme/unit:pay", Some("python"), Some(1))),
+        vec!["x1::s4"]
+    );
+    assert_eq!(ids(&store, q("org:acme2", None, Some(5))), vec!["x1::s3"]);
+    assert!(ids(&store, q("org:acme/", None, None)).is_empty());
+    assert!(ids(&store, q("org:acm", None, None)).is_empty());
+}
+
+/// No node payload can fail a write through the generated column: a field past the cap, a
+/// multi-byte doc far past the 1 MB tsvector limit, and a NUL (stored JSON `\u0000`, which
+/// jsonb refuses) in a searched field and in one that is not. A phrase at the end of a long
+/// signature's neighbour keeps its positions (tsvector has 16383).
+#[test]
+fn no_payload_fails_a_write_and_long_fields_keep_phrases() {
+    let Some(s) = Scratch::new("big") else {
+        return;
+    };
+    let mut store = PostgresStore::open(&s.app).expect("open");
+    let mut long_sig = node(
+        "x1::long_sig",
+        NodeKind::Function,
+        "n",
+        "src/a.rs",
+        Some("parse config"),
+    );
+    long_sig.signature = Some("x ".repeat(16382) + "y");
+    let huge_doc: String = (0..120_000).map(|i| format!("wörd{i} ")).collect();
+    let huge = node(
+        "x1::huge",
+        NodeKind::Function,
+        "huge",
+        "src/a.rs",
+        Some(&huge_doc),
+    );
+    // A raw NUL in a bound column (name, file) is refused by Postgres text before and after this
+    // change; in the JSON-only fields it arrives as the escape `\u0000`.
+    let mut nul = node(
+        "x1::nul",
+        NodeKind::Function,
+        "nul",
+        "src/a.rs",
+        Some("alpha \0 beta"),
+    );
+    nul.metadata
+        .insert("note".into(), serde_json::json!("x\0y"));
+    store
+        .upsert_nodes(&[long_sig, huge, nul])
+        .expect("every payload writes");
+    assert_eq!(ids(&store, text("parse config")), vec!["x1::long_sig"]);
+    assert_eq!(ids(&store, text("wörd0")), vec!["x1::huge"]);
+    assert_eq!(ids(&store, text("alpha")), vec!["x1::nul"]);
+    assert_eq!(
+        store
+            .get_node(&SymbolId("x1::nul".into()))
+            .expect("get")
+            .and_then(|n| n.doc),
+        Some("alpha \0 beta".to_string()),
+        "the stored node is unchanged"
+    );
 }
 
 /// D-5 baseline: no extension installed, so the store runs `tsvector` and says so.
@@ -299,7 +389,10 @@ fn provision_installs_pg_trgm_and_only_a_new_open_uses_it() {
     let err = provision_extensions(&s.app, &["pg_trgm"]).expect_err("app role must be refused");
     let msg = err.to_string();
     assert!(msg.contains("superuser or the database owner"), "{msg}");
-    assert!(!msg.contains(&s.app), "the URL must not reach the message");
+    assert!(
+        !msg.contains(&s.password),
+        "the password must not reach the message"
+    );
     assert!(
         provision_extensions(&s.admin, &["pgvector"]).is_err(),
         "only listed extensions"
@@ -350,35 +443,108 @@ fn provision_installs_pg_trgm_and_only_a_new_open_uses_it() {
     // A substring of a name is found by the leg (the baseline matches whole tokens only).
     assert!(ids(&before, text("ettl")).is_empty());
     assert_eq!(ids(&after, text("ettl")), vec!["x1::a_payment"]);
-    // Still never the stored JSON.
+    // Still never the stored JSON, and an empty query is not a `%%` match-all.
     assert!(ids(&after, text("payments")).is_empty());
+    assert!(ids(&after, text("")).is_empty());
+
+    // Order: every phrase match first (by rank), then the fuzzy-only rows by similarity alone,
+    // whatever their symbols. `x1::0_settler` sorts first by symbol but is only fuzzy. For
+    // `load config`, `x1::1_cross` holds the phrase across name and signature (a rank score,
+    // not a match) and must not jump the more similar `x1::2_close`.
+    let settler = node(
+        "x1::0_settler",
+        NodeKind::Function,
+        "settler",
+        "src/a.rs",
+        None,
+    );
+    let mut cross = node(
+        "x1::1_cross",
+        NodeKind::Function,
+        "configure_load",
+        "src/a.rs",
+        None,
+    );
+    cross.signature = Some("config".into());
+    let close = node(
+        "x1::2_close",
+        NodeKind::Function,
+        "load_configg",
+        "src/a.rs",
+        None,
+    );
+    let phrase = node(
+        "x1::9_phrase",
+        NodeKind::Function,
+        "reader",
+        "src/a.rs",
+        Some("load config now"),
+    );
+    let mut after = after;
+    after
+        .upsert_nodes(&[settler, cross, close, phrase])
+        .expect("competitors");
+    assert_eq!(
+        ids(&after, text("settle")),
+        vec!["x1::a_payment", "x1::0_settler"]
+    );
+    let r = ids(&after, text("load config"));
+    assert_eq!(r.first().map(String::as_str), Some("x1::9_phrase"), "{r:?}");
+    let sims: Vec<f64> = r[1..]
+        .iter()
+        .map(|id| {
+            s.sql(
+                &s.admin,
+                &format!(
+                    "SELECT word_similarity('load config', name)::text FROM nodes \
+                     WHERE symbol = '{id}'"
+                ),
+            )[0]
+            .parse()
+            .expect("similarity")
+        })
+        .collect();
+    assert!(
+        sims.windows(2).all(|w| w[0] >= w[1]),
+        "fuzzy rows by similarity: {r:?} {sims:?}"
+    );
+    assert!(r.contains(&"x1::2_close".to_string()), "{r:?}");
 }
 
-/// A text query is answered from the GIN index, not a scan of `nodes`.
+/// pg_trgm in a schema of its own (a quoted, mixed-case name): without USAGE on it the open fails
+/// loud, naming the fix; with USAGE the store runs the fuzzy leg through that schema.
 #[test]
-fn text_search_uses_the_gin_index() {
-    let Some(s) = Scratch::new("plan") else {
+fn pg_trgm_in_its_own_schema_needs_usage_and_is_quoted() {
+    let Some(s) = Scratch::new("schema") else {
         return;
     };
-    drop(PostgresStore::open(&s.app).expect("open"));
-    let plan: Vec<String> = s.rt.block_on(async {
-        use sqlx::Connection;
-        let mut c = sqlx::PgConnection::connect(&s.admin)
-            .await
-            .expect("connect");
-        sqlx::query("SET enable_seqscan = off")
-            .execute(&mut c)
-            .await
-            .expect("set");
-        sqlx::query_scalar(
-            "EXPLAIN SELECT symbol FROM nodes n, \
-             (SELECT phraseto_tsquery('simple', 'prompt submit') AS q) q \
-             WHERE n.search_tsv @@ q.q",
-        )
-        .fetch_all(&mut c)
-        .await
-        .expect("explain")
-    });
-    let plan = plan.join("\n");
-    assert!(plan.contains("idx_nodes_search_tsv"), "{plan}");
+    drop(PostgresStore::open(&s.app).expect("baseline open creates the tables"));
+    for stmt in [
+        "CREATE SCHEMA \"Trgm Ext\"",
+        "CREATE EXTENSION pg_trgm SCHEMA \"Trgm Ext\"",
+    ] {
+        s.sql(&s.admin, stmt);
+    }
+    let err = PostgresStore::open(&s.app)
+        .err()
+        .expect("no USAGE: the open must fail")
+        .to_string();
+    assert!(
+        err.contains("may not use") && err.contains("USAGE"),
+        "{err}"
+    );
+    assert!(!err.contains(&s.password), "{err}");
+    s.sql(
+        &s.admin,
+        &format!("GRANT USAGE ON SCHEMA \"Trgm Ext\" TO {}", s.role),
+    );
+    let mut store = PostgresStore::open(&s.app).expect("open with USAGE");
+    assert_eq!(
+        store.search_mode(),
+        &SearchMode::TsvectorTrgm {
+            schema: "Trgm Ext".into()
+        }
+    );
+    seed(&mut store);
+    assert_eq!(ids(&store, text("submitt")), vec!["x1::b_prompt"]);
 }

@@ -573,6 +573,7 @@ async fn serve() -> Result<()> {
     let mut sync_store =
         sync_open.unwrap_or_else(|_| SqliteStore::in_memory().expect("in-memory fallback"));
     // D-5: report the search the served graph runs. A refused graph serves nothing to search.
+    // The server serves SQLite today (`fts5`); a Postgres graph reports through the same method.
     if graph_refused.is_none() {
         if let Some(mode) = wicked_estate_store::GraphStoreMutExt::text_search_mode(&sync_store) {
             status = status.with_search_mode(mode);

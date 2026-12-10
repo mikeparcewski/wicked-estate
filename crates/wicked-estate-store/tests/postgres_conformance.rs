@@ -118,6 +118,11 @@ fn postgres_store_satisfies_text_search_contract() {
     let _lease = PgTestLease::acquire(&url);
     drop_all_tables(&url);
     let mut store = wicked_estate_store::PostgresStore::open(&url).expect("open postgres store");
+    assert_eq!(
+        store.search_mode().as_str(),
+        "tsvector",
+        "the suite pins the baseline: run it on a database without pg_trgm"
+    );
     wicked_estate_core::conformance::text_search_suite(&mut store);
 }
 

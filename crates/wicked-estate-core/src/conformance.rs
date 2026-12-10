@@ -541,7 +541,9 @@ pub fn symbol_query_name_prefix<S: GraphStore>(store: &mut S) {
 /// orders both of them produce are pinned here: more matches before fewer, a short field before
 /// a long one at one match each, and `limit` / `kinds` cutting the ranked list rather than an
 /// unranked one. Symbol ids sort the OPPOSITE way to the expected rank, so a store that orders
-/// by symbol fails. Call on a fresh, empty store.
+/// by symbol fails. Match sets are the phrase contract: a Postgres store with pg_trgm installed
+/// (`tsvector+pg_trgm`) appends fuzzy name matches by design, so run this on the baseline. Call on
+/// a fresh, empty store.
 pub fn text_search_suite<S: GraphStore>(store: &mut S) {
     assert!(
         store.capabilities().full_text_search,
@@ -685,6 +687,7 @@ pub fn text_search_suite<S: GraphStore>(store: &mut S) {
         all("prompt_submit_py_extra").is_empty(),
         "every token of the phrase must be present"
     );
+    assert!(all("").is_empty(), "an empty query matches nothing");
     assert_eq!(
         all("parse config"),
         vec!["ts::adjacent"],
