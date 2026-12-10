@@ -147,7 +147,7 @@ See the ADRs / contract for rationale; reopen only with new evidence.
 
 - **Greenfield Rust, single static binary.** (the design notes)
 - **Storage:** SQLite + FTS5 + sqlite-vec is the local-first default; **Postgres is built behind
-  `--features postgres`** (`PostgresStore` — concurrent team writers + server-side `WITH RECURSIVE`
+  `--features postgres`**, which the release binaries enable (`PostgresStore` — concurrent team writers + server-side `WITH RECURSIVE`
   traversal, same `open_store` factory, no re-index); **SurrealDB** is the W1.5 bake-off
   challenger (`SurrealStore`, built + conformance-tested behind `--features surrealdb`; no
   `open_store` factory arm, no bake-off verdict); **IndraDB excluded.** Storage lives behind `GraphRead` + `GraphWrite` (+ the

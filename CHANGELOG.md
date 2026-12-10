@@ -10,6 +10,13 @@
 | Read-only Postgres open (A5) | `PostgresStore::open_readonly` runs no DDL and no meta write, refuses a schema that holds no store, and makes every session and batch read-only. |
 | One pool per process (A6) | Every Postgres store a process opens on one URL shares one pool: at most 8 connections, idle ones closed after 60 s, a 30 s acquire timeout. Before, each open made its own pool at the driver defaults (10 connections each). |
 | Redaction epochs on Postgres (B4) | A writable open of an empty Postgres store records `redaction_epoch` and `text_redaction_epoch`, as SQLite does, and `PostgresStore` answers `redaction_pending` (a code graph with no current epoch) instead of always false. |
+| Postgres DDL once per change | A writable open of a store already at this build's DDL runs no DDL and takes no lock: it reads the DDL version (`schema_ddl_sha1` in `meta`, the SHA-1 of the DDL text). Before, every open ran `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`, which takes ACCESS EXCLUSIVE, so each process start briefly blocked the store. When the version differs, the DDL runs under a per-schema advisory lock and the version is re-checked inside it. |
+
+### Fixed
+
+| Issue | Correction | Fix |
+|---|---|---|
+| [#703](https://github.com/mikeparcewski/wicked-estate/issues/703), W6 | The release binaries include the Postgres backend, so `wicked-estate --db postgres://…` works without a source build. `wicked-estate-mcp` gains a `postgres` feature that forwards to the store; the release builds enable it in both binaries. sqlx uses rustls with ring and webpki-roots, so the glibc 2.28 floor, the macOS 11.0 minimum and the static Windows CRT hold, and their release checks are unchanged. The smoke test checks that every archive has the backend, and on Linux it indexes and reads a live Postgres that accepts only TLS, from rockylinux:8, rockylinux:9 and debian:12. It fails if a store password reaches any output, on the failed connect and on the live run. The MCP server still refuses a Postgres store at startup. CI adds a clippy step for the MCP with the feature and a `postgres-mcp` job that runs the MCP tests with the feature against a live Postgres. | this PR |
 
 ## [0.40.0] — 2026-12-10
 

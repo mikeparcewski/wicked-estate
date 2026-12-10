@@ -254,11 +254,11 @@ In-memory GraphStore; passes the same conformance kit; used as the vector store 
 
 ### `PostgresStore` (`--features postgres`) ✅
 Full `GraphRead` + `GraphWrite` + `GraphStoreMutExt` implementation backed by PostgreSQL.
-- `open_store("postgres://...")` / `open_store("postgresql://...")` — same factory arm, zero
+- `open_store("postgres://...?schema=<name>")` / `open_store("postgresql://...?schema=<name>")` — same factory arm, zero
   caller changes vs. SQLite.
 - **`shared_writers: true`** — multiple processes write concurrently (SQLite is single-writer).
 - **`server_side_traversal: true`** — `WITH RECURSIVE` CTE traversal in-DB.
-- FTS via `ILIKE`; schema created automatically on first connect.
+- FTS via `ILIKE`; schema created automatically on the first writable open.
 - Passes the full `GraphStore` conformance suite (`TEST_POSTGRES_URL` required; skips gracefully
   without it so `cargo test --workspace` is always offline-safe).
 - Global process-wide `OnceLock<Runtime>` keeps the connection-pool keepalive tasks alive across

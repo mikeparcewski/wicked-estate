@@ -919,21 +919,23 @@ Cross-repo matching is name-based; package-aware cross-repo edge resolution is a
 ## 18. PostgreSQL backend
 
 The default storage backend is SQLite (`:memory:` or a file). For shared-team graphs or
-environments where multiple writers need concurrent access, build with the `postgres` feature and
-point `--db` at a PostgreSQL connection string.
+environments where multiple writers need concurrent access, point `--db` at a PostgreSQL
+connection string. The release binaries include the Postgres backend. A source build (or
+`cargo install`) needs the `postgres` feature.
 
 ```bash
-# Build with Postgres support
+# Only for a source build: the release binaries already have Postgres support
 cargo build --release --features postgres
 
-# Use any postgres:// or postgresql:// URL as the --db value
-wicked-estate index . --db postgres://user:pass@localhost/wicked_graph
-wicked-estate query handleRequest --db postgres://user:pass@localhost/wicked_graph
-wicked-estate blast-radius handleRequest --db postgres://user:pass@localhost/wicked_graph
+# Use a postgres:// or postgresql:// URL that names its schema as the --db value
+wicked-estate index . --db postgres://user:pass@localhost/wicked_graph?schema=myrepo_graph
+wicked-estate query handleRequest --db postgres://user:pass@localhost/wicked_graph?schema=myrepo_graph
+wicked-estate blast-radius handleRequest --db postgres://user:pass@localhost/wicked_graph?schema=myrepo_graph
 ```
 
-The schema is created automatically on first use. All CLI commands that accept `--db` accept a
-Postgres URL.
+Every Postgres URL names its schema with `?schema=`; a URL without one is refused (the naming rule
+is in [team-runtime.md](team-runtime.md)). The schema and its tables are created on the first
+writable open. All CLI commands that accept `--db` accept a Postgres URL.
 
 ### Capabilities
 

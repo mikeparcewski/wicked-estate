@@ -109,12 +109,16 @@ jobs:
         if: matrix.macos_min
         shell: bash
         run: echo "MACOSX_DEPLOYMENT_TARGET=${{ matrix.macos_min }}" >> "$GITHUB_ENV"
+      # The default features plus the Postgres backend in both binaries (estate#703): a team
+      # store needs no source build. sqlx uses rustls with ring and webpki-roots (no OpenSSL,
+      # no system certificate store), so the glibc floor, minos and static-CRT checks below hold.
       - name: build release binaries
         shell: bash
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
         run: >
           cargo build --release --locked --target ${{ matrix.target }}
+          --features wicked-estate/postgres,wicked-estate-mcp/postgres
           -p wicked-estate -p wicked-estate-mcp --bin wicked-estate --bin wicked-estate-mcp
       - name: package
         id: package
@@ -200,6 +204,37 @@ jobs:
         with:
           name: wicked-estate-${{ matrix.target }}
           path: dist
+      # estate#703: the archive opens a real Postgres from the clean distro, over TLS. A throwaway
+      # postgres:16 with TLS on (the image's own self-signed pair) that refuses plaintext TCP
+      # (hostssl), and a smoke URL with sslmode=require. The password is a made-up test value,
+      # long enough that the smoke's leak check cannot match ordinary output.
+      - name: throwaway Postgres with TLS only
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run -d --name smoke-pg -p 127.0.0.1:55432:5432 \
+            -e POSTGRES_USER=wicked -e POSTGRES_PASSWORD=smoke-pg-password-703 -e POSTGRES_DB=estate_smoke \
+            postgres:16 -c ssl=on \
+            -c ssl_cert_file=/etc/ssl/certs/ssl-cert-snakeoil.pem \
+            -c ssl_key_file=/etc/ssl/private/ssl-cert-snakeoil.key
+          for _ in $(seq 1 60); do
+            docker exec smoke-pg pg_isready -U wicked -d estate_smoke -h 127.0.0.1 >/dev/null 2>&1 && break
+            sleep 1
+          done
+          docker exec smoke-pg pg_isready -U wicked -d estate_smoke -h 127.0.0.1
+          test "$(docker exec smoke-pg psql -U wicked -d estate_smoke -tAc 'show ssl')" = on
+          # TCP only over TLS; `docker exec psql` keeps the local socket.
+          docker exec smoke-pg sh -c 'sed -i -E "s/^host([[:space:]])/hostssl\1/" "$PGDATA/pg_hba.conf"'
+          docker exec smoke-pg psql -U wicked -d estate_smoke -qtAc 'select pg_reload_conf()'
+          for mode in disable require; do
+            if PGPASSWORD=smoke-pg-password-703 docker exec -e PGPASSWORD smoke-pg \
+                 psql "host=127.0.0.1 user=wicked dbname=estate_smoke sslmode=$mode" -tAc 'select 1' >/dev/null 2>&1
+            then got=ok; else got=refused; fi
+            echo "sslmode=$mode: $got"
+            want=ok; [ "$mode" = disable ] && want=refused
+            test "$got" = "$want"
+          done
+      # --network host: the container reaches the Postgres above on 127.0.0.1.
       - name: smoke test inside ${{ matrix.image }}
         shell: bash
         run: |
@@ -210,4 +245,5 @@ jobs:
           v=${dir##*/wicked-estate-}
           v=${v%-${{ matrix.target }}}
           python3 scripts/smoke-binary.py "$dir" "$v" \
-            --exec-prefix "docker run --rm -i -v $dir:$dir -w $dir/smoke-work ${{ matrix.image }}"
+            --exec-prefix "docker run --rm -i --network host -v $dir:$dir -w $dir/smoke-work ${{ matrix.image }}" \
+            --postgres-url "postgres://wicked:smoke-pg-password-703@127.0.0.1:55432/estate_smoke?sslmode=require&schema=estate_smoke"

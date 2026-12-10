@@ -383,6 +383,12 @@ fn name_prefix_sql(bounded: bool) -> &'static str {
     }
 }
 
+/// Every DDL statement of a store, run in order by [`create_store`] (split by [`split_ddl`]).
+/// To add DDL, append an idempotent statement here (`IF NOT EXISTS` forms) and nowhere else:
+/// its SHA-1 is [`schema_ddl_version`], so the change makes each store's next writable open run
+/// this list once, under the per-schema advisory lock with the version re-checked inside it.
+/// DDL anywhere else is not versioned: in `open` it would run on every open, and elsewhere in
+/// `create_store` only when this list happens to change.
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS files (
   path    TEXT PRIMARY KEY,
