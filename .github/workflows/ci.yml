@@ -341,6 +341,15 @@ jobs:
         run: |
           docker exec ${{ job.services.postgres.id }} createdb -U wicked estate_team_cli
           cargo test -p wicked-estate --features postgres --test team_runtime_pg_cli
+      # Operator ruling D-5: `team provision --extensions pg_trgm` installs the extension and
+      # `stats` reports the search mode (tsvector, then tsvector+pg_trgm). A fresh database of
+      # its own, so the extension it installs reaches no other test.
+      - name: cargo test wicked-estate --features postgres --test team_provision_pg_cli (D-5 search mode)
+        env:
+          TEST_POSTGRES_PROVISION_URL: postgres://wicked:wicked@localhost:5432/estate_team_provision
+        run: |
+          docker exec ${{ job.services.postgres.id }} createdb -U wicked estate_team_provision
+          cargo test -p wicked-estate --features postgres --test team_provision_pg_cli
       # C1: the knowledge engine's write/ingest/recall/relate/forget round trip on a live Postgres
       # through `KnowledgeEngine::with_backend`. A database of its own, for the same reason.
       - name: cargo test wicked-estate-knowledge --features postgres --test knowledge_backend (live Postgres)

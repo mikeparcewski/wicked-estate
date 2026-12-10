@@ -134,7 +134,12 @@ fn assert_serves_every_domain(mcp: &mut McpChild) {
         "fresh home must serve every memory/knowledge/proposal tool, got {names:?}"
     );
     assert_eq!(names.len(), 37, "fresh home must serve 37 tools: {names:?}");
-    assert!(list["result"].get("_meta").is_none(), "{list}");
+    // A healthy server reports no notice; its `_meta` carries only the search mode (D-5).
+    assert_eq!(
+        list["result"]["_meta"],
+        json!({"wicked-estate/search": {"mode": "fts5"}}),
+        "{list}"
+    );
 
     let cap = mcp.call(
         3,
