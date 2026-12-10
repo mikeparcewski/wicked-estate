@@ -273,9 +273,14 @@ const SCHEMA_DDL_KEY: &str = "schema_ddl_sha1";
 pub struct SchemaDdl {
     /// `;`-separated statements, run with the session pointed at the schema (unqualified names).
     /// They must create `meta(k TEXT PRIMARY KEY, v TEXT NOT NULL)`: the version lives there.
-    /// Its SHA-1 is the version, so a change runs once, with no number to bump.
+    /// Its SHA-1 is the version, so a change runs once, with no number to bump. The whole DDL
+    /// runs again on every version change, and again after a failure part-way (it is not one
+    /// transaction), so every statement must be idempotent (`IF NOT EXISTS`).
     pub ddl: &'static str,
     /// Statements run after the DDL and before the version is recorded (initial `meta` rows).
+    /// Each element is one statement (not split on `;`). They run again with the DDL, so each
+    /// must be idempotent (`ON CONFLICT ... DO NOTHING`). They are not part of the version:
+    /// changing only the seed runs nothing on a schema already at the DDL's version.
     pub seed: Vec<String>,
 }
 
@@ -432,9 +437,10 @@ fn bring_up_with<P, T>(
             .map_err(st)?;
         let version = ddl_version(spec.ddl);
         let p = pre(&mut conn).await?;
+        // A role that may not read `meta` fails here, before the lock: the same grants error.
         if schema_current(&mut conn, schema, &version)
             .await
-            .map_err(st)?
+            .map_err(|e| ddl_error(schema, e))?
         {
             if let Some(t) = fast(&p) {
                 return Ok(t);

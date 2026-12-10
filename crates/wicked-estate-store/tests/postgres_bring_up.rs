@@ -89,8 +89,8 @@ const DDL_SLOW: &str = "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v T
 CREATE TABLE IF NOT EXISTS runs (n INT NOT NULL);
 SELECT pg_sleep(0.3)";
 
-/// The seed is deliberately not idempotent: each DDL run adds one row to `runs`, so the row
-/// count is the number of times the gated path ran.
+/// The seed is deliberately not idempotent (a real `SchemaDdl`'s must be): each DDL run adds one
+/// row to `runs`, so the row count is the number of times the gated path ran.
 fn spec(ddl: &'static str) -> SchemaDdl {
     SchemaDdl {
         ddl,
@@ -111,6 +111,12 @@ fn bring_up_runs_a_kinds_ddl_once_per_version() {
     bring_up(&url, &s.schema(), &spec(DDL_V2)).expect("upgrade");
     assert_eq!(s.count("runs"), 2, "changed DDL ran once more");
     assert_eq!(s.count("added"), 0, "the new table exists");
+    bring_up(&url, &s.schema(), &spec(DDL_V2)).expect("second bring-up of the new DDL");
+    assert_eq!(
+        s.count("runs"),
+        2,
+        "the upgrade recorded its version: nothing ran"
+    );
     assert_eq!(
         s.admin.count(&format!(
             "SELECT count(*) FROM \"{}\".meta WHERE k = 'schema_ddl_sha1'",
@@ -139,4 +145,54 @@ fn concurrent_first_bring_ups_run_the_ddl_once() {
         }
     });
     assert_eq!(s.count("runs"), 1, "the DDL ran once");
+}
+
+/// A login role a test made, dropped with what it owns when the test ends (pass or fail).
+struct Role {
+    admin: Admin,
+    name: String,
+}
+
+impl Drop for Role {
+    fn drop(&mut self) {
+        for sql in [
+            format!("DROP OWNED BY {}", self.name),
+            format!("DROP ROLE {}", self.name),
+        ] {
+            let _ = self
+                .admin
+                .rt
+                .block_on(sqlx::query(&sql).execute(&self.admin.pool));
+        }
+    }
+}
+
+/// A role that may use the schema but not read its `meta` fails on the fast path's version read
+/// with the error that names the grants, as a failure inside the lock does.
+#[test]
+fn a_role_that_cannot_read_meta_gets_the_grants_error() {
+    let Some(url) = url() else { return };
+    let s = Scratch::new(&url, "grants");
+    bring_up(&url, &s.schema(), &spec(DDL_V1)).expect("the admin brings it up");
+    let role = Role {
+        admin: Admin::new(&url),
+        name: format!("pgsx_ro_{}", std::process::id()),
+    };
+    // Made up per run; the role is dropped at the end.
+    let password = format!("pgsx-ro-{}-not-a-secret", std::process::id()); // ggignore: made-up test value
+    role.admin.exec(&format!(
+        "CREATE ROLE {} LOGIN PASSWORD '{password}'",
+        role.name
+    ));
+    role.admin.exec(&format!(
+        "GRANT USAGE ON SCHEMA \"{}\" TO {}",
+        s.name, role.name
+    ));
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let app = format!("{url}{sep}user={}&password={password}", role.name);
+    let err = bring_up(&app, &s.schema(), &spec(DDL_V1))
+        .expect_err("a role that cannot read meta was let through")
+        .to_string();
+    assert!(err.contains("needs these grants"), "{err}");
+    assert!(!err.contains(&password), "no password in the error");
 }
