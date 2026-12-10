@@ -81,7 +81,10 @@ fn global_rt() -> &'static tokio::runtime::Runtime {
 ///   for the duration, so the executor thread is not blocked and the nested `block_on` is
 ///   allowed.
 /// - Anywhere else: blocks on the process-wide runtime directly.
-fn rt_block<F, T>(f: F) -> T
+///
+/// Public so another store kind on the [`shared_pool`] (the cross-edge overlay) drives it the
+/// same way.
+pub fn rt_block<F, T>(f: F) -> T
 where
     F: std::future::Future<Output = T>,
 {
@@ -108,10 +111,14 @@ const POOL_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 
 /// The process's pool for `url`: every store opened on one URL shares it, whatever its schema.
 /// The schema and the read-only mode are set on each checkout ([`session_setup`]), never baked
-/// into a connection. The first open on a URL connects; a failed connect is not cached.
-fn shared_pool(url: &str) -> Result<sqlx::PgPool> {
+/// into a connection. The first open on a URL connects; a failed connect is not cached. A URL
+/// that names a schema is refused ([`checked_url`]). Public for another store kind's read-only
+/// open (the cross-edge overlay), which takes the pool without [`bring_up`].
+pub fn shared_pool(url: &str) -> Result<sqlx::PgPool> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
+    let url = checked_url(url)?;
+    let url = url.as_str();
     static POOLS: OnceLock<Mutex<HashMap<String, sqlx::PgPool>>> = OnceLock::new();
     let pools = || {
         POOLS
@@ -428,7 +435,7 @@ fn bring_up_with<P, T>(
     fast: impl FnOnce(&P) -> Option<T>,
     in_lock: impl AsyncFnOnce(&mut sqlx::PgConnection, P) -> Result<T>,
 ) -> Result<(sqlx::PgPool, T)> {
-    let pool = shared_pool(&checked_url(url)?)?;
+    let pool = shared_pool(url)?;
     let search_path = store_search_path(schema);
     let out = rt_block(async {
         let mut conn = pool.acquire().await.map_err(st)?;
@@ -1227,7 +1234,7 @@ impl PostgresStore {
     /// open cannot add it. One writable open by this build brings the store up to date. The
     /// session flag is the app's own guard; a read-only database role is the deployment's.
     pub fn open_readonly(url: &str, schema: &crate::PgSchema) -> Result<Self> {
-        let pool = shared_pool(&checked_url(url)?)?;
+        let pool = shared_pool(url)?;
         let mut store = Self::with_pool(pool, store_search_path(schema), true);
         // The tables themselves (ordinary or partitioned), looked up in the schema by name: a
         // view, an index or a temporary table of the same name is not the store's table.

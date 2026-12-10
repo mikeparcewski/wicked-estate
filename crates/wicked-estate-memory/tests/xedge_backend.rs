@@ -70,7 +70,7 @@ fn postgres_about_edges_follow_the_memory() {
         eprintln!("xedge_backend: TEST_POSTGRES_URL not set — skipping");
         return;
     };
-    let schema = wicked_estate_overlay::pg_shim::PgSchema::parse("estate_xedge_mtest").unwrap();
+    let schema = wicked_estate_store::PgSchema::parse("estate_xedge_mtest").unwrap();
     let xedge = Arc::new(wicked_estate_overlay::PgXedgeStore::open(&url, &schema).unwrap());
     let tag = format!(
         "pg{}",

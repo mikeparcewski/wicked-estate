@@ -7,11 +7,15 @@
 //!   bytes, as SQLite's `BINARY` collation does.
 //! - Epochs are `BIGINT` and confidence is `DOUBLE PRECISION` (SQLite's `INTEGER` and `REAL`).
 //! - `data_version` is a `meta` row that every write that changes rows bumps in its own
-//!   transaction, so it becomes visible exactly when the write does. SQLite's `PRAGMA data_version` ignores the reading
-//!   connection's own commits; this row counts every commit. Readers only compare it for
-//!   equality around a read, so an own commit can only cause one extra re-read.
-//! - Tables are named with their schema (`"<schema>".xedges`), so no statement depends on the
-//!   connection's `search_path`.
+//!   transaction, so it becomes visible exactly when the write does. SQLite's
+//!   `PRAGMA data_version` ignores the reading connection's own commits; this row counts every
+//!   commit. Readers only compare it for equality around a read, so an own commit can only cause
+//!   one extra re-read.
+//! - Reads and writes name tables with their schema (`"<schema>".xedges`), so they do not depend
+//!   on the pooled connection's `search_path`.
+//!
+//! The schema and its tables are brought up by the store crate's one gated-DDL path
+//! ([`bring_up`]), the same path as the graph store's.
 
 use std::sync::Arc;
 
@@ -22,26 +26,11 @@ use crate::seam::{XedgeRead, XedgeWrite};
 use crate::typed::{check_typed, prefix_upper};
 use crate::xedge::XEDGE_SCHEMA_VERSION;
 use crate::{Endpoint, TypedXEdge, XEdge};
+use wicked_estate_store::PgSchema;
+use wicked_estate_store::postgres::{SchemaDdl, bring_up, rt_block, shared_pool};
 
 fn pg_err(e: sqlx::Error) -> Error {
     Error::Invalid(format!("xedge (postgres): {e}"))
-}
-
-/// The first open's DDL failed. A missing grant (SQLSTATE 42501) names the grants it needs; there
-/// is no fallback.
-fn ddl_err(schema: &str, e: sqlx::Error) -> Error {
-    let denied = e
-        .as_database_error()
-        .and_then(|d| d.code())
-        .is_some_and(|c| c == "42501");
-    if !denied {
-        return pg_err(e);
-    }
-    Error::Invalid(format!(
-        "xedge (postgres): {e}: creating the overlay in schema {schema} needs CREATE on the \
-         database when the schema is missing (or an admin creates the schema and makes the app \
-         role its owner), and CREATE on the schema when it exists"
-    ))
 }
 
 struct Inner {
@@ -77,7 +66,7 @@ impl Inner {
     }
 
     fn missing_tables(&self) -> Result<Vec<&'static str>> {
-        crate::pg_shim::rt_block(self.missing_on(&self.pool)).map_err(pg_err)
+        rt_block(self.missing_on(&self.pool)).map_err(pg_err)
     }
 }
 
@@ -98,121 +87,78 @@ const TYPED_COLS: &str =
     "src_store, src_id, src_epoch, tgt_store, tgt_id, tgt_epoch, rel, owner, confidence, meta";
 const ORDER_TYPED: &str = "ORDER BY rel, src_store, src_id, tgt_store, tgt_id, owner";
 
-/// The overlay's tables, indexes and `meta` rows. The schema itself is created separately, and
-/// only when it is missing: `CREATE SCHEMA IF NOT EXISTS` checks CREATE on the database before it
-/// checks existence, so a role that owns an admin-made schema but may not create schemas could
-/// never bring the overlay up.
-fn ddl(s: &str) -> Vec<String> {
-    vec![
-        format!(
-            "CREATE TABLE IF NOT EXISTS {s}.meta (
-                 key   TEXT COLLATE \"C\" PRIMARY KEY,
-                 value TEXT COLLATE \"C\" NOT NULL)"
-        ),
-        format!(
-            "CREATE TABLE IF NOT EXISTS {s}.xedges (
-                 src_engine TEXT COLLATE \"C\" NOT NULL,
-                 src_id     TEXT COLLATE \"C\" NOT NULL,
-                 src_epoch  BIGINT NOT NULL,
-                 tgt_engine TEXT COLLATE \"C\" NOT NULL,
-                 tgt_id     TEXT COLLATE \"C\" NOT NULL,
-                 tgt_epoch  BIGINT NOT NULL,
-                 rel        TEXT COLLATE \"C\" NOT NULL,
-                 confidence DOUBLE PRECISION NOT NULL,
-                 provenance TEXT COLLATE \"C\" NOT NULL,
-                 PRIMARY KEY (src_engine, src_id, src_epoch, tgt_engine, tgt_id, tgt_epoch, rel))"
-        ),
-        format!("CREATE INDEX IF NOT EXISTS idx_xedges_tgt ON {s}.xedges (tgt_engine, tgt_id, rel)"),
-        format!("CREATE INDEX IF NOT EXISTS idx_xedges_src ON {s}.xedges (src_engine, src_id, rel)"),
-        format!(
-            "CREATE TABLE IF NOT EXISTS {s}.typed_xedges (
-                 src_store  TEXT COLLATE \"C\" NOT NULL,
-                 src_id     TEXT COLLATE \"C\" NOT NULL,
-                 src_epoch  BIGINT NOT NULL,
-                 tgt_store  TEXT COLLATE \"C\" NOT NULL,
-                 tgt_id     TEXT COLLATE \"C\" NOT NULL,
-                 tgt_epoch  BIGINT NOT NULL,
-                 rel        TEXT COLLATE \"C\" NOT NULL,
-                 owner      TEXT COLLATE \"C\" NOT NULL,
-                 confidence DOUBLE PRECISION NOT NULL,
-                 meta       TEXT COLLATE \"C\" NOT NULL DEFAULT '{{}}',
-                 PRIMARY KEY (src_store, src_id, tgt_store, tgt_id, rel, owner))"
-        ),
-        format!(
-            "CREATE INDEX IF NOT EXISTS idx_typed_xedges_src ON {s}.typed_xedges (src_store, src_id, rel)"
-        ),
-        format!(
-            "CREATE INDEX IF NOT EXISTS idx_typed_xedges_tgt ON {s}.typed_xedges (tgt_store, tgt_id, rel)"
-        ),
-        format!("CREATE INDEX IF NOT EXISTS idx_typed_xedges_owner ON {s}.typed_xedges (owner)"),
-        format!(
-            "INSERT INTO {s}.meta (key, value) VALUES ('XEDGE_SCHEMA_VERSION', '{XEDGE_SCHEMA_VERSION}')
-             ON CONFLICT (key) DO NOTHING"
-        ),
-        format!("INSERT INTO {s}.meta (key, value) VALUES ('data_version', '0') ON CONFLICT (key) DO NOTHING"),
-    ]
+/// The overlay's tables and indexes, brought up by the store crate's one gated-DDL path
+/// ([`bring_up`]): its SHA-1 is the version recorded in `meta`, so a change runs once.
+const OVERLAY_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS meta (
+    k TEXT COLLATE "C" PRIMARY KEY,
+    v TEXT COLLATE "C" NOT NULL
+);
+CREATE TABLE IF NOT EXISTS xedges (
+    src_engine TEXT COLLATE "C" NOT NULL,
+    src_id     TEXT COLLATE "C" NOT NULL,
+    src_epoch  BIGINT NOT NULL,
+    tgt_engine TEXT COLLATE "C" NOT NULL,
+    tgt_id     TEXT COLLATE "C" NOT NULL,
+    tgt_epoch  BIGINT NOT NULL,
+    rel        TEXT COLLATE "C" NOT NULL,
+    confidence DOUBLE PRECISION NOT NULL,
+    provenance TEXT COLLATE "C" NOT NULL,
+    PRIMARY KEY (src_engine, src_id, src_epoch, tgt_engine, tgt_id, tgt_epoch, rel)
+);
+CREATE INDEX IF NOT EXISTS idx_xedges_tgt ON xedges (tgt_engine, tgt_id, rel);
+CREATE INDEX IF NOT EXISTS idx_xedges_src ON xedges (src_engine, src_id, rel);
+CREATE TABLE IF NOT EXISTS typed_xedges (
+    src_store  TEXT COLLATE "C" NOT NULL,
+    src_id     TEXT COLLATE "C" NOT NULL,
+    src_epoch  BIGINT NOT NULL,
+    tgt_store  TEXT COLLATE "C" NOT NULL,
+    tgt_id     TEXT COLLATE "C" NOT NULL,
+    tgt_epoch  BIGINT NOT NULL,
+    rel        TEXT COLLATE "C" NOT NULL,
+    owner      TEXT COLLATE "C" NOT NULL,
+    confidence DOUBLE PRECISION NOT NULL,
+    meta       TEXT COLLATE "C" NOT NULL DEFAULT '{}',
+    PRIMARY KEY (src_store, src_id, tgt_store, tgt_id, rel, owner)
+);
+CREATE INDEX IF NOT EXISTS idx_typed_xedges_src ON typed_xedges (src_store, src_id, rel);
+CREATE INDEX IF NOT EXISTS idx_typed_xedges_tgt ON typed_xedges (tgt_store, tgt_id, rel);
+CREATE INDEX IF NOT EXISTS idx_typed_xedges_owner ON typed_xedges (owner);
+"#;
+
+/// The overlay's [`SchemaDdl`]: [`OVERLAY_DDL`] and its `meta` rows.
+fn overlay_ddl() -> SchemaDdl {
+    SchemaDdl {
+        ddl: OVERLAY_DDL,
+        seed: vec![format!(
+            "INSERT INTO meta (k, v) VALUES ('XEDGE_SCHEMA_VERSION', '{XEDGE_SCHEMA_VERSION}'), \
+             ('data_version', '0') ON CONFLICT (k) DO NOTHING"
+        )],
+    }
 }
 
 /// The tables a read-only open requires.
 const TABLES: [&str; 3] = ["meta", "xedges", "typed_xedges"];
 
 impl PgXedgeStore {
-    /// Open the overlay in `schema` on the team database at `url`. When any overlay table is
-    /// absent it creates the schema, the tables and their `meta` rows in one transaction (all of
-    /// it lands or none), serialised across processes by a transaction-scoped advisory lock keyed
-    /// on the schema, and re-checked inside the lock: an open that lost the race runs no DDL. An
-    /// open that finds every table takes no lock and runs no DDL.
-    pub fn open(url: &str, schema: &crate::pg_shim::PgSchema) -> Result<Self> {
-        let inner = Inner {
-            pool: crate::pg_shim::shared_pool(url)?,
-            schema: schema.quoted(),
-        };
-        if inner.missing_tables()?.is_empty() {
-            return Ok(Self {
-                inner: Arc::new(inner),
-            });
-        }
-        let stmts = ddl(&inner.schema);
-        let lock_key = format!("wicked-estate xedge ddl {}", schema.name());
-        crate::pg_shim::rt_block(async {
-            let mut tx = inner.pool.begin().await?;
-            // The shared pool's sessions may default to read-only (a read-only store's checkout).
-            sqlx::query("SET TRANSACTION READ WRITE")
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-                .bind(&lock_key)
-                .execute(&mut *tx)
-                .await?;
-            if inner.missing_on(&mut *tx).await?.is_empty() {
-                return tx.commit().await;
-            }
-            let has_schema: bool =
-                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)")
-                    .bind(schema.name())
-                    .fetch_one(&mut *tx)
-                    .await?;
-            if !has_schema {
-                sqlx::query(&format!("CREATE SCHEMA {}", inner.schema))
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            for stmt in &stmts {
-                sqlx::query(stmt).execute(&mut *tx).await?;
-            }
-            tx.commit().await
-        })
-        .map_err(|e| ddl_err(schema.name(), e))?;
+    /// Open the overlay in `schema` on the team database at `url`, bringing the schema up to
+    /// [`OVERLAY_DDL`] through the store crate's gated-DDL path ([`bring_up`]: the schema is
+    /// created only when missing, the DDL runs once per version under a per-schema advisory lock
+    /// re-checked inside it, and a missing grant fails loud naming the grants).
+    pub fn open(url: &str, schema: &PgSchema) -> Result<Self> {
         Ok(Self {
-            inner: Arc::new(inner),
+            inner: Arc::new(Inner {
+                pool: bring_up(url, schema, &overlay_ddl())?,
+                schema: schema.quoted(),
+            }),
         })
     }
 
     /// Open an existing overlay for reading only: no DDL, no `meta` write; a schema missing any
     /// overlay table is an error.
-    pub fn open_readonly(url: &str, schema: &crate::pg_shim::PgSchema) -> Result<PgXedgeReader> {
+    pub fn open_readonly(url: &str, schema: &PgSchema) -> Result<PgXedgeReader> {
         let inner = Inner {
-            pool: crate::pg_shim::shared_pool(url)?,
+            pool: shared_pool(url)?,
             schema: schema.quoted(),
         };
         let missing = inner.missing_tables()?;
@@ -244,14 +190,14 @@ impl PgXedgeStore {
     {
         let inner = &*self.inner;
         let lock = format!(
-            "SELECT value FROM {} WHERE key = 'data_version' FOR UPDATE",
+            "SELECT v FROM {} WHERE k = 'data_version' FOR UPDATE",
             inner.t("meta")
         );
         let bump = format!(
-            "UPDATE {} SET value = (value::BIGINT + 1)::TEXT WHERE key = 'data_version'",
+            "UPDATE {} SET v = (v::BIGINT + 1)::TEXT WHERE k = 'data_version'",
             inner.t("meta")
         );
-        crate::pg_shim::rt_block(async {
+        rt_block(async {
             let mut tx = inner.pool.begin().await?;
             sqlx::query("SET TRANSACTION READ WRITE")
                 .execute(&mut *tx)
@@ -270,8 +216,7 @@ impl PgXedgeStore {
     fn count(&self, table: &str) -> Result<u64> {
         let inner = &*self.inner;
         let sql = format!("SELECT COUNT(*) FROM {}", inner.t(table));
-        let n: i64 = crate::pg_shim::rt_block(sqlx::query_scalar(&sql).fetch_one(&inner.pool))
-            .map_err(pg_err)?;
+        let n: i64 = rt_block(sqlx::query_scalar(&sql).fetch_one(&inner.pool)).map_err(pg_err)?;
         Ok(n as u64)
     }
 }
@@ -319,12 +264,11 @@ impl XedgeWrite for PgXedgeStore {
     fn schema_version(&self) -> Result<i64> {
         let inner = &*self.inner;
         let sql = format!(
-            "SELECT value FROM {} WHERE key = 'XEDGE_SCHEMA_VERSION'",
+            "SELECT v FROM {} WHERE k = 'XEDGE_SCHEMA_VERSION'",
             inner.t("meta")
         );
         let v: Option<String> =
-            crate::pg_shim::rt_block(sqlx::query_scalar(&sql).fetch_optional(&inner.pool))
-                .map_err(pg_err)?;
+            rt_block(sqlx::query_scalar(&sql).fetch_optional(&inner.pool)).map_err(pg_err)?;
         Ok(v.and_then(|s| s.parse().ok()).unwrap_or(0))
     }
 
@@ -501,7 +445,7 @@ impl PgXedgeReader {
              AND (cardinality($3::TEXT[]) = 0 OR rel = ANY($3))",
             inner.t("xedges")
         );
-        let rows = crate::pg_shim::rt_block(
+        let rows = rt_block(
             sqlx::query(&sql)
                 .bind(engine)
                 .bind(id)
@@ -530,7 +474,7 @@ impl PgXedgeReader {
              AND (cardinality($3::TEXT[]) = 0 OR rel = ANY($3)) {ORDER_TYPED} LIMIT $4",
             inner.t("typed_xedges")
         );
-        let rows = crate::pg_shim::rt_block(
+        let rows = rt_block(
             sqlx::query(&sql)
                 .bind(store)
                 .bind(id)
@@ -584,7 +528,7 @@ impl XedgeRead for PgXedgeReader {
             x = inner.t("xedges"),
             t = inner.t("typed_xedges")
         );
-        crate::pg_shim::rt_block(
+        rt_block(
             sqlx::query_scalar::<_, bool>(&sql)
                 .bind(engine)
                 .bind(id)
@@ -595,12 +539,9 @@ impl XedgeRead for PgXedgeReader {
 
     fn data_version(&self) -> Result<u64> {
         let inner = &*self.inner;
-        let sql = format!(
-            "SELECT value FROM {} WHERE key = 'data_version'",
-            inner.t("meta")
-        );
-        let v: String = crate::pg_shim::rt_block(sqlx::query_scalar(&sql).fetch_one(&inner.pool))
-            .map_err(pg_err)?;
+        let sql = format!("SELECT v FROM {} WHERE k = 'data_version'", inner.t("meta"));
+        let v: String =
+            rt_block(sqlx::query_scalar(&sql).fetch_one(&inner.pool)).map_err(pg_err)?;
         v.parse()
             .map_err(|e| Error::Invalid(format!("xedge (postgres): data_version {v:?}: {e}")))
     }
@@ -616,7 +557,7 @@ impl XedgeRead for PgXedgeReader {
             "SELECT DISTINCT owner FROM {} WHERE owner >= $1 AND owner < $2 ORDER BY owner LIMIT $3",
             inner.t("typed_xedges")
         );
-        crate::pg_shim::rt_block(
+        rt_block(
             sqlx::query_scalar::<_, String>(&sql)
                 .bind(prefix)
                 .bind(&upper)
@@ -632,8 +573,8 @@ impl XedgeRead for PgXedgeReader {
             "SELECT {TYPED_COLS} FROM {} WHERE owner = $1 {ORDER_TYPED}",
             inner.t("typed_xedges")
         );
-        let rows = crate::pg_shim::rt_block(sqlx::query(&sql).bind(owner).fetch_all(&inner.pool))
-            .map_err(pg_err)?;
+        let rows =
+            rt_block(sqlx::query(&sql).bind(owner).fetch_all(&inner.pool)).map_err(pg_err)?;
         rows.iter()
             .map(|r| row_to_typed(r).map_err(pg_err))
             .collect()

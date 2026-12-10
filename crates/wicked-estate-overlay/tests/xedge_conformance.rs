@@ -337,7 +337,7 @@ fn sqlite_in_memory_reader_shares_the_store() {
 mod postgres {
     use super::*;
     use wicked_estate_overlay::PgXedgeStore;
-    use wicked_estate_overlay::pg_shim::PgSchema;
+    use wicked_estate_store::PgSchema;
 
     /// A run-unique schema, dropped when the test ends (pass or fail).
     struct Scratch {
@@ -508,6 +508,27 @@ mod postgres {
         });
     }
 
+    /// A login role a test made, dropped with what it owns when the test ends (pass or fail).
+    struct Role {
+        url: String,
+        name: String,
+    }
+
+    impl Drop for Role {
+        fn drop(&mut self) {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let _ = rt.block_on(async {
+                let pool = sqlx::PgPool::connect(&self.url).await?;
+                sqlx::query(&format!("DROP OWNED BY {}", self.name))
+                    .execute(&pool)
+                    .await?;
+                sqlx::query(&format!("DROP ROLE {}", self.name))
+                    .execute(&pool)
+                    .await
+            });
+        }
+    }
+
     /// Grants. An app role without CREATE on the database brings the overlay up in a schema an
     /// admin made and gave it (the open must not issue `CREATE SCHEMA IF NOT EXISTS`, which checks
     /// that grant first). A missing schema it may not create fails loud and names the grants.
@@ -522,6 +543,11 @@ mod postgres {
             &url,
             &format!("CREATE ROLE {role} LOGIN PASSWORD '{password}'"),
         );
+        // Dropped first (pass or fail), with everything it owns, before the scratch schemas.
+        let _role = Role {
+            url: url.clone(),
+            name: role.clone(),
+        };
         exec(
             &url,
             &format!("CREATE SCHEMA \"{}\" AUTHORIZATION {role}", owned.name),
@@ -544,10 +570,6 @@ mod postgres {
             "the error names the grants: {err}"
         );
         assert!(!err.contains(&password), "no password in the error");
-
-        drop((owned, missing));
-        exec(&url, &format!("DROP OWNED BY {role}"));
-        exec(&url, &format!("DROP ROLE {role}"));
     }
 
     /// A read-only open of a schema missing one overlay table names that table.

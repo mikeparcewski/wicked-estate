@@ -39,8 +39,6 @@ macro_rules! eprintln {
 pub mod overlay;
 #[cfg(feature = "postgres")]
 pub mod pg;
-#[cfg(feature = "postgres")]
-pub mod pg_shim;
 pub mod seam;
 pub mod typed;
 pub mod xedge;

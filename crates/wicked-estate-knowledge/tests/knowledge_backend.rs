@@ -185,7 +185,7 @@ fn postgres_backend_round_trips() {
 /// writes carries run-unique ids and is erased by the run.
 #[cfg(feature = "postgres")]
 fn pg_xedge(url: &str, schema: &str) -> Arc<dyn XedgeWrite> {
-    let schema = wicked_estate_overlay::pg_shim::PgSchema::parse(schema).unwrap();
+    let schema = wicked_estate_store::PgSchema::parse(schema).unwrap();
     Arc::new(wicked_estate_overlay::PgXedgeStore::open(url, &schema).expect("open pg xedge"))
 }
 
