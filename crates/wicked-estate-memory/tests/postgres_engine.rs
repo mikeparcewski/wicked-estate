@@ -328,13 +328,15 @@ fn a_knowledge_approval_on_shared_memory_applies_to_a_shared_knowledge_store() {
     assert!(!pending(&eng, &pid));
 }
 
-/// An embedder that marks its progress for the #737 race tests: it counts its calls, raises
-/// `started` on each, and on its first call first waits (at most 2 s) for `hold` to be raised.
-/// Each call also takes 20 ms, so a pass is long enough for another host's write to land in it.
+/// An embedder that marks its progress for the #737 race tests: it counts its calls and raises
+/// `started` on each; the first call after `armed` is raised first waits (at most 2 s) for `hold`
+/// to be raised. Each call also takes 20 ms, so a pass is long enough for another host's write to
+/// land in it.
 #[derive(Default, Clone)]
 struct Probe {
     calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     started: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     hold: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
@@ -367,9 +369,9 @@ impl wicked_estate_retrieve::Embedder for ProbeEmbedder {
     }
     fn embed(&self, text: &str) -> Vec<f32> {
         use std::sync::atomic::Ordering;
-        let first = self.1.calls.fetch_add(1, Ordering::SeqCst) == 0;
+        self.1.calls.fetch_add(1, Ordering::SeqCst);
         self.1.started.store(true, Ordering::SeqCst);
-        if let (true, Some(hold)) = (first, &self.1.hold) {
+        if let (true, Some(hold)) = (self.1.armed.swap(false, Ordering::SeqCst), &self.1.hold) {
             wait_until(hold);
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -383,8 +385,9 @@ impl wicked_estate_retrieve::Embedder for ProbeEmbedder {
 /// #737: `memory.reflect` on one host and an erase of the same scope on another must come out
 /// as if one ran after the other: either way the scope is empty afterwards. Unserialized, the
 /// reflect read the episodes, the erase removed them, and the reflect then wrote the facts and
-/// entities it derived back into the erased scope. The erase is sent only once the reflect has
-/// read the episodes and begun writing (its first embedding), so every round is that race.
+/// entities it derived back into the erased scope. The erase is sent once the reflect has read
+/// the episodes and begun writing (its first embedding), and the reflect waits there until the
+/// erase is being sent, so every round is that race.
 #[test]
 fn a_reflect_racing_an_erase_on_another_host_leaves_the_scope_erased() {
     use std::sync::atomic::Ordering;
@@ -393,7 +396,11 @@ fn a_reflect_racing_an_erase_on_another_host_leaves_the_scope_erased() {
         return;
     };
     let dir = tempfile::tempdir().unwrap();
-    let probe = Probe::default();
+    let erasing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let probe = Probe {
+        hold: Some(erasing.clone()),
+        ..Probe::default()
+    };
     let mut reflector =
         host(&url, &schema, &dir.path().join("a.db")).with_embedder(ProbeEmbedder::boxed(&probe));
     let mut eraser = host(&url, &schema, &dir.path().join("b.db"));
@@ -411,6 +418,8 @@ fn a_reflect_racing_an_erase_on_another_host_leaves_the_scope_erased() {
                 .unwrap();
         }
         probe.started.store(false, Ordering::SeqCst);
+        erasing.store(false, Ordering::SeqCst);
+        probe.armed.store(true, Ordering::SeqCst);
         let before = probe.calls.load(Ordering::SeqCst);
         std::thread::scope(|s| {
             let reflecting = s.spawn(|| MemoryApi::reflect(&mut reflector, &scope.as_path(), 2));
@@ -418,6 +427,7 @@ fn a_reflect_racing_an_erase_on_another_host_leaves_the_scope_erased() {
                 wait_until(&probe.started),
                 "round {round}: the reflect began writing"
             );
+            erasing.store(true, Ordering::SeqCst);
             eraser.erase(&scope.as_path()).expect("erase");
             reflecting.join().unwrap().expect("reflect");
         });
@@ -470,6 +480,9 @@ fn two_hosts_applying_one_pack_leave_one_version() {
             hold: Some(b_probe.started.clone()),
             ..Probe::default()
         };
+        a_probe
+            .armed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let mut seed = host(&url, &schema, &dir.path().join("s.db"));
         let pack = format!("p737r{round}");
         apply_pack_memories(&mut seed, &PackRef::new(&pack, "team", "1"), &rows("s")).unwrap();
