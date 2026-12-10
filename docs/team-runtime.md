@@ -6,15 +6,19 @@ environment variable:
 
 | Env | Meaning |
 |---|---|
-| `WICKED_STORE_URL` unset, or not a Postgres URL | Zero-infra local stores (SQLite) — **the default**. |
+| `WICKED_STORE_URL` unset | Zero-infra local stores (SQLite) — **the default**. |
+| `WICKED_STORE_URL` set to anything that is not a Postgres URL | The local stores, with a warning that the variable is ignored. |
 | `WICKED_STORE_URL=postgres://…?schema=<name>` (or `postgresql://`) | The team store: the shared Postgres code graph. |
 
 Estate reads no runtime profile. `WICKED_RUNTIME` is wicked-crew's
 authentication setting (operator ruling D-6, 2026-12-10); estate ignores it,
 whatever it holds, so a crew seat's `WICKED_RUNTIME=team` never changes which
-store estate opens. A `WICKED_STORE_URL` that does not name Postgres is not a
-team store and is ignored, the same way wicked-crew and wicked-garden classify
-it.
+store estate opens. A `WICKED_STORE_URL` that does not name Postgres (a
+`postgress://` typo, another scheme, a path) is not a team store, the same way
+wicked-crew and wicked-garden classify it. It is never ignored silently: the
+local store is served with the warning `WICKED_STORE_URL is set but is not a
+postgres:// URL; it is ignored and the local store is used`, on the same
+surfaces as the warning below.
 
 ## Selection rules (estate)
 
@@ -35,9 +39,9 @@ outranks: when `WICKED_STORE_URL` names a team store and the chosen store is
 not Postgres, the process serves that LOCAL store with a **warning** that it is
 not the shared one (wicked-estate#725). The CLI prints it on stderr. The MCP
 server prints it on stderr and also puts it in the `initialize` instructions
-and the `tools/list` `_meta` (`wicked-estate/store`, with
-`team_store_overridden: true`), so the agent sees it too. To keep the local
-store and silence the warning, unset `WICKED_STORE_URL` for that process.
+and the `tools/list` `_meta` (`wicked-estate/store`: `warning` and
+`notice`), so the agent sees it too. To keep the local store and silence the
+warning, unset `WICKED_STORE_URL` for that process.
 
 A pin that names Postgres is not a local store, so it never warns.
 wicked-crew and wicked-garden hand a Postgres graph to estate as

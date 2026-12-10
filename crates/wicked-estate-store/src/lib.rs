@@ -1502,7 +1502,8 @@ impl StoreBackend {
 // Fail-loud rules: a team store URL that is selected must name its schema (`?schema=<name>`,
 // once, no `#` fragment) and use a lowercase scheme, else it is an error before any connection.
 // A WICKED_STORE_URL that does not name Postgres is not a team store and is ignored, as
-// wicked-crew and wicked-garden classify it.
+// wicked-crew and wicked-garden classify it, but never silently: the local store is served with
+// a warning that names the variable.
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// The environment variable that names the team store.
@@ -1514,9 +1515,9 @@ const STORE_URL_ENV: &str = "WICKED_STORE_URL";
 pub struct ResolvedStore {
     /// The store spec to open.
     pub spec: String,
-    /// Set when an explicit `--db` or `WICKED_ESTATE_DB` names a local store while
-    /// `WICKED_STORE_URL` names a team store: the process serves that local store, not the shared
-    /// one. It never contains a URL, so no credential reaches stderr or an agent.
+    /// Set when a local store is served while `WICKED_STORE_URL` is set: an explicit `--db` or
+    /// `WICKED_ESTATE_DB` outranks a team store, or the variable does not name Postgres and is
+    /// ignored. It never contains a URL, so no credential reaches stderr or an agent.
     pub warning: Option<String>,
 }
 
@@ -1733,21 +1734,40 @@ pub fn resolve_store_spec_from(
         if names_postgres(spec) && !is_postgres_spec(spec) {
             return Err(uppercase_scheme_error(source));
         }
-        let warning = (team.is_some() && !is_postgres_spec(spec))
-            .then(|| local_over_team_warning(spec, source));
+        let warning = if is_postgres_spec(spec) {
+            None
+        } else if team.is_some() {
+            Some(local_over_team_warning(spec, source))
+        } else {
+            ignored_store_url_warning(store_url)
+        };
         return Ok(ResolvedStore {
             spec: spec.to_string(),
             warning,
         });
     }
     // 3./4. The team store, else the caller's default.
-    let spec = match team {
-        Some(url) => team_store_spec(url)?,
-        None => default_spec.to_string(),
-    };
-    Ok(ResolvedStore {
-        spec,
-        warning: None,
+    match team {
+        Some(url) => Ok(ResolvedStore {
+            spec: team_store_spec(url)?,
+            warning: None,
+        }),
+        None => Ok(ResolvedStore {
+            spec: default_spec.to_string(),
+            warning: ignored_store_url_warning(store_url),
+        }),
+    }
+}
+
+/// The warning for a set `WICKED_STORE_URL` that does not name Postgres while a local store is
+/// served: never silently local (a `postgress://` typo is not a team store). It names the
+/// variable, never its value. `None` when the variable is unset or blank.
+fn ignored_store_url_warning(store_url: Option<&str>) -> Option<String> {
+    store_url.map(str::trim).filter(|u| !u.is_empty()).map(|_| {
+        format!(
+            "{STORE_URL_ENV} is set but is not a postgres:// URL; it is ignored and the local \
+             store is used"
+        )
     })
 }
 
@@ -2865,18 +2885,35 @@ mod store_selection_tests {
 
     #[test]
     fn a_store_url_that_does_not_name_postgres_is_not_a_team_store() {
-        // Inert, as wicked-crew and wicked-garden classify it: no team store, no error.
+        // Not a team store, as wicked-crew and wicked-garden classify it, and never silent: the
+        // local store is served with a warning naming the variable, not its value.
         for url in [
-            "",
-            "   ",
+            "postgress://u:s3cr3t-pw@h/d?schema=s",
             "sqlite:///tmp/x.db",
             "mysql://u@h/d",
             "/tmp/x.db",
         ] {
             assert_eq!(spec(Some(url), None), DEFAULT, "{url:?}");
             assert_eq!(spec(Some(url), Some("/x/e.db")), "/x/e.db", "{url:?}");
-            let r = resolve_store_spec_from(Some("/repo/g.db"), Some(url), None, DEFAULT).unwrap();
+            for explicit in [None, Some("/repo/g.db")] {
+                let w = resolve_store_spec_from(explicit, Some(url), Some("/x/e.db"), DEFAULT)
+                    .unwrap()
+                    .warning
+                    .expect("an ignored store URL warns");
+                assert!(
+                    w.contains("WICKED_STORE_URL is set but is not a postgres:// URL"),
+                    "{w}"
+                );
+                assert!(!w.contains("s3cr3t-pw") && !w.contains("u@h"), "{w}");
+            }
+            // A Postgres pin is not the local store, so there is nothing to warn about.
+            let r = resolve_store_spec_from(Some(PG), Some(url), None, DEFAULT).unwrap();
             assert_eq!(r.warning, None, "{url:?}");
+        }
+        // Unset or blank is no store URL at all.
+        for url in [None, Some(""), Some("   ")] {
+            let r = resolve_store_spec_from(None, url, None, DEFAULT).unwrap();
+            assert_eq!((r.spec.as_str(), r.warning), (DEFAULT, None), "{url:?}");
         }
     }
 

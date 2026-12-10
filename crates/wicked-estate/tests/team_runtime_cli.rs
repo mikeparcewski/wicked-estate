@@ -226,13 +226,24 @@ fn wicked_runtime_never_silences_the_team_store() {
     }
 }
 
+/// What a binary says about a set WICKED_STORE_URL that does not name Postgres.
+const IGNORED_URL: &str = "WICKED_STORE_URL is set but is not a postgres:// URL; it is ignored \
+                           and the local store is used";
+
 #[test]
-fn a_store_url_that_does_not_name_postgres_is_inert() {
-    // With --db, with WICKED_ESTATE_DB and with neither (the default graph): served, no warning.
+fn a_store_url_that_does_not_name_postgres_is_ignored_with_a_warning() {
+    // Never silently local: a typo (`postgress://`) or another scheme is not a team store, so the
+    // local store is served (from --db, WICKED_ESTATE_DB or the default graph) with one warning
+    // that names the variable and never its value.
     let scratch = indexed();
     let out = run(scratch.path(), &["index", "."], &[]);
     assert!(out.status.success(), "{}", stderr(&out));
-    for url in ["mysql://u:t3am-s3cret@h/d", "sqlite://other.db", "other.db"] {
+    for url in [
+        "postgress://wicked:t3am-s3cret@pg.invalid/estate?schema=estate_graph",
+        "mysql://u:t3am-s3cret@h/d",
+        "sqlite://other.db",
+        "other.db",
+    ] {
         for args in COMMANDS {
             for (args, env) in [
                 (args.to_vec(), vec![("WICKED_STORE_URL", url)]),
@@ -245,8 +256,19 @@ fn a_store_url_that_does_not_name_postgres_is_inert() {
                 let out = run(scratch.path(), &args, &env);
                 let err = stderr(&out);
                 assert!(out.status.success(), "{args:?} {url}: {err}");
-                assert!(!err.contains("WARNING"), "{args:?} {url}: {err}");
-                assert!(!err.contains("t3am-s3cret"), "{args:?}: credential printed");
+                assert!(err.contains(IGNORED_URL), "{args:?} {url}: {err}");
+                assert_eq!(
+                    err.matches("[wicked-estate] WARNING:").count(),
+                    1,
+                    "{args:?} {url}: {err}"
+                );
+                for text in [String::from_utf8_lossy(&out.stdout), err.as_str().into()] {
+                    assert!(
+                        !text.contains("t3am-s3cret"),
+                        "{args:?}: credential printed"
+                    );
+                    assert!(!text.contains("pg.invalid"), "{args:?}: store URL printed");
+                }
             }
         }
     }

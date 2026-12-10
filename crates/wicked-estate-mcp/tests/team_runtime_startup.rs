@@ -231,12 +231,6 @@ fn assert_warns_local(s: &Served, graph: &Path, source: &str) {
         s.initialize
     );
     let meta = &s.tools_list["result"]["_meta"]["wicked-estate/store"];
-    assert_eq!(
-        meta["team_store_overridden"],
-        json!(true),
-        "{}",
-        s.tools_list
-    );
     for key in ["warning", "notice"] {
         assert!(
             meta[key]
@@ -255,6 +249,46 @@ fn assert_warns_local(s: &Served, graph: &Path, source: &str) {
         );
         assert!(!text.contains("pg.invalid"), "the store URL leaked: {text}");
     }
+}
+
+/// What the server says about a set WICKED_STORE_URL that does not name Postgres.
+const IGNORED_URL: &str = "WICKED_STORE_URL is set but is not a postgres:// URL; it is ignored \
+                           and the local store is used";
+
+/// A local graph served beside a WICKED_STORE_URL that does not name Postgres: answered, and the
+/// warning is on stderr (once), in the `initialize` instructions and in the `tools/list` `_meta`,
+/// with no part of the value anywhere.
+fn assert_warns_ignored_url(s: &Served, why: &str) {
+    assert_eq!(s.search["resolved"], json!(true), "{why}: {}", s.search);
+    assert!(s.stderr.contains(IGNORED_URL), "{why}: {}", s.stderr);
+    assert_eq!(
+        s.stderr.matches("[wicked-estate] WARNING:").count(),
+        1,
+        "{why}: {}",
+        s.stderr
+    );
+    assert!(
+        s.initialize["result"]["instructions"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(IGNORED_URL),
+        "{why}: {}",
+        s.initialize
+    );
+    let meta = &s.tools_list["result"]["_meta"]["wicked-estate/store"];
+    assert!(
+        meta["warning"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(IGNORED_URL),
+        "{why}: {}",
+        s.tools_list
+    );
+    let text = all_text(s);
+    assert!(
+        !text.contains(SECRET) && !text.contains("pg.invalid") && !text.contains("@h/d"),
+        "{why}: the store URL leaked: {text}"
+    );
 }
 
 /// A served graph with no store warning on any surface.
@@ -382,22 +416,27 @@ fn a_credential_never_reaches_any_surface() {
     }
     let graph = home.path().join("graph.db");
     seed(&graph);
-    // A non-Postgres store URL is not a team store: served (from --db, WICKED_ESTATE_DB or the
-    // default graph), no warning, never echoed.
+    // A store URL that does not name Postgres is not a team store: the local graph is served
+    // (from --db, WICKED_ESTATE_DB or the default graph) with a warning, never silently, and the
+    // value is never echoed.
     std::fs::create_dir(home.path().join(".wicked-estate")).unwrap();
     seed(&home.path().join(".wicked-estate/graph.db"));
-    let mysql = ("WICKED_STORE_URL", "mysql://u:t3am-s3cret@h/d");
-    for (args, env) in [
-        (vec!["--db", graph.to_str().unwrap()], vec![mysql]),
-        (
-            vec![],
-            vec![mysql, ("WICKED_ESTATE_DB", graph.to_str().unwrap())],
-        ),
-        (vec![], vec![mysql]),
+    for url in [
+        "postgress://wicked:t3am-s3cret@pg.invalid/estate?schema=estate_graph",
+        "mysql://u:t3am-s3cret@h/d",
     ] {
-        let s = served(home.path(), &args, &env);
-        assert_no_store_warning(&s, &format!("a mysql:// store URL, {args:?}"));
-        assert!(!all_text(&s).contains(SECRET), "{}", all_text(&s));
+        let not_pg = ("WICKED_STORE_URL", url);
+        for (args, env) in [
+            (vec!["--db", graph.to_str().unwrap()], vec![not_pg]),
+            (
+                vec![],
+                vec![not_pg, ("WICKED_ESTATE_DB", graph.to_str().unwrap())],
+            ),
+            (vec![], vec![not_pg]),
+        ] {
+            let s = served(home.path(), &args, &env);
+            assert_warns_ignored_url(&s, &format!("{url}, {args:?}"));
+        }
     }
     // A Postgres pin with an uppercase scheme is refused naming the pin, not opened as a path.
     let upper = TEAM_URL.replacen("postgres", "POSTGRES", 1);

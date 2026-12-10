@@ -831,8 +831,9 @@ pub struct ServerStatus {
     /// The tools stay advertised; every call is refused with this reason, and the `initialize`
     /// `instructions` and the `tools/list` `_meta` carry it. `None` = the graph is served.
     pub graph_unavailable: Option<String>,
-    /// Set when a local `--db` or `WICKED_ESTATE_DB` outranks the team store `WICKED_STORE_URL`
-    /// (wicked-estate#725): the server serves that local store, not the shared team store. Never
+    /// Set when a local store is served while `WICKED_STORE_URL` is set (wicked-estate#725): a
+    /// local `--db` or `WICKED_ESTATE_DB` outranks the team store, or the variable does not name
+    /// Postgres and is ignored. Never
     /// silent: it rides the `initialize` `instructions` and the `tools/list` `_meta`. Carries no
     /// URL or credential.
     pub store_warning: Option<String>,
@@ -858,7 +859,7 @@ impl ServerStatus {
         self
     }
 
-    /// This status with the team-store override `warning` reported (wicked-estate#725).
+    /// This status with the store-selection `warning` reported (wicked-estate#725).
     pub fn with_store_warning(mut self, warning: impl Into<String>) -> Self {
         self.store_warning = Some(warning.into());
         self
@@ -1539,7 +1540,6 @@ fn tools_list_unified(
     }
     if let Some(warning) = &status.store_warning {
         result["_meta"]["wicked-estate/store"] = json!({
-            "team_store_overridden": true,
             "warning": warning,
             "notice": store_notice(warning),
         });
