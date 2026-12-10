@@ -290,26 +290,29 @@ impl MemoryEngine {
     }
 
     /// Learning: record a reinforcement (or contradiction) on a memory. Raises/lowers its Wilson
-    /// confidence (→ salience → recall rank). Idempotent re-upsert of the node.
+    /// confidence (→ salience → recall rank). Idempotent re-upsert of the node. Serialized against
+    /// the store's other memory writers (B2), so concurrent reinforcements all count.
     pub fn reinforce(&mut self, id: &SymbolId, positive: bool, now: i64) -> Result<()> {
-        let Some(node) = self.store.get_node(id)? else {
-            return Ok(());
-        };
-        if memory_lock(&node).is_some() {
-            return Ok(());
-        }
-        let Some(mut m) = Memory::from_node(&node) else {
-            return Ok(());
-        };
-        m.reinforce_total += 1;
-        if positive {
-            m.reinforce_pos += 1;
-        }
-        m.access_count += 1;
-        m.last_access = now;
-        self.store.upsert_nodes(&[m.to_node()])?;
-        self.ext.upsert(&m)?; // keep the sidecar index in sync (PR-1)
-        Ok(())
+        self.serialized(|eng, side| {
+            let Some(node) = eng.store.get_node(id)? else {
+                return Ok(());
+            };
+            if memory_lock(&node).is_some() {
+                return Ok(());
+            }
+            let Some(mut m) = Memory::from_node(&node) else {
+                return Ok(());
+            };
+            m.reinforce_total += 1;
+            if positive {
+                m.reinforce_pos += 1;
+            }
+            m.access_count += 1;
+            m.last_access = now;
+            eng.store.upsert_nodes(&[m.to_node()])?;
+            side.upsert(&m); // keep the sidecar index in sync (PR-1)
+            Ok(())
+        })
     }
 
     /// Promote well-reinforced semantic facts to the procedural tier (T3) as skills.

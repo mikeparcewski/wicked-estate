@@ -2248,7 +2248,69 @@ impl PostgresStore {
         }
         Ok(())
     }
+
+    /// [`crate::DomainStore::begin_serialized_write`] on Postgres: open the batch transaction
+    /// (refused when one is already open), then take the `writer` lock of this store for it
+    /// (B2/C6). The lock is
+    /// transaction-scoped, so `commit_batch`/`rollback_batch` (or a dropped connection) releases
+    /// it. Its wait is bounded like SQLite's `busy_timeout` (30 s): `lock_timeout` is set for the
+    /// rest of this transaction, and a writer still waiting then is refused as `WRITER-BUSY`.
+    pub fn begin_serialized_write(&mut self, writer: &str) -> Result<()> {
+        // It starts the write: inside an open batch the caller's later commit would end an outer
+        // write early, releasing its lock mid-way, so a nested call is refused.
+        if self.batch_open() {
+            return Err(Error::Invalid(format!(
+                "begin_serialized_write({writer}) inside an open batch: a serialized write \
+                 must start its own transaction"
+            )));
+        }
+        self.begin_batch()?;
+        // The key names this store's own schema (its search_path), not `current_schema()`,
+        // which a session could leave NULL and so lock nothing.
+        let key = format!("wicked-estate:writer:{writer}:{}", self.search_path);
+        let locked = self.conn().and_then(|mut h| {
+            rt_block(async {
+                let c = h.as_conn();
+                sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+                    .bind(WRITER_LOCK_TIMEOUT)
+                    .execute(&mut *c)
+                    .await?;
+                sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                    .bind(&key)
+                    .execute(&mut *c)
+                    .await
+            })
+            .map_err(|e| {
+                // WRITER-BUSY is a refusal, like the SQLite writer lock's (writer_lock.rs).
+                if e.as_database_error()
+                    .and_then(|d| d.code())
+                    .is_some_and(|c| c == "55P03")
+                {
+                    Error::Invalid(format!(
+                        "WRITER-BUSY: another {writer} writer held this store for \
+                         {WRITER_LOCK_TIMEOUT}; refused instead of interleaving writes"
+                    ))
+                } else {
+                    st(e)
+                }
+            })
+        });
+        // A failed lock leaves the batch aborted: end it here, so the store stays usable.
+        if let Err(e) = locked {
+            if let Err(rollback) = self.rollback_batch() {
+                return Err(Error::Storage(format!(
+                    "{e}; rolling the batch back also failed ({rollback})"
+                )));
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
 }
+
+/// How long [`PostgresStore::begin_serialized_write`] waits for the writer lock: SQLite's
+/// `busy_timeout` (30 000 ms).
+const WRITER_LOCK_TIMEOUT: &str = "30s";
 
 impl GraphWrite for PostgresStore {
     fn begin_batch(&mut self) -> Result<()> {

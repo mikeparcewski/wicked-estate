@@ -10579,6 +10579,7 @@ dependencies = [
  "tempfile",
  "uuid",
  "wicked-estate-core",
+ "wicked-estate-memory",
  "wicked-estate-memory-core",
  "wicked-estate-overlay",
  "wicked-estate-retrieve",
