@@ -30,10 +30,10 @@ fn rig() -> Rig {
         graph: SqliteStore::in_memory().unwrap(),
         mem: MemoryEngine::in_memory()
             .unwrap()
-            .with_xedge_store(Arc::clone(&xedge)),
+            .with_xedge_store(xedge.clone()),
         know: wicked_estate_knowledge::testing::engine()
             .unwrap()
-            .with_xedge_store(Arc::clone(&xedge)),
+            .with_xedge_store(xedge.clone()),
         xedge,
     }
 }

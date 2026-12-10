@@ -29,6 +29,6 @@ tempfile = "3"
 [features]
 default = []
 cross = ["dep:tokio", "wicked-estate-store/pool"]
-postgres = ["wicked-estate-store/postgres"]
+postgres = ["wicked-estate-store/postgres", "wicked-estate-overlay/postgres"]
 semantic = ["wicked-estate-retrieve/model2vec"]
 semantic-bge = ["wicked-estate-retrieve/fastembed"]

@@ -48,7 +48,8 @@ use wicked_estate_core::{
     refs::UnresolvedRef, repo::RepoInfo, semantics::NodeSemantics, symbol::SymbolId,
 };
 
-use crate::xedge::{MEMORY_EPOCH, XEdge, XedgeReader};
+use crate::seam::XedgeRead;
+use crate::xedge::{MEMORY_EPOCH, XEdge};
 
 /// The estate engine tag — the only engine whose endpoints carry a non-vacuous epoch (its intern is
 /// append-only; reuse-after-delete bumps `symbol_epoch`). All other engines treated as epoch-0.
@@ -146,7 +147,7 @@ pub struct OverlayReader<'a, H: GraphRead + ?Sized> {
     /// The home engine tag (`"estate"` / `"memory"` / …) — the engine `home` actually backs.
     home_engine: &'static str,
     /// The cross-store edge overlay (cheap owned clone).
-    xedge: XedgeReader,
+    xedge: Arc<dyn XedgeRead>,
     /// Foreign engine pools, by engine tag. The FOLD methods drive these via `with_read_inline`
     /// behind the object-safe [`ForeignEngine`] seam.
     others: Arc<ForeignPools>,
@@ -163,7 +164,7 @@ impl<'a, H: GraphRead + ?Sized> OverlayReader<'a, H> {
     pub fn new(
         home: &'a H,
         home_engine: &'static str,
-        xedge: XedgeReader,
+        xedge: Arc<dyn XedgeRead>,
         others: Arc<ForeignPools>,
         cross_edge_kinds: Vec<String>,
         budget: CrossBudget,

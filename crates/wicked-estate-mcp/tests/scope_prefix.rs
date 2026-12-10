@@ -66,10 +66,10 @@ fn seeded() -> (MemStore, MemoryEngine, KnowledgeEngine) {
     let xedge = Arc::new(XedgeStore::in_memory().unwrap());
     let mut memory = MemoryEngine::in_memory()
         .unwrap()
-        .with_xedge_store(Arc::clone(&xedge));
+        .with_xedge_store(xedge.clone());
     let mut knowledge = wicked_estate_knowledge::testing::engine()
         .unwrap()
-        .with_xedge_store(Arc::clone(&xedge));
+        .with_xedge_store(xedge.clone());
     for (scope, content) in [
         ("", "root wicked garden fact"),
         (

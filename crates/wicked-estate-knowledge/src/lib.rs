@@ -31,7 +31,7 @@ pub use shape::{
 pub use source::{
     CatalogError, CatalogPage, ReplaceReport, SourceDoc, SourceGeneration, SourceSection,
 };
-pub use wicked_estate_overlay::{XEdge, XedgeStore};
+pub use wicked_estate_overlay::{XEdge, XedgeRead, XedgeStore, XedgeWrite};
 
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -206,7 +206,7 @@ pub fn tool_defs() -> Value {
 /// method) per JSON-RPC 2.0 §4.1.
 pub fn handle_request(
     engine: &mut KnowledgeEngine,
-    xedge: &XedgeStore,
+    xedge: &dyn XedgeWrite,
     now: i64,
     req: &Value,
 ) -> Option<Value> {
@@ -259,7 +259,7 @@ pub fn handle_request(
 
 fn handle_call(
     engine: &mut KnowledgeEngine,
-    xedge: &XedgeStore,
+    xedge: &dyn XedgeWrite,
     now: i64,
     id: &Value,
     req: &Value,
