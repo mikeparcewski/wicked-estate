@@ -162,11 +162,18 @@ fn postgres_backend_round_trips() {
             .unwrap()
             .as_nanos()
     );
+    // A schema of the run's own (every Postgres open names its schema).
+    let schema = wicked_estate_store::PgSchema::for_store(
+        wicked_estate_store::PgStoreKind::Knowledge,
+        Some(&tag),
+    )
+    .expect("schema name");
     let store: Box<dyn DomainStore> =
-        Box::new(wicked_estate_store::PostgresStore::open(&url).expect("open postgres"));
+        Box::new(wicked_estate_store::PostgresStore::open(&url, &schema).expect("open postgres"));
+    let sep = if url.contains('?') { '&' } else { '?' };
     round_trip(
         store,
-        &url,
+        &format!("{url}{sep}schema={schema}"),
         &tag,
         false,
         pg_xedge(&url, "estate_xedge_ktest_pg"),

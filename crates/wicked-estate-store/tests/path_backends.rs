@@ -533,7 +533,10 @@ fn path_between_on_postgres_matches_the_embedded_backends() {
     let id = |i: usize| format!("{tag}-a{i}");
     let nodes: Vec<Node> = (0..=4).map(|i| named_node(&id(i), &id(i))).collect();
     let edges: Vec<Edge> = (0..4).map(|i| edge(&id(i), &id(i + 1))).collect();
-    let mut pg = wicked_estate_store::PostgresStore::open(&url).expect("open postgres store");
+    // Its own schema: the per-run tag keeps rows apart, and the schema keeps the tables apart.
+    let schema = wicked_estate_store::PgSchema::parse("conf_path_backends").expect("schema name");
+    let mut pg =
+        wicked_estate_store::PostgresStore::open(&url, &schema).expect("open postgres store");
     load(&mut pg, &nodes, &edges);
     let sq = sqlite(&nodes, &edges);
 

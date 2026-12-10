@@ -79,7 +79,7 @@ run keeps the same graph:
 ```bash
 export WICKED_ESTATE_DB="$PWD/.wicked-estate/graph.db"   # local runs use this
 export WICKED_RUNTIME=team                               # team runs use the URL
-export WICKED_STORE_URL=postgres://…
+export WICKED_STORE_URL=postgres://…?schema=<name>
 wicked-estate stats                                      # the shared store
 ```
 
@@ -93,11 +93,48 @@ below). With `--db`, it warns and serves the local store.
 WICKED_PG_PASSWORD=change-me docker compose -f deploy/docker-compose.team.yml up -d
 
 export WICKED_RUNTIME=team
-export WICKED_STORE_URL=postgres://wicked:$WICKED_PG_PASSWORD@<host>:5432/wicked_estate
+export WICKED_STORE_URL="postgres://wicked:$WICKED_PG_PASSWORD@<host>:5432/wicked_estate?schema=estate_graph__<repo>_<hash>"
 ```
 
-The store creates its own schema on first open (`CREATE TABLE IF NOT EXISTS`
-DDL in `PostgresStore::open`); there is no separate migration step.
+One team database holds one Postgres schema per store kind (graph, memory,
+knowledge, xedge) and per repo. Every Postgres store spec names its schema as a
+`schema` query parameter, and a spec without one is refused (no schema is ever
+assumed, and nothing falls back to `public`). The naming rule is `PgSchema::for_store` in the store crate:
+
+| Store | Schema |
+|---|---|
+| memory, knowledge, xedge (team-wide) | `estate_memory`, `estate_knowledge`, `estate_xedge` |
+| any kind for one repo (a graph always is) | `estate_<kind>__<slug>_<hash>`. The repo key is trimmed of whitespace first. `<hash>` is the first 8 hex digits of the SHA-1 of the trimmed key's UTF-8 bytes. `<slug>` keeps the key's ASCII letters and digits, lowercased; every run of other characters (non-ASCII included) becomes one `_`; it is cut to `63 - len("estate_<kind>__") - 9` bytes, then leading and trailing `_` are removed. When nothing is left, the name is `estate_<kind>__<hash>`. |
+
+An explicit name is 1-63 bytes of `[a-z0-9_]`, starts with a letter or `_`,
+and does not start with `pg_`. Until the CLI and the MCP server derive the
+schema from the store kind and the repo themselves, a team `WICKED_STORE_URL`
+names the graph schema as above.
+
+A writable open creates its schema and tables on first use (`CREATE SCHEMA` /
+`CREATE TABLE IF NOT EXISTS` in `PostgresStore::open`, serialized across
+processes); there is no separate migration step. An open of a store already at
+this build's DDL runs no DDL; after a DDL change, the next writable open runs it
+once.
+
+Grants for the app role (a missing grant fails the open and names it; there is
+no fallback):
+
+| Step | Needs |
+|---|---|
+| First create of a schema | `CREATE` on the database. Or an admin creates the schema and makes the app role its owner (`CREATE SCHEMA <name> AUTHORIZATION <app role>`). |
+| First create of the tables, and every later DDL upgrade | The app role owns the schema (and so the tables it creates). No database `CREATE`. |
+
+A read-only open
+(`PostgresStore::open_readonly`) runs no DDL and writes nothing: it refuses a
+schema that is missing a store table, and every transaction it starts is read-only.
+It checks that the tables exist, not the DDL version or the columns: a store an
+older build wrote opens read-only, and a query that needs a column the store
+lacks fails when it runs. Opening the store writable once brings it up to date.
+A process keeps one connection pool per team URL (at most 8 connections, idle
+ones closed after 60 s), shared by every store it opens there. Statements see
+their store's schema only: `search_path` is that schema, then `pg_temp`, without
+`public`.
 
 ## What team mode covers today (honest matrix)
 

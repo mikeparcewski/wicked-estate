@@ -55,7 +55,8 @@ NO_POSTGRES_FEATURE = "requires the 'postgres' feature"
 # Nothing listens on port 1: a build with the feature fails to connect. sqlx retries a refused
 # connect until its pool's acquire timeout (30 s at its defaults), then reports a pool timeout.
 # The password is made up; the probe checks that a failed connect does not print it.
-POSTGRES_PROBE = "postgres://smoke:probe-password-703@127.0.0.1:1/smoke"  # ggignore: made-up test value
+# The spec names a schema: a Postgres spec without one is refused before any connect.
+POSTGRES_PROBE = "postgres://smoke:probe-password-703@127.0.0.1:1/smoke?schema=smoke"  # ggignore: made-up test value
 # The CLI's error exit. A wrapper failure (docker: 125), a panic (101) or a usage error (2) is not
 # the store failing to connect.
 CLI_ERROR_EXIT = 1

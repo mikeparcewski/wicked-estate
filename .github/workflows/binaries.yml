@@ -246,4 +246,4 @@ jobs:
           v=${v%-${{ matrix.target }}}
           python3 scripts/smoke-binary.py "$dir" "$v" \
             --exec-prefix "docker run --rm -i --network host -v $dir:$dir -w $dir/smoke-work ${{ matrix.image }}" \
-            --postgres-url "postgres://wicked:smoke-pg-password-703@127.0.0.1:55432/estate_smoke?sslmode=require"
+            --postgres-url "postgres://wicked:smoke-pg-password-703@127.0.0.1:55432/estate_smoke?sslmode=require&schema=estate_smoke"

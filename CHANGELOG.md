@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Changed
+
+| Item | Change |
+|---|---|
+| Team Postgres, one schema per store (X2, D-2/D-3) | One team database now holds one schema per store kind (graph, memory, knowledge, xedge) and per repo. `PostgresStore::open(url, &PgSchema)` and every factory spec name the schema (`postgres://…/db?schema=<name>`); a spec without one is refused before any connection, and its error never repeats the URL. The naming rule is `PgSchema::for_store`: `estate_<kind>`, or `estate_<kind>__<slug>_<hash>` for a repo (a graph is always per repo). Names are validated and quoted. Statements see their schema only (`search_path` is the schema, then `pg_temp`, without `public`). The support and semantics advisory locks are per schema, so stores in one database never wait on each other. **Breaking for team users:** a `WICKED_STORE_URL` must now carry `?schema=` until the CLI and the MCP server derive it. The MCP server's store-collision guard compares Postgres stores by host, port, database and schema, with the URL overrides the driver reads and some of its defaults (`store_key`; see Known limits). |
+| Read-only Postgres open (A5) | `PostgresStore::open_readonly` runs no DDL and no meta write, refuses a schema that is missing a store table, and makes every session and batch read-only. It checks that the tables exist, not the DDL version or the columns (see Known limits). |
+| One pool per process (A6) | Every Postgres store a process opens on one URL shares one pool: at most 8 connections, idle ones closed after 60 s, a 30 s acquire timeout. Before, each open made its own pool at the driver defaults (10 connections each). |
+| Redaction epochs on Postgres (B4) | A writable open of an empty Postgres store records `redaction_epoch` and `text_redaction_epoch`, as SQLite does, and `PostgresStore` answers `redaction_pending` (a code graph with no current epoch) instead of always false. |
+| Postgres DDL once per change | A writable open of a store already at this build's DDL runs no DDL and takes no lock: it reads the DDL version (`schema_ddl_sha1` in `meta`, the SHA-1 of the DDL text). Before, every open ran `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`, which takes ACCESS EXCLUSIVE, so each process start briefly blocked the store. When the version differs, the DDL runs under a per-schema advisory lock and the version is re-checked inside it. |
+
 ### Fixed
 
 | Issue | Correction | Fix |
@@ -19,6 +29,8 @@
 
 | Area | W | Behavior |
 |---|---|---|
+| Read-only Postgres open of an older store (A5) | W6 | `open_readonly` checks that the store's tables exist, not its DDL version or columns. A store an older build wrote opens read-only, and a query that needs a column the store lacks fails when it runs. Opening the store writable once brings it up to date. |
+| Postgres store identity in the MCP collision guard (X2) | W4 | `store_key` applies only the defaults `PGHOST` or `localhost`, `PGPORT` or 5432, `PGUSER`, and `PGDATABASE` or the user. It does not apply the driver's `PGHOSTADDR`, OS user name or Unix-socket host defaults. So a spec that spells one of those values out and a spec that leaves it to the driver get different keys, and the guard does not report them as one store. |
 | `MemStore` removed (C1) | W4 | Out-of-tree code that imports `wicked_estate_memory::MemStore` no longer compiles. It must import `wicked_estate_store::DomainStore` instead, and implement `rollback_batch`, `meta_get` and `data_version` if it implements the trait. |
 | Postgres cross-edge store (C5) | W4 | Where SQLite accepts it and Postgres cannot, a write errors instead of landing: a text value with a NUL byte (Postgres `TEXT` cannot hold one), and an id or key over Postgres's B-tree entry limit (about 2.7 KB after compression; the knowledge plane allows ids up to 4096 bytes). The Postgres graph store keys its nodes and edges on the same text, so it has the same limit. |
 
