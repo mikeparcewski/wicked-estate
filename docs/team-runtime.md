@@ -93,24 +93,18 @@ below). With `--db`, it warns and serves the local store.
 WICKED_PG_PASSWORD=change-me docker compose -f deploy/docker-compose.team.yml up -d
 
 export WICKED_RUNTIME=team
-export WICKED_STORE_URL=postgres://wicked:$WICKED_PG_PASSWORD@<host>:5432/wicked_estate
+export WICKED_STORE_URL="postgres://wicked:$WICKED_PG_PASSWORD@<host>:5432/wicked_estate?schema=estate_graph__<repo>_<hash>"
 ```
 
 One team database holds one Postgres schema per store kind (graph, memory,
 knowledge, xedge) and per repo. Every Postgres store spec names its schema as a
 `schema` query parameter, and a spec without one is refused (no schema is ever
-assumed, and nothing falls back to `public`):
-
-```bash
-export WICKED_STORE_URL="postgres://wicked:$WICKED_PG_PASSWORD@<host>:5432/wicked_estate?schema=estate_graph__<repo>_<hash>"
-```
-
-The naming rule is `PgSchema::for_store` in the store crate:
+assumed, and nothing falls back to `public`). The naming rule is `PgSchema::for_store` in the store crate:
 
 | Store | Schema |
 |---|---|
 | memory, knowledge, xedge (team-wide) | `estate_memory`, `estate_knowledge`, `estate_xedge` |
-| any kind for one repo (a graph always is) | `estate_<kind>__<slug>_<hash>`: `<slug>` is the repo key lowercased, every run of other characters turned into one `_`, cut to fit 63 bytes; `<hash>` is the first 8 hex digits of the SHA-1 of the trimmed repo key |
+| any kind for one repo (a graph always is) | `estate_<kind>__<slug>_<hash>`. The repo key is trimmed of whitespace first. `<hash>` is the first 8 hex digits of the SHA-1 of the trimmed key's UTF-8 bytes. `<slug>` keeps the key's ASCII letters and digits, lowercased; every run of other characters (non-ASCII included) becomes one `_`; it is cut to `63 - len("estate_<kind>__") - 9` bytes, then leading and trailing `_` are removed. When nothing is left, the name is `estate_<kind>__<hash>`. |
 
 An explicit name is 1-63 bytes of `[a-z0-9_]`, starts with a letter or `_`,
 and does not start with `pg_`. Until the CLI and the MCP server derive the
@@ -124,7 +118,8 @@ processes); there is no separate migration step. A read-only open
 schema that does not hold a store, and every transaction it starts is read-only.
 A process keeps one connection pool per team URL (at most 8 connections, idle
 ones closed after 60 s), shared by every store it opens there. Statements see
-their store's schema only: `search_path` is that schema, without `public`.
+their store's schema only: `search_path` is that schema, then `pg_temp`, without
+`public`.
 
 ## What team mode covers today (honest matrix)
 

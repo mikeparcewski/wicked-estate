@@ -48,9 +48,11 @@ fn a_postgres_store_url_is_never_printed() {
         eprintln!("team_runtime_pg_cli: TEST_POSTGRES_URL not set — skipping");
         return;
     };
-    // A store spec names its schema (one team database, one schema per store and repo).
+    // A store spec names its schema (one team database, one schema per store and repo). One per
+    // run, so a schema an earlier run indexed (another temp dir) is never this run's.
     let sep = if bare.contains('?') { '&' } else { '?' };
-    let url = format!("{bare}{sep}schema=estate_team_cli");
+    let schema = format!("estate_team_cli_{}", std::process::id());
+    let url = format!("{bare}{sep}schema={schema}");
     let secret = password(&bare).to_string();
     let host = bare.split_once('@').unwrap().1.to_string();
     // A short password (CI's is `wicked`) also occurs in ordinary output (`wicked-estate`), so
@@ -62,7 +64,7 @@ fn a_postgres_store_url_is_never_printed() {
     };
     // The same credentials against a port nothing listens on: the connect error is printed.
     let (userinfo, _) = bare.rsplit_once('@').unwrap();
-    let refused = format!("{userinfo}@127.0.0.1:1/estate_test?schema=estate_team_cli");
+    let refused = format!("{userinfo}@127.0.0.1:1/estate_test?schema={schema}");
     let scratch = tempfile::tempdir().unwrap();
     let dir = scratch.path();
     std::fs::write(

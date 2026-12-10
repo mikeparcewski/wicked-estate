@@ -9,7 +9,8 @@
 #![cfg(feature = "postgres")]
 
 use wicked_estate_core::{
-    GraphRead, GraphWrite, Language, Location, Node, NodeKind, Span, SymbolId,
+    Edge, EdgeKind, GraphRead, GraphWrite, Language, Location, Node, NodeKind, ResolutionTier,
+    Span, SupportFact, SupportOwner, SymbolId,
 };
 use wicked_estate_store::open_store_ext;
 
@@ -80,12 +81,11 @@ impl Admin {
         )) == 1
     }
 
-    /// Server connections of this role to this database, the admin's own excluded.
-    fn connections(&self) -> i64 {
-        self.count(
-            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
-             AND usename = current_user AND pid <> pg_backend_pid()",
-        )
+    /// Server connections that name themselves `app` (their `application_name`).
+    fn connections(&self, app: &str) -> i64 {
+        self.count(&format!(
+            "SELECT count(*) FROM pg_stat_activity WHERE application_name = '{app}'"
+        ))
     }
 }
 
@@ -182,17 +182,20 @@ fn every_open_on_a_url_shares_one_pool() {
     for s in &names {
         admin.drop_schema(s);
     }
-    let before = admin.connections();
+    // Only this test's connections carry this name, whatever else uses the server.
+    let app = format!("pgf1_pool_{}", std::process::id());
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let url = format!("{url}{sep}application_name={app}");
     let mut stores = Vec::new();
     for s in &names {
         let st = open_store_ext(&spec(&url, s)).expect("open");
         st.stats().expect("read");
         stores.push(st);
     }
-    let added = admin.connections() - before;
+    let held = admin.connections(&app);
     assert!(
-        added <= 2,
-        "6 stores on one URL hold {added} new server connections (want one pool, at most 2)"
+        (1..=2).contains(&held),
+        "6 stores on one URL hold {held} server connections (want one pool, at most 2)"
     );
     drop(stores);
     for s in &names {
@@ -260,6 +263,16 @@ fn a_code_graph_without_an_epoch_is_pending_and_not_restamped() {
         "a code graph with no epoch is pending"
     );
     drop(st);
+    // A memory or knowledge store (nodes, no file and no indexed root) is not a code graph: it
+    // is never pending on the code-graph epoch.
+    admin.exec(&format!("DELETE FROM \"{s}\".files"));
+    let st = open_store_ext(&spec(&url, &s)).expect("reopen");
+    assert!(st.stats().unwrap().node_count > 0);
+    assert!(
+        !st.redaction_pending(),
+        "a text store is pending on the code epoch"
+    );
+    drop(st);
     admin.drop_schema(&s);
 }
 
@@ -293,6 +306,15 @@ fn a_read_only_open_never_creates_a_schema() {
         0,
         "the read-only open created tables"
     );
+    // A store missing one table is refused too, and the error names the table.
+    admin.drop_schema(&s);
+    drop(wicked_estate_store::PostgresStore::open(&url, &schema).expect("writable open"));
+    admin.exec(&format!("DROP TABLE \"{s}\".edge_history"));
+    let err = match wicked_estate_store::PostgresStore::open_readonly(&url, &schema) {
+        Ok(_) => panic!("a read-only open of a store missing a table succeeded"),
+        Err(e) => e.to_string(),
+    };
+    assert!(err.contains("missing: edge_history"), "{err}");
     admin.drop_schema(&s);
 }
 
@@ -392,6 +414,13 @@ fn the_pool_outlives_a_callers_runtime() {
     let s = schema_name("rt");
     admin.drop_schema(&s);
     let schema = wicked_estate_store::PgSchema::parse(&s).unwrap();
+    // A URL no earlier test used, so this test's first open creates the pool, inside the
+    // runtime that ends below.
+    let url = format!(
+        "{url}{}application_name=pgf1_rt_{}",
+        if url.contains('?') { '&' } else { '?' },
+        std::process::id()
+    );
     let first = {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -467,4 +496,202 @@ fn concurrent_first_opens_of_a_schema_all_succeed() {
         }
         admin.drop_schema(&s);
     }
+}
+
+/// Batches hand pooled connections from store to store with no ordinary checkout between them:
+/// schema A's batch, then schema B's, then a read-only batch, then a writable one. Each batch
+/// sets its own schema and access mode, so every row lands in its own schema and the read-only
+/// batch never writes.
+#[test]
+fn batches_never_inherit_another_stores_schema_or_mode() {
+    let Some(url) = url() else { return };
+    let _g = LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let admin = Admin::new(&url);
+    let (a, b) = (schema_name("hand_a"), schema_name("hand_b"));
+    admin.drop_schema(&a);
+    admin.drop_schema(&b);
+    let (sa, sb) = (
+        wicked_estate_store::PgSchema::parse(&a).unwrap(),
+        wicked_estate_store::PgSchema::parse(&b).unwrap(),
+    );
+    let mut wa = wicked_estate_store::PostgresStore::open(&url, &sa).expect("open a");
+    let mut wb = wicked_estate_store::PostgresStore::open(&url, &sb).expect("open b");
+    let mut ro = wicked_estate_store::PostgresStore::open_readonly(&url, &sa).expect("ro a");
+    for i in 0..6 {
+        wa.begin_batch().unwrap();
+        wa.upsert_nodes(&[node(&format!("a{i}"))]).unwrap();
+        wa.commit_batch().unwrap();
+        wb.begin_batch().unwrap();
+        wb.upsert_nodes(&[node(&format!("b{i}"))]).unwrap();
+        wb.commit_batch().unwrap();
+        ro.begin_batch().unwrap();
+        let err = ro
+            .upsert_nodes(&[node(&format!("ro{i}"))])
+            .expect_err("a read-only batch wrote");
+        assert!(err.to_string().contains("read-only transaction"), "{err}");
+        ro.rollback_batch().unwrap();
+        wb.begin_batch().unwrap();
+        wb.upsert_nodes(&[node(&format!("b_after_ro{i}"))])
+            .unwrap_or_else(|e| panic!("round {i}: a writable batch after a read-only one: {e}"));
+        wb.commit_batch().unwrap();
+    }
+    let count = |schema: &str, like: &str| {
+        admin.count(&format!(
+            "SELECT count(*) FROM \"{schema}\".nodes WHERE symbol LIKE 'pgf1:{like}%'"
+        ))
+    };
+    assert_eq!(count(&a, "a"), 6, "schema a");
+    assert_eq!(count(&a, "b"), 0, "schema a holds b's rows");
+    assert_eq!(count(&b, "b"), 12, "schema b");
+    assert_eq!(count(&b, "a"), 0, "schema b holds a's rows");
+    assert_eq!(
+        count(&a, "ro") + count(&b, "ro"),
+        0,
+        "the read-only batch wrote"
+    );
+    drop((wa, wb, ro));
+    admin.drop_schema(&a);
+    admin.drop_schema(&b);
+}
+
+/// The support and semantics advisory locks are per store. A writer in schema B is never
+/// blocked by schema A's exclusive support lock, held by A's open batch. (Before, the lock key
+/// was one constant for the whole database: B waited on A, and a caller holding A's batch
+/// while writing B hung, with nothing for Postgres's deadlock detector to see.)
+#[test]
+fn one_stores_batch_lock_never_blocks_another_store() {
+    let Some(url) = url() else { return };
+    let _g = LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let admin = Admin::new(&url);
+    let (a, b) = (schema_name("lock_a"), schema_name("lock_b"));
+    admin.drop_schema(&a);
+    admin.drop_schema(&b);
+    let open = |s: &str| {
+        wicked_estate_store::PostgresStore::open(
+            &url,
+            &wicked_estate_store::PgSchema::parse(s).unwrap(),
+        )
+        .expect("open")
+    };
+    let (mut sa, mut sb) = (open(&a), open(&b));
+    let edge = || {
+        Edge::new(
+            SymbolId("pgf1:src".into()),
+            SymbolId("pgf1:dst".into()),
+            EdgeKind::Calls,
+            ResolutionTier::Scip,
+            "scip-typescript",
+        )
+    };
+    let owner = SupportOwner::new("pgf1", "snap").unwrap();
+    let fact = SupportFact::from_edge(edge()).expect("fact");
+    sa.begin_batch().unwrap();
+    // A's batch now holds A's support lock EXCLUSIVE until it commits.
+    sa.replace_edge_supports(&owner, 1, &[fact]).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        // `upsert_edges` takes the support lock SHARED first.
+        let _ = tx.send(sb.upsert_edges(&[edge()]).map_err(|e| e.to_string()));
+        sb
+    });
+    let got = rx.recv_timeout(std::time::Duration::from_secs(10));
+    // Release A either way, so a blocked writer finishes and the test never hangs.
+    sa.commit_batch().unwrap();
+    let sb = writer.join().expect("writer thread");
+    match got {
+        Ok(r) => r.expect("schema b's write"),
+        Err(_) => panic!("schema b's write waited on schema a's batch lock"),
+    }
+    assert_eq!(sb.all_edges().unwrap().len(), 1);
+    drop((sa, sb));
+    admin.drop_schema(&a);
+    admin.drop_schema(&b);
+}
+
+/// A writable open of a store already at this build's DDL runs no DDL: it takes no lock that
+/// conflicts with the store's writers. The probe is a transaction that holds ROW EXCLUSIVE (what
+/// every writer holds) on `nodes` and `unresolved_refs`. `ALTER TABLE ... ADD COLUMN IF NOT
+/// EXISTS` (ACCESS EXCLUSIVE) and `CREATE INDEX IF NOT EXISTS` (SHARE) on them would wait for it.
+/// The second half shows the probe catches DDL: with the version row gone, the open waits.
+#[test]
+fn a_second_open_of_a_current_store_runs_no_ddl() {
+    let Some(url) = url() else { return };
+    let _g = LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let admin = Admin::new(&url);
+    let probe = Admin::new(&url);
+    let s = schema_name("ddl_once");
+    admin.drop_schema(&s);
+    let schema = wicked_estate_store::PgSchema::parse(&s).unwrap();
+    drop(wicked_estate_store::PostgresStore::open(&url, &schema).expect("first open"));
+    assert_eq!(
+        admin.count(&format!(
+            "SELECT count(*) FROM \"{s}\".meta WHERE k = 'schema_ddl_sha1'"
+        )),
+        1,
+        "the first open records the DDL version"
+    );
+    // Open in a thread; Some(result) if it finished within `wait`.
+    let open_within = |wait: std::time::Duration| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (url, schema) = (url.clone(), schema.clone());
+        let t = std::thread::spawn(move || {
+            let _ = tx.send(
+                wicked_estate_store::PostgresStore::open(&url, &schema)
+                    .map(drop)
+                    .map_err(|e| e.to_string()),
+            );
+        });
+        (rx.recv_timeout(wait).ok(), t, rx)
+    };
+    let hold = || {
+        let mut tx = probe.rt.block_on(probe.pool.begin()).expect("probe tx");
+        probe
+            .rt
+            .block_on(
+                sqlx::query(&format!(
+                    "LOCK TABLE \"{s}\".nodes, \"{s}\".unresolved_refs IN ROW EXCLUSIVE MODE"
+                ))
+                .execute(&mut *tx),
+            )
+            .expect("probe lock");
+        tx
+    };
+
+    let tx = hold();
+    let (done, t, _rx) = open_within(std::time::Duration::from_secs(10));
+    probe.rt.block_on(tx.rollback()).unwrap();
+    t.join().unwrap();
+    match done {
+        Some(r) => r.expect("second open"),
+        None => panic!("a second open of a current store waited on a writer's lock (it ran DDL)"),
+    }
+
+    admin.exec(&format!(
+        "DELETE FROM \"{s}\".meta WHERE k = 'schema_ddl_sha1'"
+    ));
+    let tx = hold();
+    let (done, t, rx) = open_within(std::time::Duration::from_secs(3));
+    assert!(
+        done.is_none(),
+        "with no DDL version the open ran DDL without waiting: the probe sees nothing"
+    );
+    probe.rt.block_on(tx.rollback()).unwrap();
+    t.join().unwrap();
+    rx.recv()
+        .expect("open result")
+        .expect("the open completes once the writer ends");
+    assert_eq!(
+        admin.count(&format!(
+            "SELECT count(*) FROM \"{s}\".meta WHERE k = 'schema_ddl_sha1'"
+        )),
+        1,
+        "the DDL run records the version again"
+    );
+    admin.drop_schema(&s);
 }

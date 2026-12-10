@@ -106,13 +106,16 @@ fn shared_pool(url: &str) -> Result<sqlx::PgPool> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     static POOLS: OnceLock<Mutex<HashMap<String, sqlx::PgPool>>> = OnceLock::new();
-    let mut pools = POOLS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(pool) = pools.get(url) {
+    let pools = || {
+        POOLS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    if let Some(pool) = pools().get(url) {
         return Ok(pool.clone());
     }
+    // Connected without the registry lock, so a slow server never stalls opens on other URLs.
     let options: sqlx::postgres::PgConnectOptions = url.parse().map_err(st)?;
     let pool = rt_block(
         sqlx::postgres::PgPoolOptions::new()
@@ -122,12 +125,28 @@ fn shared_pool(url: &str) -> Result<sqlx::PgPool> {
             .connect_with(options),
     )
     .map_err(st)?;
-    pools.insert(url.to_string(), pool.clone());
+    let mut registry = pools();
+    if let Some(first) = registry.get(url) {
+        // Another open on this URL connected first: keep its pool, close this one.
+        let first = first.clone();
+        drop(registry);
+        rt_block(pool.close());
+        return Ok(first);
+    }
+    registry.insert(url.to_string(), pool.clone());
     Ok(pool)
 }
 
-/// Point a pooled connection at this store: its schema ONLY (no `public`, so a table missing from
-/// the schema is an error, never another store's table) and its session mode. One round trip.
+/// The `search_path` of every statement of the store in `schema`: that schema, then `pg_temp`
+/// LAST. No `public`, so a table missing from the schema is an error, never another store's
+/// table. `pg_temp` is named because Postgres searches it FIRST when the path leaves it out, and
+/// a temporary table must never shadow a store table.
+fn store_search_path(schema: &crate::PgSchema) -> String {
+    format!("{}, pg_temp", schema.quoted())
+}
+
+/// Point a pooled connection at this store: its [`store_search_path`] and its session mode. One
+/// round trip.
 /// Postgres re-plans a cached statement when `search_path` changes, so the shared statement cache
 /// never runs a plan made for another schema.
 async fn session_setup(
@@ -238,16 +257,73 @@ fn checked_url(url: &str) -> Result<String> {
     Ok(url.to_string())
 }
 
-/// Create the store in `search_path` (a quoted schema name) on `conn`, whose session already
-/// points there: the schema, the tables, the initial `graph_version`, and on an empty store both
+/// The meta key recording the schema DDL a store was last brought up to: [`schema_ddl_version`].
+const SCHEMA_DDL_KEY: &str = "schema_ddl_sha1";
+
+/// This build's schema DDL version: the SHA-1 of [`SCHEMA`]. Any change to the DDL changes it,
+/// so a store is brought up once after the change, with no version number to remember to bump.
+fn schema_ddl_version() -> String {
+    format!("{:x}", Sha1::digest(SCHEMA.as_bytes()))
+}
+
+/// True when the store in `schema` is already at this build's DDL: its `meta` table exists (a
+/// catalog read) and records [`schema_ddl_version`]. Reads only, so it takes no table lock
+/// beyond ACCESS SHARE on `meta`. `conn`'s session points at the store already.
+async fn schema_current(
+    conn: &mut sqlx::PgConnection,
+    schema: &crate::PgSchema,
+    version: &str,
+) -> std::result::Result<bool, sqlx::Error> {
+    let has_meta: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c \
+           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+           WHERE n.nspname = $1 AND c.relname = 'meta' AND c.relkind IN ('r', 'p'))",
+    )
+    .bind(schema.name())
+    .fetch_one(&mut *conn)
+    .await?;
+    if !has_meta {
+        return Ok(false);
+    }
+    let recorded: Option<String> = sqlx::query_scalar("SELECT v FROM meta WHERE k = $1")
+        .bind(SCHEMA_DDL_KEY)
+        .fetch_optional(&mut *conn)
+        .await?;
+    Ok(recorded.as_deref() == Some(version))
+}
+
+/// Bring the store in `schema` up to this build's DDL, unless it already is. Runs under the
+/// schema's DDL advisory lock, and re-checks the version inside it: another process may have
+/// finished the DDL while this one waited.
+async fn create_store_if_needed(
+    conn: &mut sqlx::PgConnection,
+    schema: &crate::PgSchema,
+    version: &str,
+) -> std::result::Result<(), sqlx::Error> {
+    if schema_current(&mut *conn, schema, version).await? {
+        return Ok(());
+    }
+    create_store(&mut *conn, schema).await?;
+    // Recorded last: a DDL run that fails part way leaves the old version, so it runs again.
+    sqlx::query(
+        "INSERT INTO meta(k, v) VALUES($1, $2) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v",
+    )
+    .bind(SCHEMA_DDL_KEY)
+    .bind(version)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Create the store in `schema` on `conn`, whose session already points there: the schema, the tables, the initial `graph_version`, and on an empty store both
 /// redaction epochs (a store with no file, content or node row holds nothing written before the
 /// current policy; a store an older build wrote is left for the migration).
 async fn create_store(
     conn: &mut sqlx::PgConnection,
-    search_path: &str,
+    schema: &crate::PgSchema,
 ) -> std::result::Result<(), sqlx::Error> {
     use wicked_estate_core::redact as r;
-    sqlx::query(&format!("CREATE SCHEMA IF NOT EXISTS {search_path}"))
+    sqlx::query(&format!("CREATE SCHEMA IF NOT EXISTS {}", schema.quoted()))
         .execute(&mut *conn)
         .await?;
     // Run schema DDL statement by statement (see `split_ddl`).
@@ -536,7 +612,7 @@ pub struct PostgresStore {
     /// The process's pool for this store's URL ([`shared_pool`]), shared with every other store
     /// on that URL.
     pool: sqlx::PgPool,
-    /// This store's schema as a quoted identifier: the whole `search_path` of every statement.
+    /// The whole `search_path` of every statement ([`store_search_path`]).
     search_path: String,
     /// Opened with [`PostgresStore::open_readonly`]: every session and batch is read-only.
     read_only: bool,
@@ -639,24 +715,32 @@ impl PostgresStore {
 
     /// Open (or create) the store in `schema` of the team database at `url` (writable).
     ///
-    /// Creates the schema if it is absent, runs the schema DDL (`CREATE TABLE IF NOT EXISTS ...`)
-    /// in it, inserts the initial `graph_version=0` meta row if absent, and records both redaction
-    /// epochs on an empty store (B4, as `SqliteStore` does). Concurrent first opens of one schema
-    /// are serialized by a session advisory lock: `CREATE ... IF NOT EXISTS` races on Postgres.
-    /// The DDL is not one transaction: holding every table lock until the last statement would
-    /// deadlock against a writer whose batch is open.
+    /// A store already at this build's DDL ([`schema_ddl_version`] in `meta`) is opened with two
+    /// reads and no DDL, so a process start takes no lock that blocks the store's readers or
+    /// writers (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS` takes ACCESS EXCLUSIVE even when the
+    /// column exists). Otherwise the open creates the schema if it is absent, runs the schema DDL
+    /// (`CREATE TABLE IF NOT EXISTS ...`) in it, inserts the initial `graph_version=0` meta row if
+    /// absent, records both redaction epochs on an empty store (B4, as `SqliteStore` does), and
+    /// records the DDL version. That runs under a session advisory lock per schema, re-checked
+    /// inside it: concurrent `CREATE ... IF NOT EXISTS` race on Postgres. The DDL is not one
+    /// transaction: holding every table lock until the last statement would deadlock against a
+    /// writer whose batch is open.
     pub fn open(url: &str, schema: &crate::PgSchema) -> Result<Self> {
         let pool = shared_pool(&checked_url(url)?)?;
-        let search_path = schema.quoted();
+        let search_path = store_search_path(schema);
         rt_block(async {
             let mut conn = pool.acquire().await?;
             session_setup(&mut conn, &search_path, false).await?;
+            let version = schema_ddl_version();
+            if schema_current(&mut conn, schema, &version).await? {
+                return Ok(());
+            }
             let key = format!("wicked-estate:ddl:{}", schema.name());
             sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
                 .bind(&key)
                 .execute(&mut *conn)
                 .await?;
-            let created = create_store(&mut conn, &search_path).await;
+            let created = create_store_if_needed(&mut conn, schema, &version).await;
             let unlocked = sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
                 .bind(&key)
                 .execute(&mut *conn)
@@ -670,7 +754,9 @@ impl PostgresStore {
             Ok::<_, sqlx::Error>(())
         })
         .map_err(st)?;
-        Self::with_pool(pool, search_path, false)
+        let mut store = Self::with_pool(pool, search_path, false);
+        store.history_enabled = store.meta_get("history_enabled")?.is_some_and(|v| v == "1");
+        Ok(store)
     }
 
     /// Open the existing store in `schema` read-only (A5): no DDL, no schema creation, no meta
@@ -679,14 +765,20 @@ impl PostgresStore {
     /// The session flag is the app's own guard; a read-only database role is the deployment's.
     pub fn open_readonly(url: &str, schema: &crate::PgSchema) -> Result<Self> {
         let pool = shared_pool(&checked_url(url)?)?;
-        let store = Self::with_pool(pool, schema.quoted(), true)?;
+        let mut store = Self::with_pool(pool, store_search_path(schema), true);
+        // The tables themselves (ordinary or partitioned), looked up in the schema by name: a
+        // view, an index or a temporary table of the same name is not the store's table.
         let missing: Vec<String> = {
             let mut h = store.conn()?;
             rt_block(async {
                 let rows = sqlx::query(
-                    "SELECT t FROM unnest($1::text[]) AS t WHERE to_regclass(t) IS NULL",
+                    "SELECT t FROM unnest($1::text[]) AS t WHERE NOT EXISTS ( \
+                       SELECT 1 FROM pg_catalog.pg_class c \
+                       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                       WHERE n.nspname = $2 AND c.relname = t AND c.relkind IN ('r', 'p'))",
                 )
                 .bind(STORE_TABLES)
+                .bind(schema.name())
                 .fetch_all(h.as_conn())
                 .await?;
                 rows.iter()
@@ -703,26 +795,19 @@ impl PostgresStore {
                 missing.join(", ")
             )));
         }
+        store.history_enabled = store.meta_get("history_enabled")?.is_some_and(|v| v == "1");
         Ok(store)
     }
 
-    fn with_pool(pool: sqlx::PgPool, search_path: String, read_only: bool) -> Result<Self> {
-        let mut store = Self {
+    fn with_pool(pool: sqlx::PgPool, search_path: String, read_only: bool) -> Self {
+        Self {
             pool,
             search_path,
             read_only,
             redaction_guard: std::sync::Mutex::new(None),
             batch: std::sync::Mutex::new(None),
             history_enabled: false,
-        };
-        // Read history_enabled from meta (absent → OFF). A read-only open of a schema with no
-        // meta table fails here, and `open_readonly` names the missing tables instead.
-        store.history_enabled = match store.meta_get("history_enabled") {
-            Ok(v) => v.is_some_and(|v| v == "1"),
-            Err(_) if read_only => false,
-            Err(e) => return Err(e),
-        };
-        Ok(store)
+        }
     }
 
     /// True while this store holds a code graph written before the current redaction policy
@@ -1163,39 +1248,37 @@ async fn pg_key_supported(c: &mut sqlx::PgConnection, key: &EdgeKey) -> Result<b
 /// re-projection, first-support base capture). Transaction-scoped: it holds until the batch (or
 /// the replacement's own transaction) ends; outside a batch, base-plane statements autocommit and
 /// the shared lock protects only the statement it precedes.
-const SUPPORT_LOCK_KEY: i64 = 0x5453_3241; // "TS2A"
+///
+/// The key is per store ([`pg_schema_lock`]), so writers of two stores in one team database never
+/// wait on each other.
+const SUPPORT_LOCK: &str = "wicked-estate:support:";
+
+/// Take a per-store advisory lock for the current transaction: its key is the 64-bit hash of
+/// `label` and the schema the connection points at (`current_schema()`, the store's schema:
+/// `search_path` holds nothing else). Advisory locks are database-wide, so a constant key would
+/// make every store in a team database wait on every other.
+async fn pg_schema_lock(c: &mut sqlx::PgConnection, label: &str, exclusive: bool) -> Result<()> {
+    let sql = if exclusive {
+        "SELECT pg_advisory_xact_lock(hashtextextended($1 || current_schema(), 0))"
+    } else {
+        "SELECT pg_advisory_xact_lock_shared(hashtextextended($1 || current_schema(), 0))"
+    };
+    sqlx::query(sql).bind(label).execute(c).await.map_err(st)?;
+    Ok(())
+}
 
 async fn pg_support_lock(c: &mut sqlx::PgConnection, exclusive: bool) -> Result<()> {
-    let sql = if exclusive {
-        "SELECT pg_advisory_xact_lock($1)"
-    } else {
-        "SELECT pg_advisory_xact_lock_shared($1)"
-    };
-    sqlx::query(sql)
-        .bind(SUPPORT_LOCK_KEY)
-        .execute(c)
-        .await
-        .map_err(st)?;
-    Ok(())
+    pg_schema_lock(c, SUPPORT_LOCK, exclusive).await
 }
 
 /// Re-index snapshots take this SHARED until their batch ends; semantic writers take it
 /// EXCLUSIVE through their update. Indexers acquire semantics before the shared support lock
 /// in `remove_file`; semantic writers never take the support lock, so there is no lock cycle.
-const SEMANTICS_LOCK_KEY: i64 = 0x5345_4D41; // "SEMA"
+/// Per store, like [`SUPPORT_LOCK`].
+const SEMANTICS_LOCK: &str = "wicked-estate:semantics:";
 
 async fn pg_semantics_lock(c: &mut sqlx::PgConnection, exclusive: bool) -> Result<()> {
-    let sql = if exclusive {
-        "SELECT pg_advisory_xact_lock($1)"
-    } else {
-        "SELECT pg_advisory_xact_lock_shared($1)"
-    };
-    sqlx::query(sql)
-        .bind(SEMANTICS_LOCK_KEY)
-        .execute(c)
-        .await
-        .map_err(st)?;
-    Ok(())
+    pg_schema_lock(c, SEMANTICS_LOCK, exclusive).await
 }
 
 /// The kept-aside base contribution: parsed, and its stored JSON text so a restore writes back
