@@ -136,7 +136,8 @@ A `v*` tag also produces prebuilt binaries (wicked-estate#360). `publish.yml` ca
 - **The Linux archives** are smoke-tested again inside clean `rockylinux:8`, `rockylinux:9` and
   `debian:12` containers with no Rust toolchain (the `clean-linux` job). There the smoke also
   runs `index`, `stats`, the grammar reads and `blast-radius` against a throwaway `postgres:16`
-  with TLS on, through a `sslmode=require` URL, and fails if the URL's password reaches any output.
+  that accepts TCP only over TLS (`hostssl`), through a `sslmode=require` URL, and fails if the
+  URL's password reaches any output.
 - **`registry`** runs after `publish`. It uses `scripts/publish.sh --list` to get every
   publishable crate in dependency order, then polls crates.io's sparse index every 30 seconds
   for the tag's version with `yanked == false`. It fails after 15 minutes if any crate is

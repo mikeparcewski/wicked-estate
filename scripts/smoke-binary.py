@@ -18,8 +18,10 @@ Against the binaries in <unpacked-archive-dir> it checks:
      builds only, estate#595): its `CODEGRAPH-FIXTURE:` marker is not in the file.
   6. `wicked-estate` is built with the Postgres backend (estate#703): `stats --db postgres://…`
      against a port nothing listens on fails to CONNECT, instead of refusing the scheme.
+     No output of that failed connect carries the probe URL's password.
   7. with `--postgres-url`, steps 2 and 3 run again against that live server: `index`, `stats`
-     and `blast-radius` on `postgres://`, and no output carries the URL's password.
+     and `blast-radius` on `postgres://`, and no output carries the URL's password (as written
+     or percent-decoded; the URL must carry one of at least 12 characters).
 
 `--exec-prefix` runs every binary through a wrapper — e.g.
 `docker run --rm -i -v <dir>:<dir> -w <dir> rockylinux:8` — so the same checks prove a clean
@@ -36,7 +38,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
@@ -52,7 +54,19 @@ FIXTURE_MARKER = b"CODEGRAPH-FIXTURE:"
 NO_POSTGRES_FEATURE = "requires the 'postgres' feature"
 # Nothing listens on port 1: a build with the feature fails to connect. sqlx retries a refused
 # connect until its pool's acquire timeout (30 s at its defaults), then reports a pool timeout.
-POSTGRES_PROBE = "postgres://smoke@127.0.0.1:1/smoke"
+# The password is made up; the probe checks that a failed connect does not print it.
+POSTGRES_PROBE = "postgres://smoke:probe-password-703@127.0.0.1:1/smoke"  # ggignore: made-up test value
+# The CLI's error exit. A wrapper failure (docker: 125), a panic (101) or a usage error (2) is not
+# the store failing to connect.
+CLI_ERROR_EXIT = 1
+# How a refused connect ends: the pool timeout above, or the I/O error naming the refusal.
+CONNECT_FAILURES = (
+    "pool timed out while waiting for an open connection",
+    "connection refused",
+    "actively refused",
+)
+# A shorter password also occurs in ordinary output, so the leak check would mean nothing.
+MIN_PASSWORD = 12
 READ_CHUNK = 1 << 20
 
 
@@ -71,13 +85,32 @@ def with_recorded_hook(binaries: list[Path]) -> list[Path]:
 
 def postgres_compiled_in(returncode: int, stderr: str) -> str | None:
     """None when `stats --db POSTGRES_PROBE` shows the Postgres backend tried to connect, else why not."""
+    low = stderr.lower()
     if returncode == 0:
         return "stats on a port nothing listens on succeeded"
-    if NO_POSTGRES_FEATURE in stderr:
+    if NO_POSTGRES_FEATURE.lower() in low:
         return "the binary is built without the postgres feature"
-    if "connect" not in stderr.lower():
-        return "the error is not a connection failure"
+    if returncode != CLI_ERROR_EXIT:
+        return f"exit {returncode} is not the CLI's error exit ({CLI_ERROR_EXIT})"
+    if "storage error:" not in low or not any(c in low for c in CONNECT_FAILURES):
+        return "the error is not the store failing to connect"
     return None
+
+
+def url_passwords(url: str) -> list[str]:
+    """Every spelling of the URL's password a leak could show: as written and percent-decoded."""
+    password = urlsplit(url).password or ""
+    return sorted({password, unquote(password)} - {""})
+
+
+def leaked(passwords: list[str], *texts: str) -> bool:
+    return any(p in t for p in passwords for t in texts)
+
+
+def redacted(text: str, passwords: list[str]) -> str:
+    for p in passwords:
+        text = text.replace(p, "<password>")
+    return text
 
 
 def fail(step: str, detail: str) -> None:
@@ -103,8 +136,16 @@ def main() -> None:
     pg_url = None
     if "--postgres-url" in args:
         i = args.index("--postgres-url")
+        if i + 1 >= len(args):
+            fail("usage", "--postgres-url needs a value")
         pg_url = args[i + 1]
         del args[i : i + 2]
+        # The leak check needs a password it can tell from ordinary output.
+        if not pg_url.startswith(("postgres://", "postgresql://")) or min(
+            (len(p) for p in url_passwords(pg_url)), default=0
+        ) < MIN_PASSWORD:
+            fail("usage", f"--postgres-url must be a postgres:// URL whose userinfo carries a "
+                          f"password of at least {MIN_PASSWORD} characters")
     if len(args) != 2:
         fail("usage", "smoke-binary.py <unpacked-archive-dir> <expected-version> "
                       "[--exec-prefix CMD] [--postgres-url URL]")
@@ -149,9 +190,13 @@ def main() -> None:
             cmd = prefix + ["env"] + passed + [str(binary)] + argv
         else:
             cmd = [str(binary)] + argv
-        return subprocess.run(
-            cmd, input=stdin, capture_output=True, text=True, env=env, cwd=work, timeout=600
-        )
+        try:
+            return subprocess.run(
+                cmd, input=stdin, capture_output=True, text=True, env=env, cwd=work, timeout=600
+            )
+        except subprocess.TimeoutExpired:
+            # The exception's text holds the whole command, store URL and password included.
+            fail("timeout", f"{binary.name} {argv[0] if argv else ''} ran past 600 s")
 
     # 1. version
     out = run(estate, ["--version"])
@@ -159,20 +204,17 @@ def main() -> None:
         fail("version", f"exit {out.returncode}, stdout {out.stdout!r}, stderr {out.stderr[-500:]!r}")
     print(f"ok  version: {out.stdout.strip()}")
 
-    # The password as a leak would show it. A short one (CI's is a test word that also occurs in
-    # ordinary output) is matched in its URL form only, as tests/team_runtime_pg_cli.rs does.
-    password = (urlsplit(pg_url).password or "") if pg_url else ""
-    secret = password if len(password) >= 12 else (f":{password}@" if password else "")
+    secrets = url_passwords(pg_url) if pg_url else []
 
     def shown(text: str) -> str:
-        return text.replace(secret, "<password>") if secret else text
+        return redacted(text, secrets)
 
     def graph_checks(spec: str, label: str) -> None:
         """Index the fixture into `spec`, then read it back: stats, every grammar, blast-radius."""
         def checked(argv: list[str]) -> subprocess.CompletedProcess:
             out = run(estate, argv)
             # estate#725: a store URL's password never reaches any output.
-            if secret and (secret in out.stdout or secret in out.stderr):
+            if leaked(secrets, out.stdout, out.stderr):
                 fail(f"{label} {argv[0]}", "the store password reached the output")
             return out
 
@@ -212,13 +254,16 @@ def main() -> None:
 
     # 6. the Postgres backend is in the binary (estate#703)
     out = run(estate, ["stats", "--db", POSTGRES_PROBE])
+    probe_secrets = url_passwords(POSTGRES_PROBE)
+    if leaked(probe_secrets, out.stdout, out.stderr):
+        fail("postgres", "the failed connect printed the store password")
     why = postgres_compiled_in(out.returncode, out.stderr)
     if why:
-        fail("postgres", f"{why}: exit {out.returncode}, stderr {out.stderr[-1000:]!r}")
+        fail("postgres", f"{why}: exit {out.returncode}, stderr {redacted(out.stderr[-1000:], probe_secrets)!r}")
     print("ok  postgres: built in (stats on a closed port fails to connect, not on the scheme)")
 
     # 7. a live Postgres, when one is given
-    if pg_url:
+    if pg_url is not None:
         graph_checks(pg_url, "postgres")
 
     # 4. MCP over stdio

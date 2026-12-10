@@ -53,11 +53,70 @@ class PostgresProbe(unittest.TestCase):
         stderr = "Error: storage error: pool timed out while waiting for an open connection\n"
         self.assertIsNone(smoke.postgres_compiled_in(1, stderr))
 
+    def test_a_refused_io_error_passes(self):
+        stderr = ("Error: storage error: error communicating with database: "
+                  "Connection refused (os error 111)\n")
+        self.assertIsNone(smoke.postgres_compiled_in(1, stderr))
+
     def test_success_on_a_closed_port_fails(self):
         self.assertIn("succeeded", smoke.postgres_compiled_in(0, ""))
 
-    def test_an_unrelated_error_fails(self):
-        self.assertIsNotNone(smoke.postgres_compiled_in(2, "error: unexpected argument '--db'\n"))
+    def test_failures_that_are_not_the_store_connecting_fail(self):
+        cases = [
+            (2, "error: unexpected argument '--db'\n"),
+            # The wrapper never started the binary.
+            (125, "docker: Cannot connect to the Docker daemon at unix:///var/run/docker.sock.\n"),
+            (101, "thread 'main' panicked at src/main.rs: connection pool\n"),
+            (1, "Error: storage error: attempted to acquire a connection on a closed pool\n"),
+            (1, "Error: storage error: error with configuration: invalid port number\n"),
+            (1, "Error: invalid argument: postgres connection string not understood\n"),
+            (1, "Error: invalid argument: POSTGRES backend REQUIRES THE 'POSTGRES' FEATURE\n"),
+        ]
+        for rc, stderr in cases:
+            self.assertIsNotNone(smoke.postgres_compiled_in(rc, stderr), stderr)
+
+    def test_the_probe_carries_a_password_to_check(self):
+        self.assertTrue(smoke.url_passwords(smoke.POSTGRES_PROBE))
+
+
+class PasswordLeaks(unittest.TestCase):
+    """The live-Postgres steps fail on the URL's password in any output, in either spelling."""
+
+    URL = "postgres://wicked:smoke%40pass-703x@127.0.0.1:55432/db?sslmode=require"
+
+    def test_both_spellings_are_checked(self):
+        self.assertEqual(smoke.url_passwords(self.URL), ["smoke%40pass-703x", "smoke@pass-703x"])
+
+    def test_a_bare_or_decoded_password_is_a_leak(self):
+        pw = smoke.url_passwords(self.URL)
+        self.assertTrue(smoke.leaked(pw, "", "connect options: password=smoke@pass-703x"))
+        self.assertTrue(smoke.leaked(pw, "url smoke%40pass-703x", ""))
+        self.assertFalse(smoke.leaked(pw, "indexed . (postgres://…)", ""))
+
+    def test_redaction_covers_both_spellings(self):
+        pw = smoke.url_passwords(self.URL)
+        self.assertEqual(smoke.redacted("a smoke@pass-703x b smoke%40pass-703x", pw),
+                         "a <password> b <password>")
+
+    def test_no_password_gives_nothing_to_check(self):
+        self.assertEqual(smoke.url_passwords("postgres://u@h/db?password=x"), [])
+
+
+class Usage(unittest.TestCase):
+    """--postgres-url needs a value carrying a password the leak check can tell apart."""
+
+    def run_smoke(self, *args):
+        import subprocess, sys
+        return subprocess.run([sys.executable, str(HERE / "smoke-binary.py"), "dir", "1.0.0", *args],
+                              capture_output=True, text=True, timeout=60)
+
+    def test_bad_postgres_urls_are_usage_errors(self):
+        for args in (["--postgres-url"], ["--postgres-url", ""],
+                     ["--postgres-url", "postgres://wicked:wicked@127.0.0.1:5432/db"],
+                     ["--postgres-url", "postgres://u@127.0.0.1/db?password=long-enough-pass"]):
+            out = self.run_smoke(*args)
+            self.assertEqual(out.returncode, 1, args)
+            self.assertIn("SMOKE FAIL [usage]", out.stderr, args)
 
 
 if __name__ == "__main__":

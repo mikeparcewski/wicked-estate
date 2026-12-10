@@ -387,18 +387,46 @@ class ReleaseBuildFeatureTests(unittest.TestCase):
 
     WANT = "--features wicked-estate/postgres,wicked-estate-mcp/postgres"
 
+    @staticmethod
+    def run_scripts(text):
+        """Every `run:` value in a workflow, any scalar style, as the shell would read its lines."""
+        lines = text.splitlines()
+        for n, line in enumerate(lines):
+            m = re.match(r"^(\s*)(?:- )?run:\s*(.*)$", line)
+            if not m:
+                continue
+            indent, value = len(m.group(1)), m.group(2).strip()
+            if value[:1] not in ("|", ">"):
+                yield value
+                continue
+            body = []
+            for nxt in lines[n + 1:]:
+                if nxt.strip() and len(nxt) - len(nxt.lstrip()) <= indent:
+                    break
+                body.append(nxt.strip())
+            yield (" ".join(body) if value.startswith(">") else "\n".join(body)).replace("\\\n", " ")
+
     def release_builds(self):
         found = []
         for wf in ("binaries.yml", "ci.yml"):
             text = (ROOT / ".github/workflows" / wf).read_text()
-            for m in re.finditer(r"run: >\n((?:          .*\n)+)", text):
-                cmd = " ".join(m.group(1).split())
-                if cmd.startswith("cargo build --release"):
-                    found.append((wf, cmd))
+            for script in self.run_scripts(text):
+                for cmd in script.splitlines():
+                    if "cargo build" in cmd and "--release" in cmd:
+                        found.append((wf, " ".join(cmd.split())))
         return found
 
     def test_both_workflows_build_release_binaries(self):
-        self.assertEqual(sorted({wf for wf, _ in self.release_builds()}), ["binaries.yml", "ci.yml"])
+        self.assertEqual(sorted(wf for wf, _ in self.release_builds()), ["binaries.yml", "ci.yml"])
+
+    def test_the_extractor_reads_every_scalar_style(self):
+        text = ("      - run: cargo build --release -p a\n"
+                "      - run: |\n          set -e\n          cargo build --release \\\n            -p b\n"
+                "      - run: >-\n          cargo build\n          --release -p c\n")
+        cmds = [c for s in self.run_scripts(text) for c in s.splitlines() if "cargo build" in c]
+        self.assertEqual([" ".join(c.split()) for c in cmds],
+                         ["cargo build --release -p a", "cargo build --release -p b",
+                          "cargo build --release -p c"])
 
     def test_every_release_build_enables_postgres_in_both_binaries(self):
         for wf, cmd in self.release_builds():
