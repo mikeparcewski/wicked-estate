@@ -106,7 +106,7 @@ impl MemoryEngine {
         // One decision per proposal (B2): the pending check, the promotion and the state write
         // run serialized against every other memory writer, so racing approvals hand a proposal
         // off once and a racing reject sees it decided.
-        self.serialized(|eng| eng.approve_in_write(id, now, write_knowledge))
+        self.serialized(|eng, side| eng.approve_in_write(id, now, write_knowledge, side))
     }
 
     fn approve_in_write(
@@ -114,6 +114,7 @@ impl MemoryEngine {
         id: &str,
         now: i64,
         write_knowledge: &mut wicked_estate_memory_core::KnowledgeWriter<'_, anyhow::Error>,
+        side: &mut crate::Sidecar,
     ) -> anyhow::Result<ApproveOutcome> {
         let mut proposal = self.load_pending(id)?;
 
@@ -165,7 +166,7 @@ impl MemoryEngine {
                 .with_id(format!("proposal:{}", proposal.id))
                 .with_facets(facets);
             let active_id = mem.symbol().0.clone();
-            self.capture(&mem)?; // active store write → immediately recallable
+            self.capture_in_write(&mem, side)?; // active store write → immediately recallable
             ApproveOutcome::Promoted { active_id }
         } else if proposal.kind_type == "knowledge" {
             ApproveOutcome::Promoted {
@@ -192,7 +193,7 @@ impl MemoryEngine {
     /// Reject a `Pending` proposal — marks it `Rejected`; it is never promoted to an active store.
     pub fn reject_proposal(&mut self, id: &str, _now: i64) -> anyhow::Result<()> {
         // Serialized like approve (B2): only a still-pending proposal is rejected.
-        self.serialized(|eng| {
+        self.serialized(|eng, _| {
             let mut proposal = eng.load_pending(id)?;
             proposal.state = ProposalState::Rejected;
             eng.store.upsert_nodes(&[proposal.to_node()])?;

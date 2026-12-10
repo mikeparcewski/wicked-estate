@@ -191,4 +191,46 @@ mod postgres {
         assert!(store.nearest(&[1.0, 0.0], 5).unwrap().is_empty());
         assert_eq!(store.remove_nodes(&[sym(&t)]).unwrap(), 1);
     }
+    /// The serialized-write lock (B2/C6): a second writer of the same store and engine waits,
+    /// then is refused as WRITER-BUSY with no batch left open (the same store writes again right
+    /// after); another engine's writer is not held up; a nested call is refused.
+    #[test]
+    fn postgres_serialized_write_is_exclusive_bounded_and_recoverable() {
+        let Some(url) = url() else { return };
+        let _g = LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A writer name of this run's own: other runs on the database never contend with it.
+        let writer = format!("probe{}", tag());
+        let mut holder: Box<dyn DomainStore> = Box::new(open(&url).unwrap());
+        let mut other: Box<dyn DomainStore> = Box::new(open(&url).unwrap());
+        holder.begin_serialized_write(&writer).unwrap();
+
+        let nested = holder
+            .begin_serialized_write(&writer)
+            .unwrap_err()
+            .to_string();
+        assert!(nested.contains("inside an open batch"), "{nested}");
+
+        other
+            .begin_serialized_write(&format!("{writer}b"))
+            .expect("another engine's writer is not held up");
+        other.rollback_batch().unwrap();
+
+        let started = std::time::Instant::now();
+        let busy = other
+            .begin_serialized_write(&writer)
+            .unwrap_err()
+            .to_string();
+        assert!(busy.contains("WRITER-BUSY"), "{busy}");
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(25),
+            "it waited"
+        );
+        // Nothing is left open: the store reads, and once the holder ends, takes the lock.
+        assert_eq!(other.meta_get(&format!("{writer}_absent")).unwrap(), None);
+        holder.rollback_batch().unwrap();
+        other.begin_serialized_write(&writer).unwrap();
+        other.commit_batch().unwrap();
+    }
 }

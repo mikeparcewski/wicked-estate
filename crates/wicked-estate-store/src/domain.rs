@@ -31,8 +31,13 @@ pub trait DomainStore: GraphStore {
     /// `rollback_batch`. `writer` names the engine (`memory`, `knowledge`): one lock per store
     /// and engine.
     ///
-    /// Postgres opens the batch if none is open and takes a transaction-scoped advisory lock
-    /// (waits at most 30 s, then fails `WRITER-BUSY`). SQLite does nothing: a SQLite batch
+    /// Postgres opens the batch (refused inside an already open one, so a nested serialized
+    /// write never commits its outer write early) and takes a transaction-scoped advisory lock
+    /// (waits at most 30 s, then fails `WRITER-BUSY`, leaving no batch open). A waiting writer
+    /// holds one connection of its process's pool, so a process runs its writes to one store
+    /// through one engine (the MCP server holds one `&mut` engine per store): many engines
+    /// waiting in one process could take the connections the lock holder still needs, and the
+    /// holder would then fail on the pool's acquire timeout. SQLite does nothing: a SQLite batch
     /// already holds the database write lock from `BEGIN IMMEDIATE`, and outside a batch SQLite
     /// keeps its existing behaviour unchanged.
     fn begin_serialized_write(&mut self, writer: &str) -> Result<()>;

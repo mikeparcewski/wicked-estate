@@ -338,7 +338,7 @@ impl KnowledgeEngine {
     /// anything, then the write commits, or rolls back on any error. `f` may open the batch
     /// itself (a SQLite batch is `BEGIN IMMEDIATE`, the lock SQLite serializes writers with); on
     /// Postgres the batch is already open, holding an advisory lock, and `f`'s `begin_batch`
-    /// joins it.
+    /// joins it. `f` must not start another serialized write.
     pub(crate) fn serialized<T, E>(
         &mut self,
         f: impl FnOnce(&mut Self) -> std::result::Result<T, E>,

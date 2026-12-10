@@ -8,15 +8,20 @@
 //! convention). Every run writes to a schema of its own.
 #![cfg(feature = "postgres")]
 
-use std::collections::HashMap;
-use std::sync::Barrier;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 use wicked_estate_core::SymbolId;
+use wicked_estate_knowledge::links::source_owner_prefix;
 use wicked_estate_knowledge::{
-    KClass, KnowledgeApi, KnowledgeEngine, SourceDoc, SourceGeneration, SourceSection, Visible,
+    DocLink, KClass, KnowledgeApi, KnowledgeEngine, LinkDir, LinkEnd, SourceDoc, SourceGeneration,
+    SourceSection, Visible, XedgeStore,
 };
-use wicked_estate_memory_core::{Facets, Proposal};
+use wicked_estate_memory::MemoryEngine;
+use wicked_estate_memory_core::{ApproveOutcome, Facets, Proposal, ProposalState};
 use wicked_estate_store::{PgSchema, PgStoreKind, PostgresStore};
 
 /// Racing writers. The process pool holds 8 connections; each writer uses one at a time.
@@ -31,19 +36,81 @@ struct Pg {
 }
 
 fn pg(test: &str) -> Option<Pg> {
+    static RUN: AtomicUsize = AtomicUsize::new(0);
     let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
         eprintln!("multi_writer_pg::{test}: TEST_POSTGRES_URL not set — skipping");
         return None;
     };
+    // The clock alone can repeat across tests running in parallel; the counter cannot.
     let tag = format!(
-        "mw{}",
+        "mw{}x{}",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_nanos(),
+        RUN.fetch_add(1, Ordering::SeqCst)
     );
     let schema = PgSchema::for_store(PgStoreKind::Knowledge, Some(&tag)).expect("schema name");
     Some(Pg { url, schema, tag })
+}
+
+/// Starts the writers together, and stops every writer once one fails, so a failure is
+/// reported instead of leaving the others waiting forever.
+struct Gate {
+    ready: AtomicUsize,
+    stop: AtomicBool,
+}
+
+impl Gate {
+    fn wait_for(&self, n: usize) {
+        self.ready.fetch_add(1, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while self.ready.load(Ordering::SeqCst) < n {
+            assert!(
+                !self.stop.load(Ordering::SeqCst),
+                "another writer failed before the start"
+            );
+            assert!(Instant::now() < deadline, "the writers never all started");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// Sets the gate's stop flag when its thread unwinds.
+struct StopOnPanic<'a>(&'a Gate);
+
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.stop.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Run `work` on `n` writers released together; each builds its own state first.
+fn race<S, T: Send>(
+    n: usize,
+    setup: impl Fn(usize) -> S + Sync,
+    work: impl Fn(usize, &mut S) -> T + Sync,
+) -> Vec<T> {
+    let gate = Gate {
+        ready: AtomicUsize::new(0),
+        stop: AtomicBool::new(false),
+    };
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..n)
+            .map(|i| {
+                let (gate, setup, work) = (&gate, &setup, &work);
+                s.spawn(move || {
+                    let _stop = StopOnPanic(gate);
+                    let mut state = setup(i);
+                    gate.wait_for(n);
+                    work(i, &mut state)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    })
 }
 
 impl Pg {
@@ -54,26 +121,13 @@ impl Pg {
         KnowledgeEngine::with_backend(Box::new(store), &spec).expect("engine")
     }
 
-    /// Run `work` on `n` writers released together; each builds its engine first.
+    /// Run `work` on `n` knowledge writers released together.
     fn race<T: Send>(
         &self,
         n: usize,
         work: impl Fn(usize, &mut KnowledgeEngine) -> T + Sync,
     ) -> Vec<T> {
-        let start = Barrier::new(n);
-        std::thread::scope(|s| {
-            let handles: Vec<_> = (0..n)
-                .map(|i| {
-                    let (start, work) = (&start, &work);
-                    s.spawn(move || {
-                        let mut e = self.engine();
-                        start.wait();
-                        work(i, &mut e)
-                    })
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        })
+        race(n, |_| self.engine(), work)
     }
 }
 
@@ -106,10 +160,25 @@ fn racing_generations_of_one_source_end_at_the_newest() {
     let main = pg.engine();
     for round in 0..ROUNDS {
         let sid = format!("{}-{round}", pg.tag);
-        pg.race(WRITERS, |i, e| {
-            // A refusal (an older generation than the stored one) is a correct serial outcome.
-            let _ = e.replace_source(&generation(&sid, i as u64 + 1), 10);
+        let results = pg.race(WRITERS, |i, e| {
+            e.replace_source(&generation(&sid, i as u64 + 1), 10)
         });
+        // The newest generation lands in every serial order; an older one may only be refused
+        // as older than the stored generation.
+        assert!(
+            results[WRITERS - 1].is_ok(),
+            "round {round}: {:?}",
+            results[WRITERS - 1]
+        );
+        for r in &results {
+            if let Err(e) = r {
+                assert!(
+                    e.to_string()
+                        .contains("is older than the stored generation"),
+                    "round {round}: unexpected error: {e}"
+                );
+            }
+        }
         let visible = Visible::from_deps([format!("source:{sid}")]).unwrap();
         let page = main
             .source_catalog(&sid, 0, None, &visible)
@@ -207,6 +276,153 @@ fn a_rollback_never_undoes_a_fresh_approval_attempt() {
         assert!(
             main.node(&SymbolId(node.clone())).unwrap().is_some(),
             "round {round}: the fresh attempt's node survives"
+        );
+    }
+}
+
+/// Generation `n` of `sid` with one document-owned link (`tracked_in` a project).
+fn linked(sid: &str, n: u64) -> (SourceGeneration, BTreeMap<String, Vec<DocLink>>) {
+    let link = DocLink {
+        rel: "tracked_in".into(),
+        dir: LinkDir::Out,
+        end: LinkEnd {
+            store: "control".into(),
+            id: format!("project:proj_{n}"),
+        },
+        deps: None,
+    };
+    (
+        generation(sid, n),
+        BTreeMap::from([(format!("table_{n}"), vec![link])]),
+    )
+}
+
+/// Linked generations 1..=N of one source race with one xedge store shared by every writer:
+/// the order check, the link pre-clean and staging, the flip and the link cleanup of each writer
+/// must not interleave with another's. A serial run leaves exactly the newest generation's link
+/// rows.
+#[test]
+fn racing_linked_generations_keep_only_the_newest_links() {
+    let Some(pg) = pg("racing_linked_generations_keep_only_the_newest_links") else {
+        return;
+    };
+    let xedge = Arc::new(XedgeStore::in_memory().unwrap());
+    let newest = WRITERS as u64;
+    for round in 0..ROUNDS {
+        let sid = format!("{}-l{round}", pg.tag);
+        let results = race(
+            WRITERS,
+            |_| pg.engine().with_xedge_store(xedge.clone()),
+            |i, e| {
+                let (g, links) = linked(&sid, i as u64 + 1);
+                e.replace_source_linked(&g, &links, 10)
+            },
+        );
+        assert!(
+            results[WRITERS - 1].is_ok(),
+            "round {round}: {:?}",
+            results[WRITERS - 1]
+        );
+        for r in &results {
+            match r {
+                Ok(report) => assert!(
+                    report.cleanup_error.is_none(),
+                    "round {round}: {:?}",
+                    report.cleanup_error
+                ),
+                Err(e) => assert!(
+                    e.to_string()
+                        .contains("is older than the stored generation"),
+                    "round {round}: unexpected error: {e}"
+                ),
+            }
+        }
+        let owners = xedge
+            .reader()
+            .typed_owners_with_prefix(&source_owner_prefix(&sid), 100)
+            .unwrap();
+        assert_eq!(owners.len(), 1, "round {round}: one owner left: {owners:?}");
+        assert!(
+            owners[0].ends_with(&format!("@{newest}")),
+            "round {round}: only the newest generation's links survive: {owners:?}"
+        );
+    }
+}
+
+/// Approvers of one knowledge proposal race, each with its own memory and knowledge engine on
+/// the shared Postgres stores (the memory lock is held while the knowledge writer runs): one
+/// promotes it, every other is refused as already decided, and the knowledge node exists.
+#[test]
+fn a_knowledge_proposal_is_promoted_exactly_once() {
+    let Some(pg) = pg("a_knowledge_proposal_is_promoted_exactly_once") else {
+        return;
+    };
+    // Each approver holds a memory connection while it waits, and the lock holder needs a
+    // knowledge one: stay under the process pool's 8.
+    const APPROVERS: usize = 5;
+    let mem_schema =
+        PgSchema::for_store(PgStoreKind::Memory, Some(&pg.tag)).expect("memory schema");
+    let dir = tempfile::tempdir().unwrap();
+    let memory = |name: &str| {
+        let store = PostgresStore::open(&pg.url, &mem_schema).expect("open postgres");
+        let ext = dir.path().join(format!("{name}.memext"));
+        MemoryEngine::with_backend(Box::new(store), ext.to_str().unwrap()).expect("memory")
+    };
+    let mut main = memory("main");
+    let knowledge = pg.engine();
+    for round in 0..ROUNDS {
+        let id = main
+            .submit_proposal(
+                "knowledge",
+                json!({
+                    "content": format!("refunds settle in two days ({round})"),
+                    "source": "docs/refunds.md",
+                    "scope": format!("project:{}", pg.tag),
+                }),
+                Facets::default(),
+                Default::default(),
+                1,
+            )
+            .unwrap();
+        let results = race(
+            APPROVERS,
+            |i| (memory(&format!("w{i}")), pg.engine()),
+            |_, (m, k)| {
+                m.approve_proposal_with_knowledge(&id, 2, &mut |p, now| {
+                    KnowledgeApi::write_proposal_with_epochs(k, p, &HashMap::new(), now)
+                })
+            },
+        );
+        let promoted: Vec<String> = results
+            .iter()
+            .filter_map(|r| match r {
+                Ok(ApproveOutcome::Promoted { active_id }) => Some(active_id.clone()),
+                _ => None,
+            })
+            .collect();
+        for r in &results {
+            if let Err(e) = r {
+                assert!(
+                    e.to_string()
+                        .contains("only a pending proposal can be approved/rejected"),
+                    "round {round}: unexpected error: {e}"
+                );
+            }
+        }
+        assert_eq!(
+            promoted.len(),
+            1,
+            "round {round}: promoted once: {results:?}"
+        );
+        let state = main.list_proposals(None, None).unwrap();
+        let p = state.iter().find(|p| p.id == id).expect("proposal");
+        assert_eq!(p.state, ProposalState::Approved, "round {round}");
+        assert!(
+            knowledge
+                .node(&SymbolId(promoted[0].clone()))
+                .unwrap()
+                .is_some(),
+            "round {round}: the promoted knowledge node exists"
         );
     }
 }

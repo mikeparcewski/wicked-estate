@@ -588,26 +588,43 @@ impl KnowledgeEngine {
     }
 
     /// Write a plan's edges, then its node (the flip). Edges first: until the node exists their
-    /// owner is not live, so no reader keeps them.
-    fn put_plan(&mut self, plan: &ApprovalPlan) -> anyhow::Result<()> {
-        if !plan.edges.is_empty() {
-            let xedge = self
-                .xedge
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("xedge store not available"))?;
-            for e in &plan.edges {
-                xedge.put_typed(e)?;
-            }
-        }
-        #[cfg(test)]
-        if self.fail_apply_before_node {
-            anyhow::bail!("injected crash between the edges and the node");
-        }
-        // The flip: node and vector together, serialized with a rollback of this approval (C6).
+    /// owner is not live, so no reader keeps them. Both run under the knowledge writer lock
+    /// (C6), and only while `attempt` is still the journal's: an attempt a rollback (or a newer
+    /// attempt) has replaced writes nothing.
+    fn put_plan(
+        &mut self,
+        plan: &ApprovalPlan,
+        proposal_id: &str,
+        attempt: Option<&str>,
+    ) -> anyhow::Result<()> {
         let vec = self.embed(&plan.embed_text);
         let redacted = wicked_estate_core::redact::redact_text_node(&plan.node);
         let node = redacted.as_ref().unwrap_or(&plan.node);
         self.serialized(|eng| {
+            let journal = eng.store.get_node(&journal_symbol(proposal_id))?;
+            let current = journal
+                .as_ref()
+                .map(|j| j.metadata.get("attempt").and_then(Value::as_str));
+            if current != Some(attempt) {
+                anyhow::bail!(
+                    "approval of proposal {proposal_id}: this attempt was rolled back or \
+                     replaced by a newer one; nothing written"
+                );
+            }
+            if !plan.edges.is_empty() {
+                let xedge = eng
+                    .xedge
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("xedge store not available"))?;
+                for e in &plan.edges {
+                    xedge.put_typed(e)?;
+                }
+            }
+            #[cfg(test)]
+            if eng.fail_apply_before_node {
+                anyhow::bail!("injected crash between the edges and the node");
+            }
+            // The flip: node and vector together.
             eng.store.begin_batch()?;
             eng.store.upsert_nodes(std::slice::from_ref(node))?;
             eng.store.set_embedding(&plan.node.symbol, &vec)?;
@@ -658,9 +675,9 @@ impl KnowledgeEngine {
         // Serialized (C6): a rollback that inspected an older attempt either finishes before this
         // journal lands or sees this attempt and leaves it alone.
         self.serialized(|eng| eng.store.upsert_nodes(std::slice::from_ref(&journal)))?;
-        self.attempts.insert(proposal.id.clone(), attempt);
+        self.attempts.insert(proposal.id.clone(), attempt.clone());
         // 2-3. Edges (hidden: their owner is not live yet), then the node.
-        self.put_plan(&plan)?;
+        self.put_plan(&plan, &proposal.id, Some(&attempt))?;
         Ok((plan.node.symbol.0.clone(), plan))
     }
 
@@ -727,6 +744,7 @@ impl KnowledgeEngine {
             return Ok(());
         };
         let m = &journal.metadata;
+        let attempt = m.get("attempt").and_then(Value::as_str);
         let node: Option<Node> = m
             .get("node")
             .and_then(Value::as_str)
@@ -749,7 +767,7 @@ impl KnowledgeEngine {
                     deps: Vec::new(),
                     unverified_code: 0,
                 };
-                self.put_plan(&plan)?;
+                self.put_plan(&plan, proposal_id, attempt)?;
             }
         }
         self.finish_proposal(proposal_id)

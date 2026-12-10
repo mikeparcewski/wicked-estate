@@ -293,7 +293,7 @@ impl MemoryEngine {
     /// confidence (→ salience → recall rank). Idempotent re-upsert of the node. Serialized against
     /// the store's other memory writers (B2), so concurrent reinforcements all count.
     pub fn reinforce(&mut self, id: &SymbolId, positive: bool, now: i64) -> Result<()> {
-        self.serialized(|eng| {
+        self.serialized(|eng, side| {
             let Some(node) = eng.store.get_node(id)? else {
                 return Ok(());
             };
@@ -310,7 +310,7 @@ impl MemoryEngine {
             m.access_count += 1;
             m.last_access = now;
             eng.store.upsert_nodes(&[m.to_node()])?;
-            eng.ext.upsert(&m)?; // keep the sidecar index in sync (PR-1)
+            side.upsert(&m); // keep the sidecar index in sync (PR-1)
             Ok(())
         })
     }

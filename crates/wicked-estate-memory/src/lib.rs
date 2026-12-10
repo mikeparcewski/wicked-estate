@@ -80,10 +80,12 @@ pub struct Recalled {
 }
 
 /// The memory engine (L0b: single store). On a Postgres store, many engines (one per host of a
-/// team) may write one store: every read-modify-write (reinforce, retire, unretire, erase,
-/// approve, reject) runs serialized against the store's other memory writers
-/// ([`DomainStore::begin_serialized_write`]). On SQLite they run as before, unserialized: a SQLite
-/// memory store keeps its single-writer contract.
+/// team) may write one store: capture, `capture_about`, reinforce, retire, unretire, erase,
+/// `erase_id`, approve and reject run serialized against each other across every host
+/// ([`DomainStore::begin_serialized_write`]). The consolidation passes (reflect, promote,
+/// archive, working-memory expiry) and pack application are NOT serialized: on a shared store run
+/// them from one host at a time. On SQLite nothing is serialized: a SQLite memory store keeps its
+/// single-writer contract.
 pub struct MemoryEngine {
     store: Box<dyn DomainStore>,
     ext: MemExt,
@@ -97,6 +99,25 @@ pub struct MemoryEngine {
     /// Default 0.0 (nothing forgotten); set higher to actively forget low-salience memory.
     recall_floor: f64,
     pub(crate) xedge: Option<std::sync::Arc<XedgeStore>>,
+}
+
+/// Sidecar index changes a serialized write queues, in order, for after its commit
+/// ([`MemoryEngine::serialized`]).
+#[derive(Default)]
+pub(crate) struct Sidecar(Vec<SidecarChange>);
+
+pub(crate) enum SidecarChange {
+    Upsert(Memory),
+    Remove(Vec<String>),
+}
+
+impl Sidecar {
+    pub(crate) fn upsert(&mut self, m: &Memory) {
+        self.0.push(SidecarChange::Upsert(m.clone()));
+    }
+    pub(crate) fn remove(&mut self, ids: Vec<String>) {
+        self.0.push(SidecarChange::Remove(ids));
+    }
 }
 
 /// The writer name memory's read-modify-writes serialize under
@@ -299,27 +320,39 @@ impl MemoryEngine {
         self
     }
 
-    /// Run one read-modify-write of the memory store serialized against every other memory
-    /// writer of the store, in any process (B2): the store's writer lock is taken before `f`
-    /// reads anything, then the write commits, or rolls back on any error. On Postgres that is
-    /// one transaction holding an advisory lock; SQLite runs `f` exactly as before (see
-    /// [`DomainStore::begin_serialized_write`]).
+    /// Run one read-modify-write of the memory store serialized against the store's other
+    /// serialized memory writes, in any process (B2): the store's writer lock is taken before
+    /// `f` reads anything, then the write commits, or rolls back on any error. On Postgres that
+    /// is one transaction holding an advisory lock; SQLite runs `f` exactly as before (see
+    /// [`DomainStore::begin_serialized_write`]). `f` queues its sidecar changes in the
+    /// [`Sidecar`]; they apply only once the store write has committed, so a rolled-back write
+    /// leaves the sidecar as it was.
     pub(crate) fn serialized<T, E>(
         &mut self,
-        f: impl FnOnce(&mut Self) -> Result<T, E>,
+        f: impl FnOnce(&mut Self, &mut Sidecar) -> Result<T, E>,
     ) -> Result<T, E>
     where
         E: From<wicked_estate_core::Error> + std::fmt::Display,
     {
+        let mut side = Sidecar::default();
         let result = self
             .store
             .begin_serialized_write(MEMORY_WRITER)
             .map_err(E::from)
-            .and_then(|()| f(self));
+            .and_then(|()| f(self, &mut side));
         // A failed commit leaves a SQLite transaction open: it is rolled back like any error.
         let result = result.and_then(|v| self.store.commit_batch().map(|()| v).map_err(E::from));
         match result {
-            Ok(v) => Ok(v),
+            Ok(v) => {
+                for change in side.0 {
+                    match change {
+                        SidecarChange::Upsert(m) => self.ext.upsert(&m),
+                        SidecarChange::Remove(ids) => self.ext.remove(&ids),
+                    }
+                    .map_err(E::from)?;
+                }
+                Ok(v)
+            }
             Err(e) => match self.store.rollback_batch() {
                 Ok(()) => Err(e),
                 Err(rollback) => Err(E::from(wicked_estate_core::Error::Storage(format!(
@@ -398,7 +431,7 @@ impl MemoryEngine {
                 "retire: id must not be empty".into(),
             ));
         }
-        self.serialized(|eng| {
+        self.serialized(|eng, side| {
             for mut node in eng.memory_nodes(MEMORY_NODE_KIND)? {
                 let Some(memory) = Memory::from_node(&node) else {
                     continue;
@@ -412,7 +445,7 @@ impl MemoryEngine {
                     .insert(meta_keys::RETIRED_AT.into(), now.into());
                 let sym = node.symbol.clone();
                 eng.store.upsert_nodes(&[node])?;
-                eng.ext.remove(std::slice::from_ref(&sym.0))?;
+                side.remove(vec![sym.0.clone()]);
                 return Ok(Some(sym));
             }
             Ok(None)
@@ -426,7 +459,7 @@ impl MemoryEngine {
                 "unretire: id must not be empty".into(),
             ));
         }
-        self.serialized(|eng| {
+        self.serialized(|eng, side| {
             for mut node in eng.memory_nodes(RETIRED_MEMORY_NODE_KIND)? {
                 let Some((memory, _)) = Self::retired_memory(&node) else {
                     continue;
@@ -439,7 +472,7 @@ impl MemoryEngine {
                 node.metadata.remove(meta_keys::RETIRED_AT);
                 let sym = node.symbol.clone();
                 eng.store.upsert_nodes(&[node])?;
-                eng.ext.upsert(&memory)?;
+                side.upsert(&memory);
                 return Ok(Some(sym));
             }
             Ok(None)
@@ -497,10 +530,14 @@ impl MemoryEngine {
     /// memory writers (B2), like [`Self::erase_id`]: a racing reinforcement never writes an
     /// erased memory back.
     pub fn erase(&mut self, scope_prefix: &str) -> wicked_estate_core::Result<usize> {
-        self.serialized(|eng| eng.erase_in_write(scope_prefix))
+        self.serialized(|eng, side| eng.erase_in_write(scope_prefix, side))
     }
 
-    fn erase_in_write(&mut self, scope_prefix: &str) -> wicked_estate_core::Result<usize> {
+    fn erase_in_write(
+        &mut self,
+        scope_prefix: &str,
+        side: &mut Sidecar,
+    ) -> wicked_estate_core::Result<usize> {
         let mut locked = Vec::new();
         for kind in [MEMORY_NODE_KIND, RETIRED_MEMORY_NODE_KIND] {
             for node in self.memory_nodes(kind)? {
@@ -526,7 +563,7 @@ impl MemoryEngine {
         let ids: Vec<SymbolId> = victims.iter().map(|m| m.symbol()).collect();
         let id_strs: Vec<String> = ids.iter().map(|s| s.0.clone()).collect();
         self.store.remove_nodes(&ids)?;
-        self.ext.remove(&id_strs)?;
+        side.remove(id_strs);
         Ok(ids.len())
     }
 
@@ -535,10 +572,14 @@ impl MemoryEngine {
     /// guarded like [`Self::erase`]: a code/infra node id never matches. Returns the erased
     /// memory's `SymbolId`, or `None` when no memory has that id.
     pub fn erase_id(&mut self, id: &str) -> wicked_estate_core::Result<Option<SymbolId>> {
-        self.serialized(|eng| eng.erase_id_in_write(id))
+        self.serialized(|eng, side| eng.erase_id_in_write(id, side))
     }
 
-    fn erase_id_in_write(&mut self, id: &str) -> wicked_estate_core::Result<Option<SymbolId>> {
+    fn erase_id_in_write(
+        &mut self,
+        id: &str,
+        side: &mut Sidecar,
+    ) -> wicked_estate_core::Result<Option<SymbolId>> {
         for symbol in [
             SymbolId(id.into()),
             wicked_estate_core::Symbol::synthetic("mem", id).id(),
@@ -560,7 +601,7 @@ impl MemoryEngine {
         };
         let sym = victim.symbol();
         self.store.remove_nodes(std::slice::from_ref(&sym))?;
-        self.ext.remove(std::slice::from_ref(&sym.0))?;
+        side.remove(vec![sym.0.clone()]);
         Ok(Some(sym))
     }
 
@@ -622,8 +663,19 @@ impl MemoryEngine {
             .is_some_and(|node| memory_lock(&node).is_some()))
     }
 
-    /// Capture a memory: cheap, synchronous, immediately recallable (node + embedding).
+    /// Capture a memory: cheap, synchronous, immediately recallable (node + embedding). The node
+    /// and its vector land together, serialized against the store's other memory writers (B2): a
+    /// racing erase removes both or neither, never leaving a vector without its node.
     pub fn capture(&mut self, mem: &Memory) -> wicked_estate_core::Result<()> {
+        self.serialized(|eng, side| eng.capture_in_write(mem, side))
+    }
+
+    /// [`Self::capture`] inside a write that is already serialized (approve, `capture_about`).
+    pub(crate) fn capture_in_write(
+        &mut self,
+        mem: &Memory,
+        side: &mut Sidecar,
+    ) -> wicked_estate_core::Result<()> {
         self.check_lock(mem)?;
         let node = mem.to_node();
         let sym = mem.symbol();
@@ -631,7 +683,7 @@ impl MemoryEngine {
         let text = wicked_estate_core::redact::redact_free_text(&mem.content);
         let vec = self.embedder.embed(&text);
         self.store.set_embedding(&sym, &vec)?;
-        self.ext.upsert(mem)?; // keep the sidecar index in sync (PR-1)
+        side.upsert(mem); // keep the sidecar index in sync (PR-1)
         Ok(())
     }
 
@@ -643,24 +695,26 @@ impl MemoryEngine {
         mem: &Memory,
         about: &[SymbolId],
     ) -> wicked_estate_core::Result<()> {
-        self.capture(mem)?;
-        let src = mem.symbol();
-        let edges: Vec<Edge> = about
-            .iter()
-            .map(|tgt| {
-                Edge::new(
-                    src.clone(),
-                    tgt.clone(),
-                    EdgeKind::Other("about".into()),
-                    ResolutionTier::Heuristic,
-                    "wicked-memory",
-                )
-            })
-            .collect();
-        if !edges.is_empty() {
-            self.store.upsert_edges(&edges)?;
-        }
-        Ok(())
+        self.serialized(|eng, side| {
+            eng.capture_in_write(mem, side)?;
+            let src = mem.symbol();
+            let edges: Vec<Edge> = about
+                .iter()
+                .map(|tgt| {
+                    Edge::new(
+                        src.clone(),
+                        tgt.clone(),
+                        EdgeKind::Other("about".into()),
+                        ResolutionTier::Heuristic,
+                        "wicked-memory",
+                    )
+                })
+                .collect();
+            if !edges.is_empty() {
+                eng.store.upsert_edges(&edges)?;
+            }
+            Ok(())
+        })
     }
 
     /// Resolve code/infra symbol(s) by exact name (any kind). Use to link a memory to the code it

@@ -9,8 +9,8 @@
 //! convention). Every run writes to a schema of its own.
 #![cfg(feature = "postgres")]
 
-use std::sync::Barrier;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 use wicked_estate_core::SymbolId;
@@ -18,12 +18,14 @@ use wicked_estate_memory::MemoryEngine;
 use wicked_estate_memory_core::{
     ApproveOutcome, Facets, MemKind, Memory, ProposalState, Scope, Tier,
 };
-use wicked_estate_store::{PgSchema, PgStoreKind, PostgresStore};
+use wicked_estate_store::{DomainStore, PgSchema, PgStoreKind, PostgresStore};
 
 /// Racing writers. The process pool holds 8 connections; each writer uses one at a time.
 const WRITERS: usize = 6;
 /// Independent races per test: each must come out serial.
 const ROUNDS: usize = 5;
+/// The refusal a decided proposal gives (proposal.rs `load_pending`).
+const DECIDED: &str = "only a pending proposal can be approved/rejected";
 
 struct Pg {
     url: String,
@@ -32,16 +34,19 @@ struct Pg {
 }
 
 fn pg(test: &str) -> Option<Pg> {
+    static RUN: AtomicUsize = AtomicUsize::new(0);
     let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
         eprintln!("multi_writer_pg::{test}: TEST_POSTGRES_URL not set — skipping");
         return None;
     };
+    // The clock alone can repeat across tests running in parallel; the counter cannot.
     let tag = format!(
-        "mw{}",
+        "mw{}x{}",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_nanos(),
+        RUN.fetch_add(1, Ordering::SeqCst)
     );
     let schema = PgSchema::for_store(PgStoreKind::Memory, Some(&tag)).expect("schema name");
     Some(Pg {
@@ -49,6 +54,39 @@ fn pg(test: &str) -> Option<Pg> {
         schema,
         dir: tempfile::tempdir().unwrap(),
     })
+}
+
+/// Starts the writers together, and stops every writer once one fails, so a failure is
+/// reported instead of leaving the others waiting forever.
+struct Gate {
+    ready: AtomicUsize,
+    stop: AtomicBool,
+}
+
+impl Gate {
+    fn wait_for(&self, n: usize) {
+        self.ready.fetch_add(1, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while self.ready.load(Ordering::SeqCst) < n {
+            assert!(!self.stopped(), "another writer failed before the start");
+            assert!(Instant::now() < deadline, "the writers never all started");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+}
+
+/// Sets the gate's stop flag when its thread unwinds.
+struct StopOnPanic<'a>(&'a Gate);
+
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.stop.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 impl Pg {
@@ -63,23 +101,32 @@ impl Pg {
     fn race<T: Send>(
         &self,
         n: usize,
-        work: impl Fn(usize, &mut MemoryEngine) -> T + Sync,
+        work: impl Fn(usize, &mut MemoryEngine, &Gate) -> T + Sync,
     ) -> Vec<T> {
-        let start = Barrier::new(n);
+        let gate = Gate {
+            ready: AtomicUsize::new(0),
+            stop: AtomicBool::new(false),
+        };
         std::thread::scope(|s| {
             let handles: Vec<_> = (0..n)
                 .map(|i| {
-                    let (start, work) = (&start, &work);
+                    let (gate, work) = (&gate, &work);
                     s.spawn(move || {
+                        let _stop = StopOnPanic(gate);
                         let mut e = self.engine(&format!("w{i}"));
-                        start.wait();
-                        work(i, &mut e)
+                        gate.wait_for(n);
+                        work(i, &mut e, gate)
                     })
                 })
                 .collect();
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         })
     }
+}
+
+/// An error is the expected refusal of an already decided proposal, nothing else.
+fn refused_as_decided(e: &anyhow::Error) -> bool {
+    e.to_string().contains(DECIDED)
 }
 
 fn memory(scope: &str, content: &str) -> Memory {
@@ -109,7 +156,7 @@ fn concurrent_reinforcement_loses_no_update() {
     let sym = m.symbol();
     let before = read(&main, &sym).expect("captured");
 
-    pg.race(WRITERS, |_, e| {
+    pg.race(WRITERS, |_, e, _| {
         for _ in 0..EACH {
             e.reinforce(&sym, true, 2).unwrap();
         }
@@ -143,11 +190,19 @@ fn a_policy_proposal_is_handed_off_exactly_once() {
                 1,
             )
             .unwrap();
-        let results = pg.race(WRITERS, |_, e| e.approve_proposal(&id, 2));
+        let results = pg.race(WRITERS, |_, e, _| e.approve_proposal(&id, 2));
         let handed_off = results
             .iter()
             .filter(|r| matches!(r, Ok(ApproveOutcome::HandedOff { .. })))
             .count();
+        for r in &results {
+            if let Err(e) = r {
+                assert!(
+                    refused_as_decided(e),
+                    "round {round}: unexpected error: {e}"
+                );
+            }
+        }
         let refused = results.iter().filter(|r| r.is_err()).count();
         assert_eq!(
             (handed_off, refused),
@@ -179,13 +234,21 @@ fn a_pending_proposal_is_decided_exactly_once() {
             )
             .unwrap();
         // Even writers approve, odd ones reject.
-        let results = pg.race(WRITERS, |i, e| {
+        let results = pg.race(WRITERS, |i, e, _| {
             if i % 2 == 0 {
                 e.approve_proposal(&id, 2).map(|_| ProposalState::Approved)
             } else {
                 e.reject_proposal(&id, 2).map(|_| ProposalState::Rejected)
             }
         });
+        for r in &results {
+            if let Err(e) = r {
+                assert!(
+                    refused_as_decided(e),
+                    "round {round}: unexpected error: {e}"
+                );
+            }
+        }
         let decided: Vec<ProposalState> = results.into_iter().filter_map(Result::ok).collect();
         assert_eq!(decided.len(), 1, "round {round}: decided once: {decided:?}");
         let state = main.list_proposals(None, None).unwrap();
@@ -213,7 +276,7 @@ fn an_erased_memory_is_never_written_back() {
         main.capture(&m).unwrap();
         let sym = m.symbol();
         let erased = AtomicBool::new(false);
-        pg.race(WRITERS, |i, e| {
+        pg.race(WRITERS, |i, e, gate| {
             if i == 0 {
                 // Let the reinforcers get going first.
                 std::thread::sleep(std::time::Duration::from_millis(
@@ -227,7 +290,7 @@ fn an_erased_memory_is_never_written_back() {
             } else {
                 // Reinforce until the erase has landed, then a few more times.
                 let mut after = 0;
-                while after < 5 {
+                while after < 5 && !gate.stopped() {
                     if erased.load(Ordering::SeqCst) {
                         after += 1;
                     }
@@ -239,5 +302,67 @@ fn an_erased_memory_is_never_written_back() {
             main.node(&sym).unwrap().is_none(),
             "round {round}: the erased memory was written back by a racing reinforcement"
         );
+    }
+}
+
+/// Writers capture memories into one scope while another erases that scope: every capture that
+/// started after the erase is kept (no lost record), and no vector outlives its node (no orphan
+/// embedding: a capture's node and vector land together, so the erase removes both or neither).
+#[test]
+fn a_capture_racing_an_erase_leaves_no_orphan_vector() {
+    let Some(pg) = pg("a_capture_racing_an_erase_leaves_no_orphan_vector") else {
+        return;
+    };
+    let main = pg.engine("main");
+    let mut captured_after = Vec::new();
+    for round in 0..ROUNDS {
+        let scope = format!("project:mwe{round}");
+        let erased = AtomicBool::new(false);
+        let kept = pg.race(WRITERS, |i, e, gate| {
+            let mut kept = Vec::new();
+            if i == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(10 + round as u64 * 5));
+                e.erase(&scope).unwrap();
+                erased.store(true, Ordering::SeqCst);
+            } else {
+                let mut after = 0;
+                let mut n = 0;
+                while after < 3 && !gate.stopped() {
+                    let late = erased.load(Ordering::SeqCst);
+                    let m = memory(&scope, &format!("writer {i} note {n} ({round})"));
+                    e.capture(&m).unwrap();
+                    if late {
+                        after += 1;
+                        kept.push(m.symbol());
+                    }
+                    n += 1;
+                }
+            }
+            kept
+        });
+        captured_after.extend(kept.into_iter().flatten());
+    }
+    for sym in &captured_after {
+        assert!(
+            main.node(sym).unwrap().is_some(),
+            "a capture made after the erase is kept: {sym:?}"
+        );
+    }
+    // Every stored vector belongs to a live node. Only a store that keeps vectors can hold an
+    // orphan; until Postgres stores them (scope item C2) this half has nothing to check.
+    let store = PostgresStore::open(&pg.url, &pg.schema).expect("open postgres");
+    if wicked_estate_core::GraphRead::capabilities(&store).vector_search {
+        let all = DomainStore::nearest(&store, &[1.0; 256], 100_000).unwrap();
+        assert!(!all.is_empty(), "the captures stored vectors");
+        for (sym, _) in all {
+            assert!(
+                wicked_estate_core::GraphRead::get_node(&store, &sym)
+                    .unwrap()
+                    .is_some(),
+                "orphan vector without its node: {sym:?}"
+            );
+        }
+    } else {
+        eprintln!("vector half skipped: this Postgres store keeps no vectors (C2)");
     }
 }

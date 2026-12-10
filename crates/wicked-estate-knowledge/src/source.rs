@@ -650,12 +650,18 @@ impl KnowledgeEngine {
             } else {
                 // Serialized, and against the generation committed NOW: another writer may have
                 // flipped a newer one since, whose rows are the live ones (C6).
-                self.serialized(|eng| {
-                    let live = eng
-                        .manifest(sid)?
-                        .and_then(|m| m.metadata.get(meta::GENERATION).and_then(Value::as_u64))
-                        .unwrap_or(g.generation);
-                    eng.delete_link_owners(sid, |n| n != live)
+                self.serialized(|eng| match eng.manifest(sid)? {
+                    // Every row of a generation other than the live one is stale.
+                    Some(m) => {
+                        let live = m
+                            .metadata
+                            .get(meta::GENERATION)
+                            .and_then(Value::as_u64)
+                            .unwrap_or(g.generation);
+                        eng.delete_link_owners(sid, |n| n != live)
+                    }
+                    // No live generation at all: every row is stale.
+                    None => eng.delete_link_owners(sid, |_| true),
                 })
             };
             match cleaned {
