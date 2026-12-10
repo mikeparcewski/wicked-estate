@@ -79,7 +79,11 @@ pub struct Recalled {
     pub created_at: i64,
 }
 
-/// The memory engine (L0b: single-store, single-writer).
+/// The memory engine (L0b: single store). On a Postgres store, many engines (one per host of a
+/// team) may write one store: every read-modify-write (reinforce, retire, unretire, erase,
+/// approve, reject) runs serialized against the store's other memory writers
+/// ([`DomainStore::begin_serialized_write`]). On SQLite they run as before, unserialized: a SQLite
+/// memory store keeps its single-writer contract.
 pub struct MemoryEngine {
     store: Box<dyn DomainStore>,
     ext: MemExt,
@@ -94,6 +98,10 @@ pub struct MemoryEngine {
     recall_floor: f64,
     pub(crate) xedge: Option<std::sync::Arc<XedgeStore>>,
 }
+
+/// The writer name memory's read-modify-writes serialize under
+/// ([`DomainStore::begin_serialized_write`]).
+const MEMORY_WRITER: &str = "memory";
 
 /// Current memory-store schema version (NFR-8 — forward migration tracked via the `meta` table).
 pub const MEM_SCHEMA_VERSION: i64 = 1;
@@ -291,6 +299,36 @@ impl MemoryEngine {
         self
     }
 
+    /// Run one read-modify-write of the memory store serialized against every other memory
+    /// writer of the store, in any process (B2): the store's writer lock is taken before `f`
+    /// reads anything, then the write commits, or rolls back on any error. On Postgres that is
+    /// one transaction holding an advisory lock; SQLite runs `f` exactly as before (see
+    /// [`DomainStore::begin_serialized_write`]).
+    pub(crate) fn serialized<T, E>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: From<wicked_estate_core::Error> + std::fmt::Display,
+    {
+        let result = self
+            .store
+            .begin_serialized_write(MEMORY_WRITER)
+            .map_err(E::from)
+            .and_then(|()| f(self));
+        // A failed commit leaves a SQLite transaction open: it is rolled back like any error.
+        let result = result.and_then(|v| self.store.commit_batch().map(|()| v).map_err(E::from));
+        match result {
+            Ok(v) => Ok(v),
+            Err(e) => match self.store.rollback_batch() {
+                Ok(()) => Err(e),
+                Err(rollback) => Err(E::from(wicked_estate_core::Error::Storage(format!(
+                    "{e}; rolling the write back also failed ({rollback})"
+                )))),
+            },
+        }
+    }
+
     /// Hydrate memories from node-ids (used by consolidation candidate queries). Missing/undecodable
     /// ids and locked nodes are skipped: these candidates are for maintenance only.
     pub(crate) fn hydrate(&self, ids: &[String]) -> wicked_estate_core::Result<Vec<Memory>> {
@@ -360,23 +398,25 @@ impl MemoryEngine {
                 "retire: id must not be empty".into(),
             ));
         }
-        for mut node in self.memory_nodes(MEMORY_NODE_KIND)? {
-            let Some(memory) = Memory::from_node(&node) else {
-                continue;
-            };
-            if memory.id != id && node.symbol.0 != id {
-                continue;
+        self.serialized(|eng| {
+            for mut node in eng.memory_nodes(MEMORY_NODE_KIND)? {
+                let Some(memory) = Memory::from_node(&node) else {
+                    continue;
+                };
+                if memory.id != id && node.symbol.0 != id {
+                    continue;
+                }
+                Self::refuse_locked(&node)?;
+                node.kind = NodeKind::Other(RETIRED_MEMORY_NODE_KIND.into());
+                node.metadata
+                    .insert(meta_keys::RETIRED_AT.into(), now.into());
+                let sym = node.symbol.clone();
+                eng.store.upsert_nodes(&[node])?;
+                eng.ext.remove(std::slice::from_ref(&sym.0))?;
+                return Ok(Some(sym));
             }
-            Self::refuse_locked(&node)?;
-            node.kind = NodeKind::Other(RETIRED_MEMORY_NODE_KIND.into());
-            node.metadata
-                .insert(meta_keys::RETIRED_AT.into(), now.into());
-            let sym = node.symbol.clone();
-            self.store.upsert_nodes(&[node])?;
-            self.ext.remove(std::slice::from_ref(&sym.0))?;
-            return Ok(Some(sym));
-        }
-        Ok(None)
+            Ok(None)
+        })
     }
 
     /// Restore one retired memory by id or SymbolId string, preserving its original identity.
@@ -386,22 +426,24 @@ impl MemoryEngine {
                 "unretire: id must not be empty".into(),
             ));
         }
-        for mut node in self.memory_nodes(RETIRED_MEMORY_NODE_KIND)? {
-            let Some((memory, _)) = Self::retired_memory(&node) else {
-                continue;
-            };
-            if memory.id != id && node.symbol.0 != id {
-                continue;
+        self.serialized(|eng| {
+            for mut node in eng.memory_nodes(RETIRED_MEMORY_NODE_KIND)? {
+                let Some((memory, _)) = Self::retired_memory(&node) else {
+                    continue;
+                };
+                if memory.id != id && node.symbol.0 != id {
+                    continue;
+                }
+                Self::refuse_locked(&node)?;
+                node.kind = NodeKind::Other(MEMORY_NODE_KIND.into());
+                node.metadata.remove(meta_keys::RETIRED_AT);
+                let sym = node.symbol.clone();
+                eng.store.upsert_nodes(&[node])?;
+                eng.ext.upsert(&memory)?;
+                return Ok(Some(sym));
             }
-            Self::refuse_locked(&node)?;
-            node.kind = NodeKind::Other(MEMORY_NODE_KIND.into());
-            node.metadata.remove(meta_keys::RETIRED_AT);
-            let sym = node.symbol.clone();
-            self.store.upsert_nodes(&[node])?;
-            self.ext.upsert(&memory)?;
-            return Ok(Some(sym));
-        }
-        Ok(None)
+            Ok(None)
+        })
     }
 
     /// Management inventory of retired memories; never used as retrieval candidates.
@@ -451,8 +493,14 @@ impl MemoryEngine {
     /// Right-to-erasure (FR-15/AC-10): hard-delete every memory whose scope is within `scope_prefix`,
     /// from the graph + FTS + vector + the sidecar index. Returns the count erased. **Memory-kind
     /// guarded:** only active and retired memory nodes are considered, so code/infra
-    /// nodes sharing a scope are never touched. Idempotent.
+    /// nodes sharing a scope are never touched. Idempotent. Serialized against the store's other
+    /// memory writers (B2), like [`Self::erase_id`]: a racing reinforcement never writes an
+    /// erased memory back.
     pub fn erase(&mut self, scope_prefix: &str) -> wicked_estate_core::Result<usize> {
+        self.serialized(|eng| eng.erase_in_write(scope_prefix))
+    }
+
+    fn erase_in_write(&mut self, scope_prefix: &str) -> wicked_estate_core::Result<usize> {
         let mut locked = Vec::new();
         for kind in [MEMORY_NODE_KIND, RETIRED_MEMORY_NODE_KIND] {
             for node in self.memory_nodes(kind)? {
@@ -487,6 +535,10 @@ impl MemoryEngine {
     /// guarded like [`Self::erase`]: a code/infra node id never matches. Returns the erased
     /// memory's `SymbolId`, or `None` when no memory has that id.
     pub fn erase_id(&mut self, id: &str) -> wicked_estate_core::Result<Option<SymbolId>> {
+        self.serialized(|eng| eng.erase_id_in_write(id))
+    }
+
+    fn erase_id_in_write(&mut self, id: &str) -> wicked_estate_core::Result<Option<SymbolId>> {
         for symbol in [
             SymbolId(id.into()),
             wicked_estate_core::Symbol::synthetic("mem", id).id(),

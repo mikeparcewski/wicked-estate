@@ -291,6 +291,10 @@ impl DomainStore for OverlayMemStore {
                 .into(),
         ))
     }
+    fn begin_serialized_write(&mut self, _writer: &str) -> Result<()> {
+        // The home is this process's in-memory store: no other writer to serialize against.
+        Ok(())
+    }
     fn meta_get(&self, key: &str) -> Result<Option<String>> {
         Ok(wicked_estate_store::GraphStoreMutExt::meta_get_key(
             &self.home, key,

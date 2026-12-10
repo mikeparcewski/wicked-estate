@@ -603,22 +603,16 @@ impl KnowledgeEngine {
         if self.fail_apply_before_node {
             anyhow::bail!("injected crash between the edges and the node");
         }
-        // The flip: node and vector together.
+        // The flip: node and vector together, serialized with a rollback of this approval (C6).
         let vec = self.embed(&plan.embed_text);
-        self.store.begin_batch()?;
         let redacted = wicked_estate_core::redact::redact_text_node(&plan.node);
         let node = redacted.as_ref().unwrap_or(&plan.node);
-        let written = self
-            .store
-            .upsert_nodes(std::slice::from_ref(node))
-            .and_then(|_| self.store.set_embedding(&plan.node.symbol, &vec));
-        match written.and_then(|_| self.store.commit_batch()) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                self.store.rollback_batch()?;
-                Err(e.into())
-            }
-        }
+        self.serialized(|eng| {
+            eng.store.begin_batch()?;
+            eng.store.upsert_nodes(std::slice::from_ref(node))?;
+            eng.store.set_embedding(&plan.node.symbol, &vec)?;
+            Ok(())
+        })
     }
 
     /// Apply an approval up to the flip (steps 1-3 of the module protocol); returns the node id.
@@ -661,7 +655,9 @@ impl KnowledgeEngine {
         let attempt = uuid::Uuid::now_v7().to_string();
         m.insert("attempt".into(), attempt.clone().into());
         let journal = wicked_estate_core::redact::redact_text_node(&journal).unwrap_or(journal);
-        self.store.upsert_nodes(std::slice::from_ref(&journal))?;
+        // Serialized (C6): a rollback that inspected an older attempt either finishes before this
+        // journal lands or sees this attempt and leaves it alone.
+        self.serialized(|eng| eng.store.upsert_nodes(std::slice::from_ref(&journal)))?;
         self.attempts.insert(proposal.id.clone(), attempt);
         // 2-3. Edges (hidden: their owner is not live yet), then the node.
         self.put_plan(&plan)?;
@@ -683,32 +679,20 @@ impl KnowledgeEngine {
     /// `attempt` the caller inspected: `false` when there is no journal or a newer attempt has
     /// overwritten it (an approved node is never undone; a fresh retry is never undone).
     ///
-    /// The check and the knowledge-store deletes run in one write transaction: its write lock
+    /// The check and the knowledge-store deletes run in one write transaction holding the store's
+    /// knowledge writer lock (SQLite's write lock; on Postgres an advisory lock, C6): it
     /// serializes new attempts from other processes with the check and deletes. The node goes
     /// first (hidden), the journal last, so a rollback that fails part way leaves the journal and
     /// the next sweep finishes it.
     pub fn rollback_proposal(&mut self, proposal_id: &str, attempt: &str) -> anyhow::Result<bool> {
-        self.store.begin_batch()?;
-        match self.rollback_in_batch(proposal_id, attempt) {
-            Ok(true) => match self.store.commit_batch() {
-                Ok(()) => {
-                    self.attempts.remove(proposal_id);
-                    Ok(true)
-                }
-                Err(e) => {
-                    self.store.rollback_batch()?;
-                    Err(e.into())
-                }
-            },
-            Ok(false) => {
-                self.store.rollback_batch()?;
-                Ok(false)
-            }
-            Err(e) => {
-                self.store.rollback_batch()?;
-                Err(e)
-            }
+        let undone = self.serialized(|eng| {
+            eng.store.begin_batch()?;
+            eng.rollback_in_batch(proposal_id, attempt)
+        })?;
+        if undone {
+            self.attempts.remove(proposal_id);
         }
+        Ok(undone)
     }
 
     fn rollback_in_batch(&mut self, proposal_id: &str, attempt: &str) -> anyhow::Result<bool> {

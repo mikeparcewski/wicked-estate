@@ -328,7 +328,42 @@ fn default_embedder() -> Box<dyn Embedder> {
     Box::new(HashEmbedder::new(256))
 }
 
+/// The writer name knowledge's write transactions serialize under
+/// ([`DomainStore::begin_serialized_write`]).
+const KNOWLEDGE_WRITER: &str = "knowledge";
+
 impl KnowledgeEngine {
+    /// Run one knowledge write transaction serialized against every other knowledge writer of
+    /// the store, in any process (C6): the store's writer lock is taken before `f` reads
+    /// anything, then the write commits, or rolls back on any error. `f` may open the batch
+    /// itself (a SQLite batch is `BEGIN IMMEDIATE`, the lock SQLite serializes writers with); on
+    /// Postgres the batch is already open, holding an advisory lock, and `f`'s `begin_batch`
+    /// joins it.
+    pub(crate) fn serialized<T, E>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E>
+    where
+        E: From<wicked_estate_core::Error> + std::fmt::Display,
+    {
+        let result = self
+            .store
+            .begin_serialized_write(KNOWLEDGE_WRITER)
+            .map_err(E::from)
+            .and_then(|()| f(self));
+        // A failed commit leaves a SQLite transaction open: it is rolled back like any error.
+        let result = result.and_then(|v| self.store.commit_batch().map(|()| v).map_err(E::from));
+        match result {
+            Ok(v) => Ok(v),
+            Err(e) => match self.store.rollback_batch() {
+                Ok(()) => Err(e),
+                Err(rollback) => Err(E::from(wicked_estate_core::Error::Storage(format!(
+                    "{e}; rolling the write back also failed ({rollback})"
+                )))),
+            },
+        }
+    }
+
     /// Open an in-memory engine (tests / ephemeral).
     pub fn in_memory() -> Result<Self> {
         Ok(Self::with_store(Box::new(SqliteStore::in_memory()?)))
@@ -473,15 +508,10 @@ impl KnowledgeEngine {
     /// Erase knowledge and its owned links in one knowledge-store batch. Live-source structure
     /// belongs to `knowledge.replace_source`; other node kinds are never deletion candidates.
     pub fn forget(&mut self, target: &ForgetTarget) -> Result<ForgetReport> {
-        self.store.begin_batch()?;
-        let result = self.forget_in_batch(target, None);
-        match result.and_then(|report| self.store.commit_batch().map(|_| report)) {
-            Ok(report) => Ok(report),
-            Err(error) => {
-                self.store.rollback_batch()?;
-                Err(error)
-            }
-        }
+        self.serialized(|eng| {
+            eng.store.begin_batch()?;
+            eng.forget_in_batch(target, None)
+        })
     }
 
     /// Shared deletion path. The caller owns the batch, including its commit and rollback, so
@@ -607,18 +637,13 @@ impl KnowledgeEngine {
                 "replace_source requires a non-empty source".into(),
             ));
         }
-        self.store.begin_batch()?;
-        let result = (|| {
+        self.serialized(|eng| {
+            eng.store.begin_batch()?;
             let report =
-                self.forget_in_batch(&ForgetTarget::Source(source.to_string()), Some(scope))?;
-            let (doc, _) = self.ingest(title, chunks, scope, source, now)?;
-            self.store.commit_batch()?;
+                eng.forget_in_batch(&ForgetTarget::Source(source.to_string()), Some(scope))?;
+            let (doc, _) = eng.ingest(title, chunks, scope, source, now)?;
             Ok((doc.0, report))
-        })();
-        if result.is_err() {
-            self.store.rollback_batch()?;
-        }
-        result
+        })
     }
 
     /// Fetch a node by id.
