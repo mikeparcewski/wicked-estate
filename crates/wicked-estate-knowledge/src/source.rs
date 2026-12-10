@@ -591,6 +591,16 @@ impl KnowledgeEngine {
             m.insert(crate::engine::meta_keys::DEPS.into(), json!(deps));
         }
 
+        // Embed before the writer lock: a semantic embedder on a large source can take longer
+        // than the lock's 30 s timeout, and every other knowledge writer of the store would wait.
+        let to_write: Vec<(Node, Vec<f32>)> = to_write
+            .into_iter()
+            .map(|(node, text)| {
+                let vec = self.embed(&text);
+                (node, vec)
+            })
+            .collect();
+
         // 2-5 run serialized against every other knowledge writer of the store (C6): no other
         // generation's order check, staging or flip interleaves with this one's.
         let (mut report, mut stale_removed) = self.serialized(|eng| {
@@ -681,7 +691,7 @@ impl KnowledgeEngine {
         &mut self,
         g: &SourceGeneration,
         scope: &str,
-        to_write: &[(Node, String)],
+        to_write: &[(Node, Vec<f32>)],
         derived: &[wicked_estate_core::Edge],
         new_ids: &std::collections::BTreeSet<SymbolId>,
         manifest: &Node,
@@ -771,7 +781,7 @@ impl KnowledgeEngine {
             })
             .collect();
 
-        for (node, text) in to_write {
+        for (node, vec) in to_write {
             #[cfg(test)]
             if let Some(left) = self.fail_replace_after.as_mut() {
                 if *left == 0 {
@@ -782,8 +792,7 @@ impl KnowledgeEngine {
             let redacted = wicked_estate_core::redact::redact_text_node(node);
             let node = redacted.as_ref().unwrap_or(node);
             self.store.upsert_nodes(std::slice::from_ref(node))?;
-            let vec = self.embed(text);
-            self.store.set_embedding(&node.symbol, &vec)?;
+            self.store.set_embedding(&node.symbol, vec)?;
         }
         self.store.upsert_edges(derived)?;
         let absent_ids: Vec<SymbolId> = absent.iter().map(|n| n.symbol.clone()).collect();

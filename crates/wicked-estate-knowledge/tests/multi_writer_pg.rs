@@ -17,11 +17,12 @@ use serde_json::json;
 use wicked_estate_core::SymbolId;
 use wicked_estate_knowledge::links::source_owner_prefix;
 use wicked_estate_knowledge::{
-    DocLink, KClass, KnowledgeApi, KnowledgeEngine, LinkDir, LinkEnd, SourceDoc, SourceGeneration,
-    SourceSection, Visible, XedgeStore,
+    DocLink, ForgetTarget, KClass, KnowledgeApi, KnowledgeEngine, LinkDir, LinkEnd, SourceDoc,
+    SourceGeneration, SourceSection, Visible, XedgeStore,
 };
 use wicked_estate_memory::MemoryEngine;
 use wicked_estate_memory_core::{ApproveOutcome, Facets, Proposal, ProposalState};
+use wicked_estate_retrieve::{Embedder, HashEmbedder};
 use wicked_estate_store::{PgSchema, PgStoreKind, PostgresStore};
 
 /// Racing writers. The process pool holds 8 connections; each writer uses one at a time.
@@ -423,6 +424,99 @@ fn a_knowledge_proposal_is_promoted_exactly_once() {
                 .unwrap()
                 .is_some(),
             "round {round}: the promoted knowledge node exists"
+        );
+    }
+}
+
+/// An embedder that holds its first caller until another writer says it is done (or 10 s pass),
+/// standing in for a slow semantic model on a large source.
+struct HeldEmbedder {
+    inner: HashEmbedder,
+    embedding: Arc<AtomicBool>,
+    released: Arc<AtomicBool>,
+    timed_out: Arc<AtomicBool>,
+}
+
+impl Embedder for HeldEmbedder {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+    fn embed(&self, text: &str) -> Vec<f32> {
+        self.embedding.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !self.released.load(Ordering::SeqCst) {
+            if Instant::now() > deadline {
+                self.timed_out.store(true, Ordering::SeqCst);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.inner.embed(text)
+    }
+    fn dim(&self) -> usize {
+        self.inner.dim()
+    }
+}
+
+/// A writer still embedding its source or document does not hold the knowledge writer lock:
+/// another knowledge writer of the store finishes meanwhile. With the embedding inside the lock,
+/// the other writer waits for the embedder (on a large source, past the lock's 30 s timeout).
+#[test]
+fn a_writer_embedding_does_not_hold_up_other_knowledge_writers() {
+    let Some(pg) = pg("a_writer_embedding_does_not_hold_up_other_knowledge_writers") else {
+        return;
+    };
+    for (round, write) in ["replace_source", "ingest_replacing"]
+        .into_iter()
+        .enumerate()
+    {
+        let (embedding, released, timed_out) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let mut slow = pg.engine().with_embedder(Box::new(HeldEmbedder {
+            inner: HashEmbedder::new(256),
+            embedding: embedding.clone(),
+            released: released.clone(),
+            timed_out: timed_out.clone(),
+        }));
+        let mut other = pg.engine();
+        let sid = format!("{}-held{round}", pg.tag);
+        std::thread::scope(|s| {
+            let held = s.spawn(move || match write {
+                "replace_source" => slow
+                    .replace_source(&generation(&sid, 1), 1)
+                    .map(drop)
+                    .map_err(|e| e.to_string()),
+                _ => KnowledgeApi::ingest_replacing(
+                    &mut slow,
+                    "Settlement design",
+                    &["Settlement runs after the close.".to_string()],
+                    &format!("project:{sid}"),
+                    "docs/held.md",
+                    1,
+                )
+                .map(drop)
+                .map_err(|e| e.to_string()),
+            });
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !embedding.load(Ordering::SeqCst) {
+                assert!(
+                    Instant::now() < deadline,
+                    "{write}: the writer never embedded"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            other
+                .forget(&ForgetTarget::Source("docs/elsewhere.md".into()))
+                .unwrap();
+            released.store(true, Ordering::SeqCst);
+            held.join().unwrap().unwrap();
+        });
+        assert!(
+            !timed_out.load(Ordering::SeqCst),
+            "{write}: another knowledge writer waited for this writer's embedder"
         );
     }
 }

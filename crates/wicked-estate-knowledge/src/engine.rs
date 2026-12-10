@@ -474,10 +474,14 @@ impl KnowledgeEngine {
     /// Write ONE knowledge node (the single-writer path). Node-before-edge ordering (G3) is the
     /// caller's contract for `relate`. Returns the node's stable symbol.
     pub fn write(&mut self, k: &KNode) -> Result<SymbolId> {
+        let vec = self.embed(&k.content);
+        self.write_embedded(k, &vec)
+    }
+
+    fn write_embedded(&mut self, k: &KNode, vec: &[f32]) -> Result<SymbolId> {
         let sym = k.symbol();
         self.store.upsert_nodes(&[k.to_node()])?;
-        let vec = self.embed(&k.content);
-        self.store.set_embedding(&sym, &vec)?;
+        self.store.set_embedding(&sym, vec)?;
         Ok(sym)
     }
 
@@ -492,12 +496,44 @@ impl KnowledgeEngine {
         source: &str,
         now: i64,
     ) -> Result<(SymbolId, Vec<SymbolId>)> {
-        let doc = KNode::new(KClass::Doc, title, scope, source, now);
-        let doc_sym = self.write(&doc)?;
+        let (doc, chunks) = self.embed_ingest(title, chunks, scope, source, now);
+        self.write_ingest(&doc, &chunks)
+    }
+
+    /// An ingest's doc node and chunk nodes with their vectors, built without touching the store,
+    /// so a serialized ingest embeds before it takes the writer lock.
+    #[allow(clippy::type_complexity)]
+    fn embed_ingest(
+        &self,
+        title: &str,
+        chunks: &[String],
+        scope: &str,
+        source: &str,
+        now: i64,
+    ) -> ((KNode, Vec<f32>), Vec<(KNode, Vec<f32>)>) {
+        let embedded = |k: KNode| {
+            let vec = self.embed(&k.content);
+            (k, vec)
+        };
+        let doc = embedded(KNode::new(KClass::Doc, title, scope, source, now));
+        let chunks = chunks
+            .iter()
+            .filter(|c| !c.trim().is_empty())
+            .map(|c| embedded(KNode::new(KClass::Chunk, c.clone(), scope, source, now)))
+            .collect();
+        (doc, chunks)
+    }
+
+    /// Write an embedded ingest: the doc, then each chunk followed by its `derived_from` edge.
+    fn write_ingest(
+        &mut self,
+        doc: &(KNode, Vec<f32>),
+        chunks: &[(KNode, Vec<f32>)],
+    ) -> Result<(SymbolId, Vec<SymbolId>)> {
+        let doc_sym = self.write_embedded(&doc.0, &doc.1)?;
         let mut chunk_syms = Vec::new();
-        for chunk in chunks.iter().filter(|c| !c.trim().is_empty()) {
-            let kn = KNode::new(KClass::Chunk, chunk.clone(), scope, source, now);
-            let sym = self.write(&kn)?;
+        for (chunk, vec) in chunks {
+            let sym = self.write_embedded(chunk, vec)?;
             self.store
                 .upsert_edges(&[edge(&sym, &doc_sym, "derived_from")])?;
             chunk_syms.push(sym);
@@ -637,11 +673,14 @@ impl KnowledgeEngine {
                 "replace_source requires a non-empty source".into(),
             ));
         }
+        // Embedded before the writer lock, as in `replace_source`: other knowledge writers of the
+        // store never wait on the embedder.
+        let (doc, chunks) = self.embed_ingest(title, chunks, scope, source, now);
         self.serialized(|eng| {
             eng.store.begin_batch()?;
             let report =
                 eng.forget_in_batch(&ForgetTarget::Source(source.to_string()), Some(scope))?;
-            let (doc, _) = eng.ingest(title, chunks, scope, source, now)?;
+            let (doc, _) = eng.write_ingest(&doc, &chunks)?;
             Ok((doc.0, report))
         })
     }
