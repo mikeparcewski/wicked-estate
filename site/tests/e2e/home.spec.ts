@@ -190,7 +190,7 @@ test('the sub-line and benefits say a local CLI and MCP server, never one binary
   await expect(why.locator('.ben')).toHaveCount(2);
   await expect(why.locator('.ben').first()).toContainText('Know what breaks before you change it.');
   await expect(page.locator('#storage h2')).toHaveText('Local by default.');
-  await expect(page.locator('#storage')).toContainText('the MCP server, memory and knowledge do not use it yet');
+  await expect(page.locator('#storage')).toContainText('the CLI and the MCP server both serve it, while memory and knowledge stay local for now');
   await expect(why.locator('[data-news] li')).toHaveCount(3);
   // the unqualified storage headline is retired
   await expect(page.locator('body')).not.toContainText('SQLite by default. Postgres for a team.');
