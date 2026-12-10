@@ -670,6 +670,20 @@ pub const COMMANDS: &[Command] = &[
             ],
         ),
     },
+    // D-5 admin path: install a Postgres extension the team store detects at open. Run as an
+    // admin role (a superuser, or a role with CREATE on the database), outside the app.
+    Command {
+        name: "team",
+        spec: ruled(
+            &[Operand {
+                name: "action",
+                ty: Ty::OneOf(&["provision"]),
+                required: true,
+            }],
+            &[DB, JSON, Flag::new("extensions", Ty::List)],
+            &[Rule::Required("extensions")],
+        ),
+    },
     Command {
         name: "plugins",
         spec: owns(

@@ -15,7 +15,7 @@ use wicked_estate_core::{
     Result, Scope, Span, Symbol, SymbolId, SymbolQuery,
 };
 use wicked_estate_memory_core::{Candidate, Tier, budget_pack, rrf_fuse};
-use wicked_estate_overlay::XedgeStore;
+use wicked_estate_overlay::XedgeWrite;
 use wicked_estate_retrieve::{Embedder, HashEmbedder};
 use wicked_estate_store::{DomainStore, SqliteStore};
 
@@ -281,7 +281,7 @@ pub struct KnowledgeEngine {
     recall_floor: f64,
     /// in-process recall-miss log (the `memext` sidecar pattern; persisted form lands at T-B-MISSLOG).
     misses: Vec<RecallMiss>,
-    pub(crate) xedge: Option<std::sync::Arc<XedgeStore>>,
+    pub(crate) xedge: Option<std::sync::Arc<dyn XedgeWrite>>,
     /// This engine's latest approval attempt per proposal id (DES-KNOWLEDGE-DATA-001 §10.1): its
     /// own failure path rolls back exactly that attempt and no other process's.
     pub(crate) attempts: std::collections::HashMap<String, String>,
@@ -438,7 +438,7 @@ impl KnowledgeEngine {
     }
 
     /// Wire up the shared XedgeStore for cross-engine about-edge writes.
-    pub fn with_xedge_store(mut self, xedge: std::sync::Arc<XedgeStore>) -> Self {
+    pub fn with_xedge_store(mut self, xedge: std::sync::Arc<dyn XedgeWrite>) -> Self {
         self.xedge = Some(xedge);
         self
     }
@@ -1225,12 +1225,12 @@ mod tests {
 
     #[test]
     fn forget_deletes_outgoing_xedges_and_owned_typed_links_only() {
-        use wicked_estate_overlay::{Endpoint, TypedXEdge, XEdge};
+        use wicked_estate_overlay::{Endpoint, TypedXEdge, XEdge, XedgeStore};
 
         let xedge = std::sync::Arc::new(XedgeStore::in_memory().unwrap());
         let mut eng = KnowledgeEngine::in_memory()
             .unwrap()
-            .with_xedge_store(std::sync::Arc::clone(&xedge));
+            .with_xedge_store(xedge.clone());
         let id = eng
             .write(&KNode::new(KClass::Chunk, "old", "", "s", 1))
             .unwrap();

@@ -123,7 +123,7 @@ fn dod_x1_cross_seam_runs_and_folds_foreign_about_edge() {
             let overlay = OverlayReader::new(
                 &home,
                 "estate",
-                xedge.reader(),
+                Arc::new(xedge.reader()),
                 others,
                 vec!["about".to_string()],
                 CrossBudget::default(),
@@ -182,7 +182,7 @@ fn dod_x8_home_only_methods_never_leak_foreign_nodes() {
             let overlay = OverlayReader::new(
                 &home,
                 "estate",
-                xedge.reader(),
+                Arc::new(xedge.reader()),
                 others,
                 vec!["about".to_string()], // cross ARMED
                 CrossBudget::default(),
@@ -241,7 +241,7 @@ fn cross_off_neighbors_is_home_only() {
     let overlay = OverlayReader::new(
         &home,
         "estate",
-        xedge.reader(),
+        Arc::new(xedge.reader()),
         others,
         vec![], // cross-OFF
         CrossBudget::default(),
@@ -277,7 +277,7 @@ fn route_get_node_and_symbol_epoch_dispatch_by_engine() {
             let overlay = OverlayReader::new(
                 &home,
                 "estate",
-                xedge.reader(),
+                Arc::new(xedge.reader()),
                 others,
                 vec!["about".to_string()],
                 CrossBudget::default(),
@@ -320,7 +320,7 @@ fn capabilities_forces_client_side_traversal_when_cross_on() {
     let cross_on = OverlayReader::new(
         &home,
         "estate",
-        xedge.reader(),
+        Arc::new(xedge.reader()),
         Arc::clone(&others),
         vec!["about".to_string()],
         CrossBudget::default(),
@@ -346,7 +346,7 @@ fn unresolved_count_is_unknown_when_cross_is_on() {
     let cross_off = OverlayReader::new(
         &home,
         "estate",
-        xedge.reader(),
+        Arc::new(xedge.reader()),
         Arc::clone(&others),
         vec![],
         CrossBudget::default(),
@@ -356,7 +356,7 @@ fn unresolved_count_is_unknown_when_cross_is_on() {
     let cross_on = OverlayReader::new(
         &home,
         "estate",
-        xedge.reader(),
+        Arc::new(xedge.reader()),
         Arc::clone(&others),
         vec!["about".to_string()],
         CrossBudget::default(),
@@ -376,7 +376,7 @@ fn overlay_implements_full_graphread_trait_object() {
     let overlay = OverlayReader::new(
         &home,
         "estate",
-        xedge.reader(),
+        Arc::new(xedge.reader()),
         pools(vec![]),
         vec![],
         CrossBudget::default(),
@@ -437,7 +437,7 @@ fn with_overlay<R: Send + 'static>(
             let overlay = OverlayReader::new(
                 &home,
                 "estate",
-                xedge.reader(),
+                Arc::new(xedge.reader()),
                 others,
                 vec!["about".to_string()],
                 budget,

@@ -33,7 +33,7 @@ use wicked_estate_store::MemStore as EstateMemStore;
 // Re-exported so a consumer wires cross-store recall without depending on wicked-overlay /
 // wicked-estate-store directly.
 pub use wicked_estate_overlay::{
-    CrossBudget, ForeignEngine, ForeignPools, OverlayReader, XEdge, XedgeStore,
+    CrossBudget, ForeignEngine, ForeignPools, OverlayReader, XEdge, XedgeStore, XedgeWrite,
 };
 pub use wicked_estate_store::{SqlitePool, open_sqlite_pool};
 
@@ -45,7 +45,7 @@ pub struct OverlayMemStore {
     home: EstateMemStore,
     home_engine: &'static str,
     others: Arc<ForeignPools>,
-    xedge: XedgeStore,
+    xedge: Arc<dyn XedgeWrite>,
     cross_edge_kinds: Vec<String>,
 }
 
@@ -57,7 +57,7 @@ impl OverlayMemStore {
         home: EstateMemStore,
         home_engine: &'static str,
         others: Arc<ForeignPools>,
-        xedge: XedgeStore,
+        xedge: Arc<dyn XedgeWrite>,
         cross_edge_kinds: Vec<String>,
     ) -> Self {
         Self {
@@ -394,7 +394,13 @@ mod tests {
                 .unwrap();
         }
 
-        let store = OverlayMemStore::new(home, "estate", Arc::new(others), xedge, cross_edge_kinds);
+        let store = OverlayMemStore::new(
+            home,
+            "estate",
+            Arc::new(others),
+            Arc::new(xedge),
+            cross_edge_kinds,
+        );
 
         // Drive the OverlayReader's foreign fold on a blocking thread under a multi-thread runtime
         // (`Handle::block_on` from `spawn_blocking` — the no-deadlock seam, DEC-X1b).
@@ -461,7 +467,7 @@ mod tests {
             home,
             "estate",
             Arc::new(HashMap::new()),
-            XedgeStore::in_memory().unwrap(),
+            Arc::new(XedgeStore::in_memory().unwrap()),
             vec![],
         ));
         assert_eq!(store.meta_get("probe").unwrap().as_deref(), Some("7"));

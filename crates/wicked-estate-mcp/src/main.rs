@@ -21,7 +21,7 @@ use wicked_estate_knowledge::{KnowledgeApi, KnowledgeEngine};
 use wicked_estate_mcp::{DomainHandles, McpContext, ServerStatus, handle_request_unified_status};
 use wicked_estate_memory::MemoryEngine;
 use wicked_estate_memory_core::MemoryApi;
-use wicked_estate_overlay::XedgeStore;
+use wicked_estate_overlay::{XedgeStore, XedgeWrite};
 use wicked_estate_retrieve::Embedder as _;
 use wicked_estate_store::SqliteStore;
 
@@ -502,13 +502,14 @@ async fn serve() -> Result<()> {
                 })?;
             }
         }
-        let xedge = std::sync::Arc::new(XedgeStore::open(&xedge_path).map_err(|e| {
-            anyhow::anyhow!(
-                "xedge store unavailable ({}): {}",
-                wicked_estate_store::display_spec(&xedge_path),
-                wicked_estate_store::scrub_spec(&e.to_string(), &xedge_path)
-            )
-        })?);
+        let xedge: std::sync::Arc<dyn XedgeWrite> =
+            std::sync::Arc::new(XedgeStore::open(&xedge_path).map_err(|e| {
+                anyhow::anyhow!(
+                    "xedge store unavailable ({}): {}",
+                    wicked_estate_store::display_spec(&xedge_path),
+                    wicked_estate_store::scrub_spec(&e.to_string(), &xedge_path)
+                )
+            })?);
         let mem_engine = MemoryEngine::open(&memory_path)
             .map_err(|e| {
                 anyhow::anyhow!(
@@ -569,6 +570,13 @@ async fn serve() -> Result<()> {
     };
     let mut sync_store =
         sync_open.unwrap_or_else(|_| SqliteStore::in_memory().expect("in-memory fallback"));
+    // D-5: report the search the served graph runs. A refused graph serves nothing to search.
+    // The server serves SQLite today (`fts5`); a Postgres graph reports through the same method.
+    if graph_refused.is_none() {
+        if let Some(mode) = wicked_estate_store::GraphStoreMutExt::text_search_mode(&sync_store) {
+            status = status.with_search_mode(mode);
+        }
+    }
 
     // (#358) Name misses are logged to `search_misses` under this server's session id (one stdio
     // process = one MCP session). Best-effort: a failed write never touches the response, and a

@@ -128,9 +128,10 @@ no fallback):
 A read-only open
 (`PostgresStore::open_readonly`) runs no DDL and writes nothing: it refuses a
 schema that is missing a store table, and every transaction it starts is read-only.
-It checks that the tables exist, not the DDL version or the columns: a store an
-older build wrote opens read-only, and a query that needs a column the store
-lacks fails when it runs. Opening the store writable once brings it up to date.
+It also refuses a store that is not at this build's DDL (its `schema_ddl_sha1` is
+absent or different), because this build's queries may need a column the store
+lacks. One writable open by this build (for example `wicked-estate stats` on the
+store) brings it up to date.
 A process keeps one connection pool per team URL (at most 8 connections, idle
 ones closed after 60 s), shared by every store it opens there. Statements see
 their store's schema only: `search_path` is that schema, then `pg_temp`, without

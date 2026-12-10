@@ -35,7 +35,7 @@ use wicked_estate_memory_core::{
     Candidate, Facets, MEMORY_NODE_KIND, Memory, RETIRED_MEMORY_NODE_KIND, Salience, Scope,
     budget_pack, facet_admits, memory_lock, meta_keys, salience as compute_salience,
 };
-use wicked_estate_overlay::XedgeStore;
+use wicked_estate_overlay::XedgeWrite;
 use wicked_estate_retrieve::{Embedder, HashEmbedder, hybrid_search};
 use wicked_estate_store::{DomainStore, SqliteStore};
 
@@ -98,7 +98,7 @@ pub struct MemoryEngine {
     /// recall forgetting floor (FR-7): candidates with salience below this are excluded from recall.
     /// Default 0.0 (nothing forgotten); set higher to actively forget low-salience memory.
     recall_floor: f64,
-    pub(crate) xedge: Option<std::sync::Arc<XedgeStore>>,
+    pub(crate) xedge: Option<std::sync::Arc<dyn XedgeWrite>>,
 }
 
 /// Sidecar index changes a serialized write queues, in order, for after its commit
@@ -289,7 +289,7 @@ impl MemoryEngine {
     }
 
     /// Wire up the shared XedgeStore for cross-engine about-edge writes.
-    pub fn with_xedge_store(mut self, xedge: std::sync::Arc<XedgeStore>) -> Self {
+    pub fn with_xedge_store(mut self, xedge: std::sync::Arc<dyn XedgeWrite>) -> Self {
         self.xedge = Some(xedge);
         self
     }
@@ -663,9 +663,11 @@ impl MemoryEngine {
             .is_some_and(|node| memory_lock(&node).is_some()))
     }
 
-    /// Capture a memory: cheap, synchronous, immediately recallable (node + embedding). The node
-    /// and its vector land together, serialized against the store's other memory writers (B2): a
-    /// racing erase removes both or neither, never leaving a vector without its node.
+    /// Capture a memory: cheap, synchronous, immediately recallable (node + embedding). On
+    /// Postgres the node and its vector land in one serialized write against the store's other
+    /// memory writers (B2), so a racing erase removes both or neither and never leaves a vector
+    /// without its node. That is a Postgres-only guarantee: on SQLite the serialized write is a
+    /// no-op, the node and the vector are two statements, and the single-writer contract holds.
     pub fn capture(&mut self, mem: &Memory) -> wicked_estate_core::Result<()> {
         self.serialized(|eng, side| eng.capture_in_write(mem, side))
     }

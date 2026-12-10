@@ -10660,6 +10660,7 @@ name = "wicked-estate-overlay"
 version = "0.40.0"
 dependencies = [
  "rusqlite",
+ "sqlx",
  "tempfile",
  "tokio",
  "wicked-estate-core",

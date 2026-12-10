@@ -10,11 +10,10 @@ use crate::{SqliteStore, WalCheckpointStats};
 
 /// What the memory and knowledge engines require of a storage backend.
 pub trait DomainStore: GraphStore {
-    /// Store or replace the embedding vector for a symbol. A backend whose `capabilities()`
-    /// report `vector_search: false` stores nothing and returns `Ok`.
+    /// Store or replace the embedding vector for a symbol (non-empty; an empty one is refused).
     fn set_embedding(&mut self, symbol: &SymbolId, vec: &[f32]) -> Result<()>;
-    /// The `k` nearest symbols to `query_vec` by cosine similarity. Empty on a backend whose
-    /// `capabilities()` report `vector_search: false`.
+    /// The `k` nearest symbols to `query_vec` by cosine similarity, highest first, ties by symbol.
+    /// A stored vector of another dimension is skipped.
     fn nearest(&self, query_vec: &[f32], k: usize) -> Result<Vec<(SymbolId, f32)>>;
     /// Hard-delete nodes (with their FTS/vector rows and incident edges); returns rows removed.
     fn remove_nodes(&mut self, ids: &[SymbolId]) -> Result<usize>;
@@ -76,18 +75,17 @@ impl DomainStore for SqliteStore {
     }
 }
 
-/// Postgres backend. Capability-honest (ADR-003): it reports `vector_search: false`, so
-/// embeddings are not stored and `nearest` yields nothing; recall falls back to graph + keyword
-/// retrieval (the designed RRF fallback).
+/// Postgres backend. Embeddings live in the store's `embeddings` table and `nearest` is the same
+/// brute-force cosine scan SQLite runs (C2 phase 1, no extension). They work although the store's
+/// `capabilities().vector_search` is `false`: that flag is about the graph/MCP vector path
+/// (`SemanticSearch`), which has no Postgres vector store yet; the engines never read it.
 #[cfg(feature = "postgres")]
 impl DomainStore for crate::PostgresStore {
-    fn set_embedding(&mut self, _symbol: &SymbolId, _vec: &[f32]) -> Result<()> {
-        // No vector backend on PG (StoreCapabilities.vector_search == false): nothing to store.
-        Ok(())
+    fn set_embedding(&mut self, symbol: &SymbolId, vec: &[f32]) -> Result<()> {
+        crate::PostgresStore::set_embedding(self, symbol, vec)
     }
-    fn nearest(&self, _query_vec: &[f32], _k: usize) -> Result<Vec<(SymbolId, f32)>> {
-        // No vector candidates: recall fuses graph + keyword only (RRF fallback per ADR-003).
-        Ok(Vec::new())
+    fn nearest(&self, query_vec: &[f32], k: usize) -> Result<Vec<(SymbolId, f32)>> {
+        crate::PostgresStore::nearest(self, query_vec, k)
     }
     fn remove_nodes(&mut self, ids: &[SymbolId]) -> Result<usize> {
         crate::PostgresStore::remove_nodes(self, ids)

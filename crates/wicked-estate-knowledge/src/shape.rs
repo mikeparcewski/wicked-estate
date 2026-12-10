@@ -1017,7 +1017,7 @@ impl KnowledgeEngine {
     fn run_deps(
         &self,
         id: &str,
-        reader: &wicked_estate_overlay::XedgeReader,
+        reader: &dyn wicked_estate_overlay::XedgeRead,
         pins: &mut WalkPins,
     ) -> anyhow::Result<Option<Vec<String>>> {
         if let Some(d) = pins.runs.get(id) {
@@ -1081,7 +1081,7 @@ impl KnowledgeEngine {
     fn control_node(
         &self,
         id: &str,
-        reader: &wicked_estate_overlay::XedgeReader,
+        reader: &dyn wicked_estate_overlay::XedgeRead,
         pins: &mut WalkPins,
     ) -> anyhow::Result<Option<NeighborNode>> {
         let Some((kind, _)) = id.split_once(':') else {
@@ -1179,7 +1179,7 @@ impl KnowledgeEngine {
         // refused rather than returned mixed.
         for _ in 0..NEIGHBOR_ATTEMPTS {
             let before = (self.store.data_version()?, reader.data_version()?);
-            let answer = self.neighbors_once(q, graph, &reader)?;
+            let answer = self.neighbors_once(q, graph, reader.as_ref())?;
             if (self.store.data_version()?, reader.data_version()?) == before {
                 return Ok(answer);
             }
@@ -1194,7 +1194,7 @@ impl KnowledgeEngine {
         &self,
         q: &NeighborsQuery,
         graph: &dyn GraphRead,
-        reader: &wicked_estate_overlay::XedgeReader,
+        reader: &dyn wicked_estate_overlay::XedgeRead,
     ) -> anyhow::Result<Option<Neighbors>> {
         let mut pins = WalkPins::new();
         let start = match q.store.as_str() {
