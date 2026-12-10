@@ -161,3 +161,78 @@ fn a_postgres_store_url_is_never_printed() {
     );
     assert!(!events.contains(&host), "the store URL reached a bus event");
 }
+
+/// #405 on Postgres: a graph holding text written before secret redaction is refused by the CLI's
+/// read commands, as the MCP server refuses it, since a Postgres graph cannot withhold that text on
+/// read. The graph is made pending the way an older build left one: its redaction epoch is older
+/// than this build's.
+#[test]
+fn a_postgres_graph_pending_redaction_is_refused_by_read_commands() {
+    let Ok(bare) = std::env::var("TEST_POSTGRES_URL") else {
+        eprintln!("team_runtime_pg_cli: TEST_POSTGRES_URL not set — skipping");
+        return;
+    };
+    let sep = if bare.contains('?') { '&' } else { '?' };
+    let schema = format!("estate_team_cli_pending_{}", std::process::id());
+    let url = format!("{bare}{sep}schema={schema}");
+    let leak = format!(":{}@", password(&bare));
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    std::fs::write(
+        dir.join("fixture.ts"),
+        "export function caller() { return callee(); }\n\
+         export function callee() { return 1; }\n",
+    )
+    .unwrap();
+    let index = run(dir, &["index", ".", "--db", &url], &[]);
+    assert!(index.status.success(), "index failed");
+    let source = |dir: &Path| run(dir, &["source", "caller", "--db", &url], &[]);
+    let served = source(dir);
+    assert!(
+        served.status.success() && String::from_utf8_lossy(&served.stdout).contains("callee()"),
+        "fixture: a current graph serves its source"
+    );
+
+    let mut store = wicked_estate_store::PostgresStore::open(
+        &bare,
+        &wicked_estate_store::PgSchema::parse(&schema).unwrap(),
+    )
+    .expect("open the indexed schema");
+    store
+        .meta_set(wicked_estate_core::redact::REDACTION_EPOCH_KEY, "1")
+        .expect("age the redaction epoch");
+    drop(store);
+
+    for args in [
+        &["source", "caller", "--db", &url][..],
+        &["query", "caller", "--db", &url][..],
+        &["export", "--db", &url][..],
+    ] {
+        let out = run(dir, args, &[]);
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert!(
+            !out.status.success(),
+            "{:?} served a graph pending redaction",
+            args[0]
+        );
+        assert!(
+            stderr.contains("before secret redaction") && stderr.contains("refuses it"),
+            "{:?}: {}",
+            args[0],
+            stderr.replace(&leak, "<redacted>")
+        );
+        assert!(
+            !stdout.contains("callee()"),
+            "{:?}: text was printed",
+            args[0]
+        );
+        assert!(
+            !stdout.contains(&leak) && !stderr.contains(&leak),
+            "{:?}: the store password was printed",
+            args[0]
+        );
+    }
+}

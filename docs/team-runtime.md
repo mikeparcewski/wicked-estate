@@ -95,10 +95,9 @@ wicked-estate stats                                      # the shared store
 WICKED_ESTATE_DB="$PWD/.wicked-estate/graph.db" wicked-estate stats   # local, with a warning
 ```
 
-For the MCP server, a launch with no local pin selects the team store and
-refuses to start with a clear message, because the server cannot serve
-Postgres yet (see the matrix below). With `--db` or `WICKED_ESTATE_DB`, it
-warns and serves the local store.
+For the MCP server, a launch with no local pin serves the shared graph (see
+the matrix below). With `--db` or `WICKED_ESTATE_DB`, it warns and serves the
+local store.
 
 ## Bring-up: the shared Postgres
 
@@ -155,7 +154,8 @@ their store's schema only: `search_path` is that schema, then `pg_temp`, without
 |---|---|---|
 | `wicked-estate` CLI (index / query / blast-radius / …) | ✅ release binaries; a source build needs `--features postgres` | The `open_store`/`open_store_ext` factory has the PostgresStore arm (ADR-003). The release binaries are built with it (estate#703), and their smoke test opens a live Postgres over TLS. A source build without the feature keeps sqlx out; a resolved `postgres://` spec then errors with "requires the 'postgres' feature". |
 | Graph store layer (`GraphStore` contract) | ✅ | Full conformance suite passes against the team-resolved Postgres (`tests/team_runtime.rs`, run by the CI postgres job). Batches are one `READ COMMITTED` transaction — concurrent readers never see a torn batch (locked decision #8, PR #104). |
-| `wicked-estate-mcp` server | ❌ refuses to start; with `--db` or `WICKED_ESTATE_DB` it warns and serves the local store | With no local pin, a team store URL stops the server at startup: one that cannot be used (no `?schema=`, an uppercase scheme) is an error, and a usable one cannot be served yet. A local `--db` (the bundled plugin always passes one) or `WICKED_ESTATE_DB` outranks the team store: the server serves that local store and warns on stderr, in the `initialize` instructions and in the `tools/list` `_meta`. The MCP graph path is the SqlitePool, and the memory / knowledge / embedding stores open SQLite directly. **Follow-up: AsyncGraphStore-for-Postgres + PG homes for memory/knowledge.** |
+| `wicked-estate-mcp` server: code graph | ✅ release binaries; a source build needs `--features postgres` | A `postgres://…?schema=<name>` graph spec (from the team store `WICKED_STORE_URL`, `WICKED_ESTATE_DB` or `--db`) is served: every graph handle opens through the store factory, the response cache lives in the graph schema's `cache` table, and `ExportScope` reads one `REPEATABLE READ, READ ONLY` snapshot. `--readonly` opens with `PostgresStore::open_readonly`: no DDL, no schema, no write (the response cache included). A graph spec that does not open (no `?schema=`, a missing schema or a store not at this build's DDL under `--readonly`, a connect failure) is never served empty: every graph tool is refused with the reason, in the `initialize` instructions and the `tools/list` `_meta` too. A team store URL that cannot be used (no `?schema=`, an uppercase scheme) stops the server at startup, before any connection. A local `--db` (the bundled plugin always passes one) or `WICKED_ESTATE_DB` outranks the team store: the server serves that local store and warns on stderr, in the `initialize` instructions and in the `tools/list` `_meta`; so does a set `WICKED_STORE_URL` that does not name Postgres. Known limits on a Postgres graph: `SemanticSearch` is not served (the store keeps embeddings but reports no vector search, and the MCP has no Postgres vector path yet; `tools/list` `_meta` `wicked-estate/semantic` and the refused call say so), and symbol-name misses are not logged (no `search_misses` table on Postgres; `wicked-estate misses` reads a SQLite graph only). |
+| `wicked-estate-mcp` server: memory, knowledge, xedge | ❌ local SQLite | These stores still open SQLite files (`WICKED_MEMORY_DB`, `WICKED_KNOWLEDGE_DB`, `WICKED_XEDGE_DB`, default `~/.wicked/`) beside a team graph. **Follow-up: their Postgres homes (team mode waves 3 and 4).** |
 | wicked-vault | ❌ fails loud (CLI, pre-I/O) | Only store driver is `store_mode: 'in-repo'` (git-native — itself team-shareable through git). **Follow-up: a server-backed driver behind the `store_mode` seam.** |
 | wicked-ledger | ❌ fails loud (`createDomainStore`) | JSON + better-sqlite3, no shared-store driver. **Follow-up: a Postgres driver behind `createDomainStore()`.** |
 | wicked-bus | stays local | The product is single-host. A PostgresBus cross-host transport is a future idea, closed until a multi-host team runtime is planned (wicked-bus#68; the go/no-go spike was wicked-bus#58). |
@@ -172,7 +172,13 @@ TEST_POSTGRES_URL=postgres://<user>:<password>@localhost:5432/estate_test \
 ```
 
 This runs the PG conformance suite, the torn-read concurrency regression, and
-`team_runtime.rs` (store selection → factory → full conformance).
+`team_runtime.rs` (store selection → factory → full conformance). The MCP
+server's binary tests against a live Postgres (a database of their own):
+
+```bash
+TEST_POSTGRES_URL=postgres://<user>:<password>@localhost:5432/estate_mcp \
+  cargo test -p wicked-estate-mcp --features postgres --test postgres_mcp
+```
 
 ## Identity note
 

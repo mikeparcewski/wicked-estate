@@ -89,13 +89,12 @@ fn index_new_caller(path: &std::path::Path, commit: Option<&str>) {
 
 /// A store whose `race` runs once, right after the export's first read (its revision check).
 struct RaceAfterFirstRead<'a> {
-    inner: &'a SqliteStore,
+    inner: &'a dyn GraphStoreMutExt,
     race: RefCell<Option<Box<dyn FnOnce() + Send + 'a>>>,
 }
 
 // SAFETY: `GraphRead` asks for `Send` so a store can move to another thread; this wrapper of a
-// borrowed `SqliteStore` (not `Sync`) is built and dropped inside one call on one thread and never
-// moves.
+// borrowed store (not `Sync`) is built and dropped inside one call on one thread and never moves.
 unsafe impl Send for RaceAfterFirstRead<'_> {}
 
 impl RaceAfterFirstRead<'_> {

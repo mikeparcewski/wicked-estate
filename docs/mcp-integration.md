@@ -100,8 +100,8 @@ store set, every recipe on this page serves the local graph it names and warns (
 `initialize` instructions and in the `tools/list` `_meta`). `WICKED_ESTATE_DB` is a local pin too.
 To have the team store win, launch the server with no local graph, for example
 `claude mcp add wicked-estate -s project -- wicked-estate-mcp` with `WICKED_STORE_URL` set.
-The server cannot serve the shared Postgres store yet, so that launch then refuses to start with a
-clear message ([team-runtime.md](team-runtime.md)).
+That launch then serves the shared Postgres graph (its memory and knowledge stores stay local for
+now; [team-runtime.md](team-runtime.md)).
 
 **Or a project `.mcp.json`** (repo root):
 

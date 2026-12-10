@@ -215,8 +215,8 @@ wicked-estate watch ./my-project --db graph.db
   file, zero setup, perfect for a laptop or a CI job); point the `wicked-estate` CLI's `--db` at
   **Postgres** (`--db postgres://…`; the release binaries include the backend, a source build
   needs `--features postgres`) for a shared team graph with concurrent writers and
-  server-side traversal. The MCP server does not serve a Postgres store yet
-  ([docs/team-runtime.md](./docs/team-runtime.md)). No re-index, no query changes — storage is a backend, not a rewrite. The DB
+  server-side traversal. The MCP server serves a Postgres code graph too; its memory and
+  knowledge stores stay local for now ([docs/team-runtime.md](./docs/team-runtime.md)). No re-index, no query changes — storage is a backend, not a rewrite. The DB
   layer is swappable (the same seam SurrealDB will land behind).
 
 ## Architecture
