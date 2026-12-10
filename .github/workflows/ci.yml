@@ -352,12 +352,25 @@ jobs:
           cargo test -p wicked-estate --features postgres --test team_provision_pg_cli
       # C1: the knowledge engine's write/ingest/recall/relate/forget round trip on a live Postgres
       # through `KnowledgeEngine::with_backend`. A database of its own, for the same reason.
-      - name: cargo test wicked-estate-knowledge --features postgres --test knowledge_backend (live Postgres)
+      # C6: multi_writer_pg races knowledge writers (replace_source, citation replacement,
+      # approval rollback) on one Postgres store; each outcome must be a serial one.
+      - name: cargo test wicked-estate-knowledge --features postgres --test knowledge_backend --test multi_writer_pg (live Postgres)
         env:
           TEST_POSTGRES_URL: postgres://wicked:wicked@localhost:5432/estate_knowledge
         run: |
           docker exec ${{ job.services.postgres.id }} createdb -U wicked estate_knowledge
-          cargo test -p wicked-estate-knowledge --features postgres --test knowledge_backend
+          cargo test -p wicked-estate-knowledge --features postgres --test knowledge_backend --test multi_writer_pg
+      # C2: the memory engine's vector lane on a live Postgres (capture, vector recall from two
+      # engines, erase). B2: multi_writer_pg races memory writers (reinforce, approve, reject,
+      # erase, capture against erase) on one Postgres store: no lost update, one decision and
+      # one hand-off per proposal, no orphan vector. One database for both files (every test
+      # opens a schema of its own); --show-output prints whether the orphan-vector check ran.
+      - name: cargo test wicked-estate-memory --features postgres --test postgres_embeddings --test multi_writer_pg (live Postgres)
+        env:
+          TEST_POSTGRES_URL: postgres://wicked:wicked@localhost:5432/estate_memory
+        run: |
+          docker exec ${{ job.services.postgres.id }} createdb -U wicked estate_memory
+          cargo test -p wicked-estate-memory --features postgres --test postgres_embeddings --test multi_writer_pg -- --show-output
       # C5: the xedge conformance suite (plain + typed rows, byte order, refusals, data_version)
       # against `PgXedgeStore`, and memory's about-edges written to and erased from it.
       - name: cargo test xedge on live Postgres (overlay xedge_conformance, memory xedge_backend)

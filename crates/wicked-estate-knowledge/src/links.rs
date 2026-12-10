@@ -30,10 +30,12 @@
 //! transactions: a failed call commits no knowledge generation, but may leave hidden link rows,
 //! which the next generation of the source deletes.
 //!
-//! **One writer per source.** The sequence assumes one writer of a given source at a time (crew's
-//! projector is the only one). Two concurrent writers of the same tracker could interleave a
-//! pre-clean with the other's staged rows; if a second writer ever appears, serialize the whole
-//! sequence per source (an interprocess lock or one writer service).
+//! **Concurrent writers.** Steps 2-5 run under the knowledge store's writer lock, and step 6 runs
+//! under it again against the generation committed at that moment, so two writers of one source
+//! never interleave a pre-clean or a cleanup with the other's staged rows (C6). On Postgres that
+//! lock is an advisory lock shared by every host of the store. On SQLite it is held only from the
+//! flip's `BEGIN IMMEDIATE`, so steps 2-4 and 6 still assume one writer of a given source at a
+//! time per store file (crew's projector is the only one).
 
 use std::collections::{BTreeMap, BTreeSet};
 
