@@ -675,9 +675,11 @@ fn member_gone(store: &dyn GraphStoreMutExt, label: &str) -> bool {
 /// command stays one inert word (`link` refuses a missing graph, main.rs `require_existing_graph`).
 const DB_ECHO_CAP: usize = 200;
 
-/// The `--db` argument the diagnostics' commands carry.
+/// The `--db` argument the diagnostics' commands carry. A spec that can carry a credential (a team
+/// Postgres URL) is named by its display form (`postgres://…`, wicked-estate#725): the command is
+/// then not runnable as written, but no password reaches an answer.
 fn db_word(db: &str) -> String {
-    let word = shell_word(db);
+    let word = shell_word(&wicked_estate_store::display_spec(db));
     if word.len() <= DB_ECHO_CAP {
         word
     } else {
@@ -1073,6 +1075,21 @@ fn installed_artifact(
 #[cfg(test)]
 mod answer_tests {
     use super::*;
+
+    /// A team Postgres spec is named by its display form in a suggested command; a path is kept.
+    #[test]
+    fn a_diagnostic_command_never_carries_a_store_password() {
+        // ggignore: a made-up test credential.
+        let word = db_word("postgres://u:l1nk-s3cret@db.invalid/estate?schema=estate_graph");
+        assert!(
+            !word.contains("l1nk-s3cret") && !word.contains("db.invalid"),
+            "{word}"
+        );
+        assert_eq!(
+            db_word("/repo/.wicked-estate/graph.db"),
+            "/repo/.wicked-estate/graph.db"
+        );
+    }
 
     #[test]
     fn bounded_json_cuts_and_counts_stale_labels_once_coverage_is_gone_559() {

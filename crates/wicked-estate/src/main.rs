@@ -211,6 +211,24 @@ fn require_existing_graph(db: &str, cmd: &str) -> anyhow::Result<()> {
             }
         }
     }
+    // #405 on Postgres: its reads cannot withhold text written before secret redaction (SQLite's
+    // do, above), so a read command refuses such a graph, as the MCP server does. `redact-store`
+    // reports its own refusal. A store that does not open is left to the command's own open.
+    if matches!(
+        wicked_estate_store::StoreBackend::parse(db),
+        wicked_estate_store::StoreBackend::Postgres { .. }
+    ) && cmd != "redact-store"
+    {
+        if let Ok(s) = wicked_estate_store::open_store_ext(db) {
+            if s.redaction_pending() {
+                anyhow::bail!(
+                    "the Postgres graph at {db_shown} holds text written before secret redaction \
+                     (#405), and a Postgres graph cannot withhold it on read; {cmd} refuses it. \
+                     Re-index the repo into a new schema"
+                );
+            }
+        }
+    }
     Ok(())
 }
 

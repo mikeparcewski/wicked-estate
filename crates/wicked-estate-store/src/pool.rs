@@ -13,9 +13,6 @@ use crate::SqliteStore;
 
 struct SqliteManager {
     path: PathBuf,
-    /// Open each connection with [`SqliteStore::open_readonly`]: no WAL pragma, no schema DDL, no
-    /// byte written, so the pool serves a graph in a directory the process cannot write.
-    read_only: bool,
 }
 
 impl Manager for SqliteManager {
@@ -23,11 +20,7 @@ impl Manager for SqliteManager {
     type Error = wicked_estate_core::Error;
 
     async fn create(&self) -> std::result::Result<SqliteStore, wicked_estate_core::Error> {
-        if self.read_only {
-            SqliteStore::open_readonly(&self.path)
-        } else {
-            SqliteStore::open_file(&self.path)
-        }
+        SqliteStore::open_file(&self.path)
     }
 
     async fn recycle(
@@ -46,49 +39,14 @@ pub struct SqlitePool(Pool<SqliteManager>);
 
 /// Open a `SqlitePool` pointing at `path` with up to `max_size` concurrent connections.
 pub fn open_sqlite_pool(path: &str, max_size: usize) -> Result<SqlitePool> {
-    build_pool(path, max_size, false)
-}
-
-/// [`open_sqlite_pool`] for a reader: every connection is `SQLITE_OPEN_READONLY`
-/// ([`SqliteStore::open_readonly`]). A read-only MCP server (`--readonly`) serves through this, so
-/// a graph handed to it in a read-only directory answers instead of failing on the WAL pragma or
-/// schema DDL a writer open runs (wicked-crew#1497). Writes through such a pool fail; the response
-/// cache's `cache_put` is best-effort, so a read-only pool simply never caches.
-pub fn open_sqlite_pool_readonly(path: &str, max_size: usize) -> Result<SqlitePool> {
-    build_pool(path, max_size, true)
-}
-
-fn build_pool(path: &str, max_size: usize, read_only: bool) -> Result<SqlitePool> {
     let manager = SqliteManager {
         path: PathBuf::from(path),
-        read_only,
     };
     Pool::builder(manager)
         .max_size(max_size)
         .build()
         .map(SqlitePool)
         .map_err(|e| wicked_estate_core::Error::Invalid(e.to_string()))
-}
-
-impl SqlitePool {
-    /// Look up a cached response. Returns `None` if the key is absent or from an old graph version.
-    pub async fn cache_get(&self, key: &str) -> wicked_estate_core::Result<Option<String>> {
-        let key = key.to_string();
-        let obj = self.0.get().await.map_err(|e| {
-            wicked_estate_core::Error::Invalid(format!("pool checkout failed: {e}"))
-        })?;
-        tokio::task::block_in_place(move || obj.cache_get(&key))
-    }
-
-    /// Store a response for the current graph version.
-    pub async fn cache_put(&self, key: &str, value: &str) -> wicked_estate_core::Result<()> {
-        let key = key.to_string();
-        let value = value.to_string();
-        let mut obj = self.0.get().await.map_err(|e| {
-            wicked_estate_core::Error::Invalid(format!("pool checkout failed: {e}"))
-        })?;
-        tokio::task::block_in_place(move || obj.cache_put(&key, &value))
-    }
 }
 
 #[async_trait::async_trait]
