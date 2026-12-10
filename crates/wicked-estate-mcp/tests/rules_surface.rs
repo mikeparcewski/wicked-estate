@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use wicked_estate_core::{
     GraphWrite, Language, Location, Node, NodeKind, RetrievalTool, Span, Symbol,
 };
-use wicked_estate_knowledge::{KnowledgeApi, KnowledgeEngine};
+use wicked_estate_knowledge::KnowledgeApi;
 use wicked_estate_mcp::{
     DomainHandles, McpContext, handle_request_unified, handle_request_unified_ro,
 };
@@ -87,7 +87,7 @@ fn call_estate_only(store: &MemStore, id: u64, method: &str, params: Value) -> V
 fn full_tool_roster() -> Vec<String> {
     let store = MemStore::new();
     let mut memory = MemoryEngine::in_memory().unwrap();
-    let mut knowledge = KnowledgeEngine::in_memory().unwrap();
+    let mut knowledge = wicked_estate_knowledge::testing::engine().unwrap();
     let mut handles = DomainHandles {
         memory: &mut memory as &mut dyn MemoryApi<Error = anyhow::Error>,
         knowledge: &mut knowledge as &mut dyn KnowledgeApi,

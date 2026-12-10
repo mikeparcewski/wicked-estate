@@ -21,6 +21,8 @@ wicked-estate-store = { path = "../wicked-estate-store", version = "0.40.0" }
 wicked-estate-retrieve = { path = "../wicked-estate-retrieve", version = "0.40.0" }
 wicked-estate-memory-core = { path = "../wicked-estate-memory-core", version = "0.40.0" }
 wicked-estate-overlay = { path = "../wicked-estate-overlay", version = "0.40.0" }
+# The test backend switch (`testing`), for other crates' tests through `test-support`.
+tempfile = { version = "3", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
@@ -29,5 +31,8 @@ tempfile = "3"
 default = []
 # The Postgres store backend for `KnowledgeEngine::with_backend` (team mode).
 postgres = ["wicked-estate-store/postgres"]
+# `testing`: the knowledge suite's SQLite/Postgres backend switch (C8), for other crates' tests
+# (the MCP server's). Never enabled by a release build.
+test-support = ["dep:tempfile"]
 semantic = ["wicked-estate-retrieve/model2vec"]
 semantic-bge = ["wicked-estate-retrieve/fastembed"]

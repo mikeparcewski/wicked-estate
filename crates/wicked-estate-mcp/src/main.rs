@@ -199,6 +199,49 @@ fn readonly_graph(read_only: bool, spec: &str) -> ReadonlyGraph {
     }
 }
 
+/// The Postgres store a domain spec names: `None` when `spec` is not a `postgres://` spec (the
+/// caller opens its local store), else the store in the spec's `?schema=`, opened read-only
+/// (no DDL, no write, A5) for a `--readonly` server. The one spec-to-Postgres path for the
+/// domain stores; a build without the `postgres` feature refuses the spec, never opening it as a
+/// SQLite path.
+fn domain_store(
+    spec: &str,
+    read_only: bool,
+) -> Option<anyhow::Result<Box<dyn wicked_estate_store::DomainStore>>> {
+    let wicked_estate_store::StoreBackend::Postgres { url } =
+        wicked_estate_store::StoreBackend::parse(spec)
+    else {
+        return None;
+    };
+    Some(postgres_domain_store(&url, read_only))
+}
+
+#[cfg(feature = "postgres")]
+fn postgres_domain_store(
+    url: &str,
+    read_only: bool,
+) -> anyhow::Result<Box<dyn wicked_estate_store::DomainStore>> {
+    use wicked_estate_store::PostgresStore;
+    let (url, schema) = wicked_estate_store::split_pg_spec(url)?;
+    let store = if read_only {
+        PostgresStore::open_readonly(&url, &schema)?
+    } else {
+        PostgresStore::open(&url, &schema)?
+    };
+    Ok(Box::new(store))
+}
+
+#[cfg(not(feature = "postgres"))]
+fn postgres_domain_store(
+    _url: &str,
+    _read_only: bool,
+) -> anyhow::Result<Box<dyn wicked_estate_store::DomainStore>> {
+    anyhow::bail!(
+        "a postgres:// store needs a wicked-estate-mcp built with the `postgres` feature (the \
+         release binaries are)"
+    )
+}
+
 fn is_scheme_spec(spec: &str) -> bool {
     spec.split_once(':').is_some_and(|(head, _)| {
         head.len() > 1
@@ -518,15 +561,22 @@ async fn serve() -> Result<()> {
                 )
             })?
             .with_xedge_store(std::sync::Arc::clone(&xedge));
-        let know_engine = KnowledgeEngine::open(&knowledge_path)
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "knowledge store unavailable ({}): {}",
-                    wicked_estate_store::display_spec(&knowledge_path),
-                    wicked_estate_store::scrub_spec(&e.to_string(), &knowledge_path)
-                )
-            })?
-            .with_xedge_store(xedge);
+        // C7: a `postgres://…?schema=` knowledge spec opens on the team database. One that
+        // cannot open is reported (domains_unavailable), never replaced by a local store.
+        let know_engine = match domain_store(&knowledge_path, read_only) {
+            Some(store) => {
+                store.and_then(|store| Ok(KnowledgeEngine::with_backend(store, &knowledge_path)?))
+            }
+            None => Ok(KnowledgeEngine::open(&knowledge_path)?),
+        }
+        .map_err(|e: anyhow::Error| {
+            anyhow::anyhow!(
+                "knowledge store unavailable ({}): {}",
+                wicked_estate_store::display_spec(&knowledge_path),
+                wicked_estate_store::scrub_spec(&e.to_string(), &knowledge_path)
+            )
+        })?
+        .with_xedge_store(xedge);
         Ok((mem_engine, know_engine))
     })();
 

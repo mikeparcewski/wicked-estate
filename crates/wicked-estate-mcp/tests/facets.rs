@@ -68,7 +68,7 @@ fn engines() -> (MemStore, MemoryEngine, KnowledgeEngine) {
     let memory = MemoryEngine::in_memory()
         .unwrap()
         .with_xedge_store(Arc::clone(&xedge));
-    let knowledge = KnowledgeEngine::in_memory()
+    let knowledge = wicked_estate_knowledge::testing::engine()
         .unwrap()
         .with_xedge_store(Arc::clone(&xedge));
     (store, memory, knowledge)

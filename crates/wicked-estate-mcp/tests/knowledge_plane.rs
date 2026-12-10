@@ -31,7 +31,7 @@ fn rig() -> Rig {
         mem: MemoryEngine::in_memory()
             .unwrap()
             .with_xedge_store(Arc::clone(&xedge)),
-        know: KnowledgeEngine::in_memory()
+        know: wicked_estate_knowledge::testing::engine()
             .unwrap()
             .with_xedge_store(Arc::clone(&xedge)),
         xedge,

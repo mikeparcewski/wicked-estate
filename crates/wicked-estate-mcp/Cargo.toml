@@ -32,7 +32,7 @@ model2vec = ["wicked-estate/model2vec", "wicked-estate-retrieve/model2vec"]
 # The PostgresStore factory arm (ADR-003), as `wicked-estate/postgres` builds it into the CLI. The
 # release binaries enable it (estate#703, binaries.yml). The server still refuses a postgres://
 # graph spec at startup (main.rs, resolve_db_path) until its graph path can serve one.
-postgres = ["wicked-estate-store/postgres"]
+postgres = ["wicked-estate-store/postgres", "wicked-estate-knowledge/postgres"]
 
 [dependencies]
 wicked-estate-core.workspace = true
@@ -53,6 +53,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "io
 
 [dev-dependencies]
 wicked-estate-store = { workspace = true }
+# The knowledge tests' SQLite/Postgres backend switch (C8: `WICKED_TEST_KNOWLEDGE_BACKEND`).
+wicked-estate-knowledge = { path = "../wicked-estate-knowledge", version = "0.40.0", features = ["test-support"] }
 tempfile = "3"
 # Sets a seeded graph's journal mode in tests/readonly_graph_open.rs (same version and features
 # as wicked-estate-store's, so no second SQLite build).

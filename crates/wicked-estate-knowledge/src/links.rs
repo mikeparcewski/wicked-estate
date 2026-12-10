@@ -450,7 +450,7 @@ mod pm_tests {
     const R: &str = "repo:r";
 
     fn engine() -> KnowledgeEngine {
-        KnowledgeEngine::in_memory()
+        crate::testing::engine()
             .unwrap()
             .with_xedge_store(Arc::new(XedgeStore::in_memory().unwrap()))
     }

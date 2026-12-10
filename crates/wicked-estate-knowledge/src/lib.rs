@@ -18,6 +18,9 @@ pub mod links;
 pub mod plane;
 pub mod shape;
 pub mod source;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod testing;
 pub use engine::{ForgetReport, ForgetTarget, KClass, KHit, KNode, KRecalled, KnowledgeEngine};
 pub use links::{DocLink, LinkDir, LinkEnd, LinkedReplaceReport};
 pub use plane::Visible;
@@ -491,7 +494,7 @@ mod tests {
     use super::*;
 
     fn engine() -> KnowledgeEngine {
-        KnowledgeEngine::in_memory().unwrap()
+        crate::testing::engine().unwrap()
     }
 
     // The cross-store differentiator, agent-facing: write a knowledge doc, link it to a code symbol

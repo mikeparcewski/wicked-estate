@@ -67,7 +67,7 @@ fn seeded() -> (MemStore, MemoryEngine, KnowledgeEngine) {
     let mut memory = MemoryEngine::in_memory()
         .unwrap()
         .with_xedge_store(Arc::clone(&xedge));
-    let mut knowledge = KnowledgeEngine::in_memory()
+    let mut knowledge = wicked_estate_knowledge::testing::engine()
         .unwrap()
         .with_xedge_store(Arc::clone(&xedge));
     for (scope, content) in [

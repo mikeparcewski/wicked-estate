@@ -1049,7 +1049,7 @@ mod tests {
 
     #[test]
     fn forget_id_cascades_chunks_and_is_idempotent() {
-        let mut eng = KnowledgeEngine::in_memory().unwrap();
+        let mut eng = crate::testing::engine().unwrap();
         let (doc, chunks) = eng
             .ingest(
                 "old document",
@@ -1078,7 +1078,7 @@ mod tests {
 
     #[test]
     fn forget_exact_citation_source_and_scope_keep_other_kinds_and_siblings() {
-        let mut eng = KnowledgeEngine::in_memory().unwrap();
+        let mut eng = crate::testing::engine().unwrap();
         let citation = "repo:packages/crew/src/core/adapter.ts";
         let first = eng
             .write(&KNode::new(
@@ -1138,7 +1138,7 @@ mod tests {
 
     #[test]
     fn forget_preserves_live_source_structure_and_counts_skips() {
-        let mut eng = KnowledgeEngine::in_memory().unwrap();
+        let mut eng = crate::testing::engine().unwrap();
         let node = KNode::new(KClass::Section, "live catalog", "source:s1/doc:t", "s1", 1);
         let id = eng.write(&node).unwrap();
         let error = eng
@@ -1162,7 +1162,7 @@ mod tests {
         use wicked_estate_overlay::{Endpoint, TypedXEdge, XEdge};
 
         let xedge = std::sync::Arc::new(XedgeStore::in_memory().unwrap());
-        let mut eng = KnowledgeEngine::in_memory()
+        let mut eng = crate::testing::engine()
             .unwrap()
             .with_xedge_store(std::sync::Arc::clone(&xedge));
         let id = eng
@@ -1216,7 +1216,7 @@ mod tests {
 
     #[test]
     fn required_deps_filter_before_ranking_and_budget_and_include_scope_deps() {
-        let mut eng = KnowledgeEngine::in_memory()
+        let mut eng = crate::testing::engine()
             .unwrap()
             .with_embedder(Box::new(HashEmbedder::new(256)));
         let a = eng
@@ -1335,7 +1335,7 @@ mod tests {
     fn ingest_then_recall_round_trips() {
         // T-B-KMCP behavioral gate (M2's new-crate rule): ingest a doc, recall a chunk back — NOT a
         // test that re-states the tool count.
-        let mut e = KnowledgeEngine::in_memory().unwrap();
+        let mut e = crate::testing::engine().unwrap();
         let (_doc, chunks) = e
             .ingest(
                 "Billing design",
@@ -1394,7 +1394,7 @@ mod tests {
     /// The same lexical query matches chunks in BOTH scopes; only the prefix separates them.
     #[test]
     fn recall_scope_prefix_restricts_to_subtree() {
-        let mut e = KnowledgeEngine::in_memory().unwrap();
+        let mut e = crate::testing::engine().unwrap();
         e.ingest(
             "Architecture wiki: planes",
             &["The estate graph is the center of gravity for architecture guidance.".into()],
@@ -1466,7 +1466,7 @@ mod tests {
     /// arch-R5: scoped `count` (the knowledge.coverage path) uses the same subtree predicate.
     #[test]
     fn count_scope_prefix_restricts_to_subtree() {
-        let mut e = KnowledgeEngine::in_memory().unwrap();
+        let mut e = crate::testing::engine().unwrap();
         e.ingest(
             "Wiki doc",
             &["wiki chunk".into()],
@@ -1502,7 +1502,7 @@ mod tests {
     fn recall_surfaces_source_on_wire() {
         // S4 gate: KRecalled.source must be non-empty for a known-source document and must survive
         // the full recall pipeline. This is the falsifier for the drop-source regression.
-        let mut e = KnowledgeEngine::in_memory().unwrap();
+        let mut e = crate::testing::engine().unwrap();
         e.ingest(
             "Payment design",
             &["Stripe webhooks trigger charge events.".into()],
@@ -1533,7 +1533,7 @@ mod tests {
     // per-term OR lists alone rank the decoys (more unigram hits) first.
     #[test]
     fn identifier_query_ranks_adjacent_phrase_above_scattered_unigrams() {
-        let mut e = KnowledgeEngine::in_memory().unwrap();
+        let mut e = crate::testing::engine().unwrap();
         // Decoys: every unigram of the query, repeatedly, never adjacent.
         for i in 0..4 {
             e.write(&KNode::new(
@@ -1572,7 +1572,7 @@ mod tests {
     // the token budget (breadth over same-document depth; the parity-bench q28 failure mode).
     #[test]
     fn recall_returns_at_most_one_piece_per_document() {
-        let mut e = KnowledgeEngine::in_memory().unwrap();
+        let mut e = crate::testing::engine().unwrap();
         // Doc A: three pieces, all matching the query strongly.
         e.ingest(
             "gate policy",
@@ -1638,7 +1638,7 @@ mod tests {
         }
 
         let run = |semantic: bool| {
-            let mut e = KnowledgeEngine::in_memory()
+            let mut e = crate::testing::engine()
                 .unwrap()
                 .with_embedder(Box::new(ConstEmbedder { semantic }));
             e.write(&KNode::new(KClass::Chunk, "zebra quagga", "s", "z.md", 1))
@@ -1661,7 +1661,7 @@ mod tests {
     fn separate_store_means_own_fts() {
         // DEC-1 / B3: the knowledge store is a distinct SqliteStore — code/memory nodes never appear
         // here. all_nodes only ever returns k* nodes (no dilution is even possible).
-        let mut e = KnowledgeEngine::in_memory().unwrap();
+        let mut e = crate::testing::engine().unwrap();
         e.ingest("D", &["one chunk".into()], "s", "src", 1).unwrap();
         let all = e.all_nodes(None, None).unwrap();
         assert!(
@@ -1676,7 +1676,7 @@ mod tests {
     fn relate_persists_confidence_and_evidence_count() {
         // Brain consolidation: relate must land BOTH tuned signals on the knowledge relation —
         // confidence (already carried) AND evidence_count (the new first-class Edge field).
-        let mut e = KnowledgeEngine::in_memory().unwrap();
+        let mut e = crate::testing::engine().unwrap();
         let a = e
             .write(&KNode::new(KClass::Concept, "concept a", "", "", 1))
             .unwrap();
@@ -1707,7 +1707,7 @@ mod tests {
         // higher-confidence-wins collision rule (W3.4) must not eat that update — evidence
         // growth wins. A write with NO evidence growth and lower confidence is a stale/duplicate
         // signal and must still lose.
-        let mut e = KnowledgeEngine::in_memory().unwrap();
+        let mut e = crate::testing::engine().unwrap();
         let a = e
             .write(&KNode::new(KClass::Concept, "concept a", "", "", 1))
             .unwrap();
@@ -1772,7 +1772,7 @@ mod tests {
     /// ran after packing would return nothing; filtering before ranking returns the visible one.
     #[test]
     fn hidden_dep_is_removed_before_the_budget_is_packed() {
-        let mut e = KnowledgeEngine::in_memory().unwrap();
+        let mut e = crate::testing::engine().unwrap();
         // Same length (same token cost); the hidden one holds every query term twice.
         let strong = "open tickets per region open tickets per region";
         let weak = "open tickets per region and then some padding..";
@@ -1806,7 +1806,7 @@ mod tests {
     /// chunk on BM25, and the visible chunk is still recalled.
     #[test]
     fn hidden_items_cannot_crowd_the_candidate_list() {
-        let mut e = KnowledgeEngine::in_memory().unwrap();
+        let mut e = crate::testing::engine().unwrap();
         for i in 0..40 {
             write_dep(
                 &mut e,
@@ -1829,7 +1829,7 @@ mod tests {
     /// hidden even without stored deps, and every item carries scope, deps, untrusted and class.
     #[test]
     fn items_carry_scope_deps_untrusted_and_source_scopes_gate() {
-        let mut e = KnowledgeEngine::in_memory().unwrap();
+        let mut e = crate::testing::engine().unwrap();
         e.write(&KNode::new(
             KClass::Concept,
             "refund approvals need a manager",
@@ -1875,7 +1875,7 @@ mod tests {
     /// hydrated `KNode` every other read path uses.
     #[test]
     fn a_malformed_stored_dep_hides_the_node() {
-        let mut e = KnowledgeEngine::in_memory().unwrap();
+        let mut e = crate::testing::engine().unwrap();
         let kn = KNode::new(KClass::Chunk, "malformed dep chunk", "", "m.md", 1);
         let mut node = kn.to_node();
         node.metadata

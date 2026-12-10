@@ -347,14 +347,18 @@ jobs:
         run: |
           docker exec ${{ job.services.postgres.id }} createdb -U wicked estate_team_provision
           cargo test -p wicked-estate --features postgres --test team_provision_pg_cli
-      # C1: the knowledge engine's write/ingest/recall/relate/forget round trip on a live Postgres
-      # through `KnowledgeEngine::with_backend`. A database of its own, for the same reason.
-      - name: cargo test wicked-estate-knowledge --features postgres --test knowledge_backend (live Postgres)
+      # C1 + C8: the WHOLE knowledge suite on a live Postgres. WICKED_TEST_KNOWLEDGE_BACKEND=postgres
+      # puts every test engine (src/testing.rs) on a fresh schema of this database, so the same unit
+      # tests the gate runs on SQLite run here on Postgres; asked for Postgres, the harness panics
+      # rather than fall back to SQLite. knowledge_backend.rs adds the explicit round trip on both.
+      # A database of its own, for the same reason as above.
+      - name: cargo test wicked-estate-knowledge --features postgres (knowledge suite on live Postgres, C8)
         env:
           TEST_POSTGRES_URL: postgres://wicked:wicked@localhost:5432/estate_knowledge
+          WICKED_TEST_KNOWLEDGE_BACKEND: postgres
         run: |
           docker exec ${{ job.services.postgres.id }} createdb -U wicked estate_knowledge
-          cargo test -p wicked-estate-knowledge --features postgres --test knowledge_backend
+          cargo test -p wicked-estate-knowledge --features postgres
 
   # ── The MCP server's tests with the postgres feature, against a live Postgres. The release
   #    binaries build the server with it (estate#703), so its suite must pass with sqlx in the
@@ -388,6 +392,19 @@ jobs:
         env:
           TEST_POSTGRES_URL: postgres://wicked:wicked@localhost:5432/estate_mcp
         run: cargo test -p wicked-estate-mcp --features postgres
+      # C8: the MCP knowledge tests again, every knowledge engine on Postgres
+      # (WICKED_TEST_KNOWLEDGE_BACKEND, crates/wicked-estate-knowledge/src/testing.rs). The tests
+      # that read a SQLite fixture or a store's file bytes stay SQLite-only.
+      - name: cargo test wicked-estate-mcp knowledge tests with the knowledge store on Postgres (C8)
+        env:
+          TEST_POSTGRES_URL: postgres://wicked:wicked@localhost:5432/estate_mcp
+          WICKED_TEST_KNOWLEDGE_BACKEND: postgres
+        run: >
+          cargo test -p wicked-estate-mcp --features postgres
+          --test attribution --test facets --test knowledge_plane --test proposals
+          --test rules_surface --test scope_prefix --test memory_erase_by_id
+          --test memory_learn_scope --test memory_locks --test memory_retire
+          --test approval_sweep_startup
 
   # ── SurrealStore is behind `--features surrealdb`, so — exactly like Postgres above —
   #    NOTHING in the default `gate` compiles it. It rotted the same way, only worse,
