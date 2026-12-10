@@ -572,6 +572,12 @@ async fn serve() -> Result<()> {
     };
     let mut sync_store =
         sync_open.unwrap_or_else(|_| SqliteStore::in_memory().expect("in-memory fallback"));
+    // D-5: report the search the served graph runs. A refused graph serves nothing to search.
+    if graph_refused.is_none() {
+        if let Some(mode) = wicked_estate_store::GraphStoreMutExt::text_search_mode(&sync_store) {
+            status = status.with_search_mode(mode);
+        }
+    }
 
     // (#358) Name misses are logged to `search_misses` under this server's session id (one stdio
     // process = one MCP session). Best-effort: a failed write never touches the response, and a

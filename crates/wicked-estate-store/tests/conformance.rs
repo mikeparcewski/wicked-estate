@@ -44,6 +44,13 @@ fn sqlite_symbol_count_and_structural() {
     conformance::symbol_count_and_structural_suite(&mut store);
 }
 
+/// Ranked text search (X1): the order SQLite's BM25 shares with the Postgres store.
+#[test]
+fn sqlite_text_search() {
+    let mut store = wicked_estate_store::SqliteStore::in_memory().expect("in-memory sqlite");
+    conformance::text_search_suite(&mut store);
+}
+
 #[test]
 fn memstore_symbol_count_and_structural() {
     let mut store = MemStore::new();

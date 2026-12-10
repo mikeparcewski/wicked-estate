@@ -287,6 +287,9 @@ fn stats_json(
             "graph_version": meta("graph_version"),
         },
         "repos": repos,
+        // D-5: the text search the store runs: `fts5` (SQLite), `tsvector` or
+        // `tsvector+pg_trgm` (Postgres).
+        "search_mode": store.text_search_mode(),
         "staleness": {
             "commits_behind": report.worst,
             "checked": report.checked,
@@ -886,6 +889,29 @@ fn matches_ignore_pattern(file: &str, pattern: &str) -> bool {
         return file_l.starts_with(stripped_both);
     }
     file_l.contains(&pat_l)
+}
+
+/// `team provision` (D-5): install `extensions` at the Postgres store `db`, as its role. One row
+/// per extension: its name, schema, and whether it was already installed.
+#[cfg(feature = "postgres")]
+fn provision(db: &str, extensions: &[String]) -> Result<serde_json::Value> {
+    let names: Vec<&str> = extensions.iter().map(String::as_str).collect();
+    let done = wicked_estate_store::postgres::provision_extensions(db, &names).map_err(to_any)?;
+    Ok(done
+        .iter()
+        .map(|o| {
+            serde_json::json!({
+                "extension": o.extension,
+                "schema": o.schema,
+                "already_installed": o.already_installed,
+            })
+        })
+        .collect())
+}
+
+#[cfg(not(feature = "postgres"))]
+fn provision(_db: &str, _extensions: &[String]) -> Result<serde_json::Value> {
+    anyhow::bail!("team provision needs a wicked-estate built with the postgres feature")
 }
 
 fn main() -> Result<()> {
@@ -1914,6 +1940,10 @@ fn main() -> Result<()> {
                 "nodes={} edges={} files={} unresolved={} db={:.1}MB",
                 s.node_count, s.edge_count, s.file_count, s.unresolved_ref_count, db_mb
             );
+            // D-5: the text search this store runs (fts5, tsvector, tsvector+pg_trgm).
+            if let Some(mode) = store.text_search_mode() {
+                println!("search mode: {mode}");
+            }
             let skipped = wicked_estate::skipped_documents(store.as_ref());
             if let Some((path, reason)) = skipped.first() {
                 println!(
@@ -4402,6 +4432,43 @@ fn main() -> Result<()> {
                 }
             }
         }
+        "team" => {
+            // `team provision --extensions pg_trgm` (operator ruling D-5): an admin installs the
+            // extension in the team database; every estate process that opens the store after
+            // that detects it and reports `tsvector+pg_trgm` (`stats`), processes already
+            // running keep their mode. The baseline needs no extension.
+            let extensions = args.list("extensions").unwrap_or_default();
+            if !matches!(
+                wicked_estate_store::StoreBackend::parse(&db),
+                wicked_estate_store::StoreBackend::Postgres { .. }
+            ) {
+                anyhow::bail!(
+                    "team provision needs a postgres:// store (--db or the team WICKED_STORE_URL), not {db_shown}"
+                );
+            }
+            let done = provision(&db, extensions)?;
+            if args.switch("json") {
+                println!("{}", serde_json::json!({ "provisioned": done }));
+            } else {
+                for row in done.as_array().into_iter().flatten() {
+                    println!(
+                        "{} {} in schema {}",
+                        row["extension"].as_str().unwrap_or_default(),
+                        if row["already_installed"] == true {
+                            "was already installed"
+                        } else {
+                            "installed"
+                        },
+                        row["schema"].as_str().unwrap_or_default(),
+                    );
+                }
+                println!(
+                    "estate processes that open this store from now on run search mode \
+                     tsvector+pg_trgm (see `wicked-estate stats`); running ones keep their mode \
+                     until restarted"
+                );
+            }
+        }
         "plugins" => {
             // `wicked-estate plugins list` — show runtime language plugins loaded from the plugins
             // dir ($WICKED_ESTATE_PLUGINS or ~/.wicked-estate/plugins). See PLUGIN.md.
@@ -4694,6 +4761,9 @@ fn main() -> Result<()> {
             );
             println!(
                 "  wicked-estate plugins list                   # runtime language plugins (drop-in grammars; see PLUGIN.md)"
+            );
+            println!(
+                "  wicked-estate team provision --extensions pg_trgm [--db URL] [--json]  # admin: install pg_trgm in the team Postgres"
             );
         }
     }

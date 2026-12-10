@@ -100,6 +100,27 @@ fn postgres_store_satisfies_graph_store_contract() {
     wicked_estate_core::conformance::graph_store_suite(&mut store);
 }
 
+/// Ranked text search (X1) on a live Postgres: the SAME suite SQLite runs (tests/conformance.rs),
+/// so the generated `tsvector`, its identifier split and the `ts_rank_cd` order are pinned
+/// against the orders BM25 also produces.
+#[test]
+fn postgres_store_satisfies_text_search_contract() {
+    let url = match std::env::var("TEST_POSTGRES_URL") {
+        Ok(u) => u,
+        Err(_) => {
+            eprintln!("postgres_conformance: TEST_POSTGRES_URL not set — skipping");
+            return;
+        }
+    };
+    let _guard = PG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _lease = PgTestLease::acquire(&url);
+    drop_all_tables(&url);
+    let mut store = wicked_estate_store::PostgresStore::open(&url).expect("open postgres store");
+    wicked_estate_core::conformance::text_search_suite(&mut store);
+}
+
 /// Multi-file symbol contributions (M4 / Option A — wicked-estate#152) on a live Postgres — the
 /// SAME shared suite the Mem/Sqlite tests pin (tests/conformance.rs), so the PG `node_files`
 /// contribution table, definition-preferred derived primary, and remove_file survivor re-home

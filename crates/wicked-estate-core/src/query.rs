@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 /// A symbol search. Free-text ranking (BM25) is the store's job; this is the request shape.
 #[derive(Debug, Clone, Default)]
 pub struct SymbolQuery {
-    /// Free-text query (BM25 over name/signature/doc in stores that support it).
+    /// Free-text query: a ranked phrase match over name/signature/doc in stores that support it
+    /// (SQLite: FTS5 BM25; Postgres: `tsvector` with `ts_rank_cd`, not BM25).
     pub text: Option<String>,
     /// Exact simple-name match.
     pub exact_name: Option<String>,

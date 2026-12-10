@@ -76,7 +76,9 @@ pub trait Resolver: Send + Sync {
 /// the embedded default — see `docs/adr/ADR-003-storage-backends.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreCapabilities {
-    /// BM25 full-text search runs inside the store.
+    /// Ranked full-text search runs inside the store (SQLite: FTS5 BM25; Postgres: `tsvector`
+    /// ranked by `ts_rank_cd`, which is not BM25 — `conformance::text_search_suite` pins the
+    /// orders they share).
     pub full_text_search: bool,
     /// Vector / ANN search runs inside the store.
     pub vector_search: bool,

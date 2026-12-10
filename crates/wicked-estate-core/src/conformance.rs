@@ -535,6 +535,202 @@ pub fn symbol_query_name_prefix<S: GraphStore>(store: &mut S) {
     assert_eq!(names("NR", None), vec!["Nr\u{10FFFF}tail"]);
 }
 
+/// Ranked text search (`SymbolQuery::text`) for a store that reports
+/// `capabilities().full_text_search` (wicked-estate X1): the shared contract SQLite (FTS5, BM25)
+/// and Postgres (generated `tsvector`, `ts_rank_cd`) both meet. The rankers differ, so only
+/// orders both of them produce are pinned here: more matches before fewer, a short field before
+/// a long one at one match each, and `limit` / `kinds` cutting the ranked list rather than an
+/// unranked one. Symbol ids sort the OPPOSITE way to the expected rank, so a store that orders
+/// by symbol fails. Call on a fresh, empty store.
+pub fn text_search_suite<S: GraphStore>(store: &mut S) {
+    assert!(
+        store.capabilities().full_text_search,
+        "text_search_suite is for stores that report full_text_search"
+    );
+    let node = |id: &str, kind: NodeKind, name: &str, sig: Option<&str>, doc: Option<&str>| {
+        let mut n = Node::new(
+            crate::symbol::SymbolId(id.to_string()),
+            kind,
+            name,
+            Language::new("rust"),
+            Location::new("src/zebra_stripes.rs", Span::ZERO),
+        );
+        n.signature = sig.map(str::to_string);
+        n.doc = doc.map(str::to_string);
+        n
+    };
+    let filler = "alpha beta gamma delta epsilon zeta eta theta iota kappa ".repeat(6);
+    let long_doc = format!("{filler}tokenizer");
+    store.begin_batch().expect("begin_batch");
+    store
+        .upsert_nodes(&[
+            // Frequency: three matches (name, signature, doc) against one.
+            node(
+                "ts::a_once",
+                NodeKind::Function,
+                "helper_util",
+                None,
+                Some("calls dispatch internally"),
+            ),
+            node(
+                "ts::z_thrice",
+                NodeKind::Function,
+                "dispatch_request",
+                Some("fn dispatch_request(r: Req)"),
+                Some("dispatch one request"),
+            ),
+            // Length: one match each, a short doc against a long one.
+            node(
+                "ts::a_long",
+                NodeKind::Function,
+                "first_one",
+                None,
+                Some(&long_doc),
+            ),
+            node(
+                "ts::z_short",
+                NodeKind::Function,
+                "second_one",
+                None,
+                Some("tokenizer entry"),
+            ),
+            // Identifier splitting: unicode61 splits on `_` and `.`, so a file-like name is
+            // found by each of its parts and by itself.
+            node("ts::file", NodeKind::Module, "prompt_submit.py", None, None),
+            // Phrase adjacency and field boundaries.
+            node(
+                "ts::adjacent",
+                NodeKind::Function,
+                "reader",
+                None,
+                Some("parse config file"),
+            ),
+            node(
+                "ts::apart",
+                NodeKind::Function,
+                "writer",
+                None,
+                Some("parse the config"),
+            ),
+            node(
+                "ts::boundary",
+                NodeKind::Function,
+                "load",
+                Some("config(x: u8)"),
+                None,
+            ),
+            // `kinds` + `limit` on a ranked list: the best `ranker` match is a Class.
+            node(
+                "ts::a_rank_fn",
+                NodeKind::Function,
+                "solo",
+                None,
+                Some("ranker"),
+            ),
+            node(
+                "ts::z_rank_class",
+                NodeKind::Class,
+                "ranker",
+                Some("class ranker"),
+                Some("the ranker"),
+            ),
+            node(
+                "ts::b_rank_fn",
+                NodeKind::Function,
+                "ranker_impl",
+                Some("fn ranker_impl()"),
+                Some("ranker implementation for scores"),
+            ),
+            // LIKE metacharacters are not wildcards: `a_b` is not `axb`.
+            node("ts::axb", NodeKind::Function, "axb", None, None),
+        ])
+        .expect("text search nodes");
+    store.commit_batch().expect("commit_batch");
+
+    let ids = |text: &str, kinds: Vec<NodeKind>, limit: Option<usize>| -> Vec<String> {
+        store
+            .find_symbols(&SymbolQuery {
+                text: Some(text.to_string()),
+                kinds,
+                limit,
+                ..Default::default()
+            })
+            .expect("find_symbols text")
+            .into_iter()
+            .map(|n| n.symbol.0)
+            .collect()
+    };
+    let all = |text: &str| ids(text, Vec::new(), None);
+
+    assert_eq!(
+        all("dispatch"),
+        vec!["ts::z_thrice", "ts::a_once"],
+        "three matches rank above one"
+    );
+    assert_eq!(
+        all("tokenizer"),
+        vec!["ts::z_short", "ts::a_long"],
+        "at one match each, the short field ranks above the long one"
+    );
+    for q in [
+        "submit",
+        "PROMPT",
+        "py",
+        "prompt_submit.py",
+        "prompt submit",
+    ] {
+        assert_eq!(all(q), vec!["ts::file"], "identifier split: {q:?}");
+    }
+    assert!(
+        all("prompt_submit_py_extra").is_empty(),
+        "every token of the phrase must be present"
+    );
+    assert_eq!(
+        all("parse config"),
+        vec!["ts::adjacent"],
+        "a multi-word query is a phrase: adjacent tokens only"
+    );
+    assert!(
+        all("load config").is_empty(),
+        "a phrase never spans two fields (name `load`, signature `config(..)`)"
+    );
+    assert!(
+        all("zebra").is_empty() && all("stripes").is_empty(),
+        "the file path is not a searched field (no match on the stored JSON)"
+    );
+    assert!(
+        all("Function").is_empty() && all("rust").is_empty(),
+        "kind and language are not searched fields"
+    );
+    for q in ["%", "_", "a_b", "%dispatch%", "\\"] {
+        assert!(
+            !all(q).contains(&"ts::axb".to_string()) && !all(q).contains(&"ts::file".to_string()),
+            "{q:?} is not a wildcard"
+        );
+    }
+    let ranked = all("ranker");
+    assert_eq!(
+        ranked,
+        vec!["ts::z_rank_class", "ts::b_rank_fn", "ts::a_rank_fn"],
+        "ranker: three matches in short fields > three in longer fields > one"
+    );
+    assert_eq!(
+        ids("ranker", Vec::new(), Some(2)),
+        ranked[..2].to_vec(),
+        "limit keeps the top of the ranked list"
+    );
+    assert_eq!(
+        ids("ranker", vec![NodeKind::Function], Some(1)),
+        vec!["ts::b_rank_fn"],
+        "kinds filter before limit: the best Function, not the first by symbol"
+    );
+    assert_eq!(
+        ids("ranker", vec![NodeKind::Function], None),
+        vec!["ts::b_rank_fn", "ts::a_rank_fn"],
+        "kinds keep the ranked order"
+    );
+}
+
 /// Run the full contract against a fresh, empty store. Panics on the first violation.
 pub fn graph_store_suite<S: GraphStore>(store: &mut S) {
     // #460: every in-repo backend explicitly supports restoring all five semantic fields.
