@@ -315,6 +315,24 @@ async fn create_store_if_needed(
     Ok(())
 }
 
+/// The open's DDL failed. A missing grant (SQLSTATE 42501, insufficient privilege) names the
+/// grants a writable open needs; there is no fallback.
+fn ddl_error(schema: &crate::PgSchema, e: sqlx::Error) -> Error {
+    let denied = e
+        .as_database_error()
+        .and_then(|d| d.code())
+        .is_some_and(|c| c == "42501");
+    if !denied {
+        return st(e);
+    }
+    Error::Storage(format!(
+        "{e}: bringing up Postgres schema {schema} needs these grants: creating a missing schema \
+         needs CREATE on the database (or an admin creates the schema and makes the app role its \
+         owner); a DDL upgrade of an existing store needs the app role to own the schema and its \
+         tables"
+    ))
+}
+
 /// Create the store in `schema` on `conn`, whose session already points there: the schema, the tables, the initial `graph_version`, and on an empty store both
 /// redaction epochs (a store with no file, content or node row holds nothing written before the
 /// current policy; a store an older build wrote is left for the migration).
@@ -323,9 +341,19 @@ async fn create_store(
     schema: &crate::PgSchema,
 ) -> std::result::Result<(), sqlx::Error> {
     use wicked_estate_core::redact as r;
-    sqlx::query(&format!("CREATE SCHEMA IF NOT EXISTS {}", schema.quoted()))
-        .execute(&mut *conn)
-        .await?;
+    // `CREATE SCHEMA IF NOT EXISTS` checks CREATE on the database before it checks existence, so
+    // it is issued only for a missing schema: an app role that owns an existing schema needs no
+    // database CREATE to bring it up or upgrade it.
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)")
+            .bind(schema.name())
+            .fetch_one(&mut *conn)
+            .await?;
+    if !exists {
+        sqlx::query(&format!("CREATE SCHEMA IF NOT EXISTS {}", schema.quoted()))
+            .execute(&mut *conn)
+            .await?;
+    }
     // Run schema DDL statement by statement (see `split_ddl`).
     for stmt in split_ddl(SCHEMA) {
         sqlx::query(&stmt).execute(&mut *conn).await?;
@@ -735,17 +763,23 @@ impl PostgresStore {
         let pool = shared_pool(&checked_url(url)?)?;
         let search_path = store_search_path(schema);
         rt_block(async {
-            let mut conn = pool.acquire().await?;
-            session_setup(&mut conn, &search_path, false).await?;
+            let mut conn = pool.acquire().await.map_err(st)?;
+            session_setup(&mut conn, &search_path, false)
+                .await
+                .map_err(st)?;
             let version = schema_ddl_version();
-            if schema_current(&mut conn, schema, &version).await? {
+            if schema_current(&mut conn, schema, &version)
+                .await
+                .map_err(st)?
+            {
                 return Ok(());
             }
             let key = format!("wicked-estate:ddl:{}", schema.name());
             sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
                 .bind(&key)
                 .execute(&mut *conn)
-                .await?;
+                .await
+                .map_err(st)?;
             let created = create_store_if_needed(&mut conn, schema, &version).await;
             let unlocked = sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
                 .bind(&key)
@@ -755,11 +789,10 @@ impl PostgresStore {
                 // A connection that may still hold the lock never goes back to the pool.
                 conn.close_on_drop();
             }
-            created?;
-            unlocked?;
-            Ok::<_, sqlx::Error>(())
-        })
-        .map_err(st)?;
+            created.map_err(|e| ddl_error(schema, e))?;
+            unlocked.map_err(st)?;
+            Ok::<_, Error>(())
+        })?;
         let mut store = Self::with_pool(pool, search_path, false);
         store.history_enabled = store.meta_get("history_enabled")?.is_some_and(|v| v == "1");
         Ok(store)

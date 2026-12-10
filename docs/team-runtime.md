@@ -113,7 +113,19 @@ names the graph schema as above.
 
 A writable open creates its schema and tables on first use (`CREATE SCHEMA` /
 `CREATE TABLE IF NOT EXISTS` in `PostgresStore::open`, serialized across
-processes); there is no separate migration step. A read-only open
+processes); there is no separate migration step. An open of a store already at
+this build's DDL runs no DDL; after a DDL change, the next writable open runs it
+once.
+
+Grants for the app role (a missing grant fails the open and names it; there is
+no fallback):
+
+| Step | Needs |
+|---|---|
+| First create of a schema | `CREATE` on the database. Or an admin creates the schema and makes the app role its owner (`CREATE SCHEMA <name> AUTHORIZATION <app role>`). |
+| First create of the tables, and every later DDL upgrade | The app role owns the schema (and so the tables it creates). No database `CREATE`. |
+
+A read-only open
 (`PostgresStore::open_readonly`) runs no DDL and writes nothing: it refuses a
 schema that does not hold a store, and every transaction it starts is read-only.
 A process keeps one connection pool per team URL (at most 8 connections, idle

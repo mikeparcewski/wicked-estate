@@ -695,3 +695,82 @@ fn a_second_open_of_a_current_store_runs_no_ddl() {
     );
     admin.drop_schema(&s);
 }
+
+/// Grants. `CREATE SCHEMA IF NOT EXISTS` checks CREATE on the database before it checks whether
+/// the schema exists, so an app role that owns its store's schema but may not create schemas
+/// must never issue it. An admin creates the schema and makes the app role its owner; the app
+/// role then brings the store up and later upgrades its DDL with no database CREATE. A missing
+/// schema the role may not create fails loud and names the grants.
+#[test]
+fn a_schema_owner_without_database_create_brings_its_store_up() {
+    let Some(url) = url() else { return };
+    let _g = LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let admin = Admin::new(&url);
+    let role = format!("pgf1_app_{}", std::process::id());
+    // Made up per run; the role is dropped at the end.
+    let password = format!("pgf1-app-{}-not-a-secret", std::process::id()); // ggignore: made-up test value
+    let (s, missing) = (schema_name("owner"), schema_name("owner_missing"));
+    admin.drop_schema(&s);
+    admin.drop_schema(&missing);
+    admin.exec(&format!("CREATE ROLE {role} LOGIN PASSWORD '{password}'"));
+    assert_eq!(
+        admin.count(&format!(
+            "SELECT count(*) FROM (SELECT 1 WHERE has_database_privilege('{role}', \
+             current_database(), 'CREATE')) t"
+        )),
+        0,
+        "the app role has no CREATE on the database"
+    );
+    admin.exec(&format!("CREATE SCHEMA \"{s}\" AUTHORIZATION {role}"));
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let app = format!("{url}{sep}user={role}&password={password}");
+
+    // First bring-up, into the schema the admin made and gave to the app role.
+    let mut first = open_store_ext(&spec(&app, &s)).expect("the owner brings up its schema");
+    first
+        .upsert_nodes(&[node("kept")])
+        .expect("the owner writes");
+    drop(first);
+
+    // A DDL upgrade: the store records an older DDL version, so the open runs the DDL again.
+    admin.exec(&format!(
+        "UPDATE \"{s}\".meta SET v = 'older-ddl' WHERE k = 'schema_ddl_sha1'"
+    ));
+    let upgraded = open_store_ext(&spec(&app, &s)).expect("the owner upgrades its schema");
+    assert_eq!(
+        admin.count(&format!(
+            "SELECT count(*) FROM \"{s}\".meta WHERE k = 'schema_ddl_sha1' AND v <> 'older-ddl'"
+        )),
+        1,
+        "the upgrade records this build's DDL version"
+    );
+    assert!(
+        upgraded
+            .get_node(&SymbolId("pgf1:kept".into()))
+            .expect("read")
+            .is_some(),
+        "the upgrade keeps the store's rows"
+    );
+    drop(upgraded);
+
+    // A schema the role may not create: refused, and the error names the grants.
+    let err = match open_store_ext(&spec(&app, &missing)) {
+        Ok(_) => panic!("a role without database CREATE created a schema"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        err.contains("CREATE on the database") && err.contains("owner"),
+        "the error names the grants: {err}"
+    );
+    assert!(
+        !err.contains(&password),
+        "the error never carries the password"
+    );
+    assert!(!admin.schema_exists(&missing));
+
+    admin.drop_schema(&s);
+    admin.exec(&format!("DROP OWNED BY {role}"));
+    admin.exec(&format!("DROP ROLE {role}"));
+}
