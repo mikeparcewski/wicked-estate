@@ -287,6 +287,9 @@ jobs:
       # the store's, so each forward is compiled here (same rot class as above).
       - name: clippy memory and knowledge with the postgres feature
         run: cargo clippy -p wicked-estate-memory -p wicked-estate-knowledge --features wicked-estate-memory/postgres,wicked-estate-knowledge/postgres --all-targets -- -D warnings
+      # C5: the overlay's Postgres cross-edge store (`PgXedgeStore`) is its own `postgres` feature.
+      - name: clippy the overlay with the postgres feature
+        run: cargo clippy -p wicked-estate-overlay --features postgres --all-targets -- -D warnings
       # The MCP's forward (estate#703: the release binaries build it).
       - name: clippy the MCP server with the postgres feature (release build)
         run: cargo clippy -p wicked-estate-mcp --features postgres --all-targets -- -D warnings
@@ -363,6 +366,15 @@ jobs:
         run: |
           docker exec ${{ job.services.postgres.id }} createdb -U wicked estate_memory
           cargo test -p wicked-estate-memory --features postgres --test postgres_embeddings
+      # C5: the xedge conformance suite (plain + typed rows, byte order, refusals, data_version)
+      # against `PgXedgeStore`, and memory's about-edges written to and erased from it.
+      - name: cargo test xedge on live Postgres (overlay xedge_conformance, memory xedge_backend)
+        env:
+          TEST_POSTGRES_URL: postgres://wicked:wicked@localhost:5432/estate_xedge
+        run: |
+          docker exec ${{ job.services.postgres.id }} createdb -U wicked estate_xedge
+          cargo test -p wicked-estate-overlay --features postgres --test xedge_conformance
+          cargo test -p wicked-estate-memory --features postgres --test xedge_backend
 
   # ── The MCP server's tests with the postgres feature, against a live Postgres. The release
   #    binaries build the server with it (estate#703), so its suite must pass with sqlx in the

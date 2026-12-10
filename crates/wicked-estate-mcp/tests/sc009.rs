@@ -83,11 +83,11 @@ fn sc009_all_four_stores_open_and_all_reads_return_nonempty() {
 
     let mut memory = MemoryEngine::open(memory_path.to_str().unwrap())
         .expect("memory_v0121.db: MemoryEngine::open must succeed")
-        .with_xedge_store(Arc::clone(&xedge));
+        .with_xedge_store(xedge.clone());
 
     let mut knowledge = KnowledgeEngine::open(knowledge_path.to_str().unwrap())
         .expect("knowledge_v0121.db: KnowledgeEngine::open must succeed")
-        .with_xedge_store(Arc::clone(&xedge));
+        .with_xedge_store(xedge.clone());
 
     let ctx = McpContext::default();
 
