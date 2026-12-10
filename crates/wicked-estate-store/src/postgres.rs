@@ -2364,21 +2364,17 @@ impl GraphWrite for PostgresStore {
             )
             .map_err(st)?;
         }
-        // The removed nodes' embeddings, as SQLite's Step 3 drops them. Kept nodes (the Import
+        // The nodes and their embeddings, as SQLite's Step 3 drops them. Kept nodes (the Import
         // nodes re-homed just above, and the multi-file survivors re-homed in Step 1a) no longer
-        // match `file = $1`, so theirs stay.
+        // match `file = $1`, so their vectors stay. One statement: the vectors deleted are exactly
+        // those of the node rows deleted, even if another writer re-homes a node meanwhile.
         rt_block(
             sqlx::query(
-                "DELETE FROM embeddings WHERE symbol IN (SELECT symbol FROM nodes WHERE file = $1)",
+                "WITH removed AS (DELETE FROM nodes WHERE file = $1 RETURNING symbol) \
+                 DELETE FROM embeddings WHERE symbol IN (SELECT symbol FROM removed)",
             )
             .bind(file)
             .execute(h.as_conn()),
-        )
-        .map_err(st)?;
-        rt_block(
-            sqlx::query("DELETE FROM nodes WHERE file = $1")
-                .bind(file)
-                .execute(h.as_conn()),
         )
         .map_err(st)?;
 
@@ -2754,6 +2750,8 @@ impl GraphRead for PostgresStore {
     fn capabilities(&self) -> StoreCapabilities {
         StoreCapabilities {
             full_text_search: true,
+            // The graph/MCP vector path (`SemanticSearch`) has no Postgres vector store yet. The
+            // engines' `DomainStore` embeddings (C2) work regardless and never read this flag.
             vector_search: false,
             server_side_traversal: true,
             // begin/commit map to ONE real READ COMMITTED transaction (locked decision #8) —

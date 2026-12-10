@@ -185,6 +185,9 @@ mod postgres {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let t = tag();
         let mut store: Box<dyn DomainStore> = Box::new(open(&url).unwrap());
+        // The graph capability stays false: it gates the MCP's SemanticSearch, which has no
+        // Postgres vector store yet. The engines' vectors do not read it.
+        assert!(!store.capabilities().vector_search);
         store.upsert_nodes(&[node(&t)]).unwrap();
         // A dimension of the run's own: the schema is shared with other runs' vectors.
         let mut v = vec![0.0_f32; 11];

@@ -183,6 +183,7 @@ fn rollback_suite(s: &mut dyn DomainStore) {
 
 /// The rows the parity test writes: vectors with non-trivial cosines (so float rounding shows),
 /// two exact duplicates (a tie), and one of another dimension.
+#[cfg(feature = "postgres")]
 fn parity_rows() -> Vec<(SymbolId, Vec<f32>)> {
     let mut rows: Vec<(SymbolId, Vec<f32>)> = (0..40)
         .map(|i| {
@@ -204,6 +205,7 @@ fn parity_rows() -> Vec<(SymbolId, Vec<f32>)> {
     rows
 }
 
+#[cfg(feature = "postgres")]
 fn parity_answers(s: &mut dyn DomainStore) -> Vec<Vec<(SymbolId, f32)>> {
     for (id, v) in parity_rows() {
         s.set_embedding(&id, &v).unwrap();
@@ -277,27 +279,31 @@ mod postgres {
             PostgresStore::open(&self.url, &self.schema).unwrap()
         }
 
-        /// Run `sql` on a connection of the test's own (no store, no schema on its path).
-        fn admin(&self, sql: &str) {
-            let rt = tokio::runtime::Runtime::new().unwrap();
+        /// Run `sql` on a connection of the test's own (no store, no schema on its path), and
+        /// return its first column of its first row, if any, as text.
+        fn try_admin(&self, sql: &str) -> Result<Option<String>, sqlx::Error> {
+            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
             rt.block_on(async {
-                use sqlx::Connection;
-                let mut c = sqlx::PgConnection::connect(&self.url).await.unwrap();
-                sqlx::query(sql)
-                    .execute(&mut c)
-                    .await
-                    .unwrap_or_else(|e| panic!("{sql}: {e}"));
-                c.close().await.unwrap();
-            });
+                use sqlx::{Connection, Row};
+                let mut c = sqlx::PgConnection::connect(&self.url).await?;
+                let row = sqlx::query(sql).fetch_optional(&mut c).await?;
+                c.close().await?;
+                Ok(row.and_then(|r| r.try_get::<Option<String>, _>(0).ok().flatten()))
+            })
+        }
+
+        fn admin(&self, sql: &str) -> Option<String> {
+            self.try_admin(sql).unwrap_or_else(|e| panic!("{sql}: {e}"))
         }
     }
 
     impl Drop for Fresh {
         fn drop(&mut self) {
-            self.admin(&format!(
-                "DROP SCHEMA IF EXISTS {} CASCADE",
-                self.schema.quoted()
-            ));
+            // Never panic here: a test already unwinding would abort the binary.
+            let sql = format!("DROP SCHEMA IF EXISTS {} CASCADE", self.schema.quoted());
+            if let Err(e) = self.try_admin(&sql) {
+                eprintln!("embeddings: dropping schema {} failed: {e}", self.schema);
+            }
         }
     }
 
@@ -375,6 +381,33 @@ mod postgres {
         assert_eq!(pg_rows, rows(lite.all_embeddings().unwrap()));
     }
 
+    /// A corrupt row (its byte length disagrees with its `dim`, or `dim` is not positive) is
+    /// skipped by `nearest` and `all_embeddings`, which still return the good rows: SQLite's rule.
+    #[test]
+    fn postgres_corrupt_rows_are_skipped() {
+        let Some(url) = url() else { return };
+        let fresh = Fresh::new(&url, "corrupt");
+        let mut store = fresh.open();
+        store.set_embedding(&sym("good"), &unit(2, 0)).unwrap();
+        let q = fresh.schema.quoted();
+        fresh.admin(&format!(
+            "INSERT INTO {q}.embeddings(symbol, dim, vec) VALUES \
+             ('emb::short', 2, '\\x0000803f'::bytea), \
+             ('emb::negative', -1, '\\x0000803f'::bytea)"
+        ));
+        assert_eq!(
+            ids(&store.nearest(&unit(2, 0), 10).unwrap()),
+            vec![sym("good")]
+        );
+        let all: Vec<SymbolId> = store
+            .all_embeddings()
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(all, vec![sym("good")]);
+    }
+
     /// A vector written through one open is read by another (the team store is shared): a
     /// second process's recall sees the first one's capture.
     #[test]
@@ -420,6 +453,15 @@ mod postgres {
             Err(e) => e.to_string(),
         };
         assert!(err.contains("missing: embeddings"), "{err}");
+        let table = format!(
+            "SELECT to_regclass('{}.embeddings')::text",
+            fresh.schema.name()
+        );
+        assert_eq!(
+            fresh.admin(&table),
+            None,
+            "the read-only open created nothing"
+        );
 
         let mut store = fresh.open();
         DomainStore::set_embedding(&mut store, &sym("up"), &unit(2, 1)).unwrap();

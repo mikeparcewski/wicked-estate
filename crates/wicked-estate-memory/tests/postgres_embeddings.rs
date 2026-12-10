@@ -61,8 +61,20 @@ fn a_captured_memory_is_recalled_by_vector_on_postgres() {
     let reader = MemoryEngine::with_backend(open(), ext.to_str().unwrap()).unwrap();
     assert!(recall(&reader).iter().any(|r| r.id == mem.symbol()));
 
-    // Erasure takes the memory out of the vector lane.
-    drop(reader);
+    // Erasure takes the vector out of the store, not only the memory out of recall (recall
+    // filters out vectors whose node is gone, so it alone cannot see a leaked vector).
     assert_eq!(writer.erase("project:c2").unwrap(), 1);
     assert!(recall(&writer).is_empty());
+    assert!(
+        recall(&reader).is_empty(),
+        "the other engine sees the erase"
+    );
+    let left = PostgresStore::open_readonly(&url, &schema)
+        .unwrap()
+        .all_embeddings()
+        .unwrap();
+    assert!(
+        !left.iter().any(|(id, _)| id == &mem.symbol()),
+        "the erased memory's vector is gone from the store"
+    );
 }

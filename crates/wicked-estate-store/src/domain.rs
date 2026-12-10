@@ -56,7 +56,9 @@ impl DomainStore for SqliteStore {
 }
 
 /// Postgres backend. Embeddings live in the store's `embeddings` table and `nearest` is the same
-/// brute-force cosine scan SQLite runs (C2 phase 1, no extension).
+/// brute-force cosine scan SQLite runs (C2 phase 1, no extension). They work although the store's
+/// `capabilities().vector_search` is `false`: that flag is about the graph/MCP vector path
+/// (`SemanticSearch`), which has no Postgres vector store yet; the engines never read it.
 #[cfg(feature = "postgres")]
 impl DomainStore for crate::PostgresStore {
     fn set_embedding(&mut self, symbol: &SymbolId, vec: &[f32]) -> Result<()> {
