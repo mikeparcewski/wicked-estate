@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+## [0.40.0] — 2026-12-10
+
+Minor release containing #726 (Refs #725). It is a minor bump because `wicked_estate_store::resolve_store_spec` and `resolve_store_spec_from` now return `ResolvedStore { spec, warning }` instead of `String`, which breaks library callers. No consumer repo calls them (wicked-core pins the estate crates at 0.36.2 and does not use this function).
+
+### Fixed
+
+| Issue | Correction | Fix |
+|---|---|---|
+| [#725](https://github.com/mikeparcewski/wicked-estate/issues/725), W4-6 known limit | Under `WICKED_RUNTIME=team`, an explicit `--db` no longer makes the MCP server serve a local store silently. It still serves the store `--db` names, and it warns on stderr, in the `initialize` instructions and in the `tools/list` `_meta` (`wicked-estate/store`). The warning never prints a credential: it names the store as `display_spec` shows it (see the leak row below). | #726 |
+| #725 | The CLI and the MCP server now resolve the store by one rule. The CLI used to read the profile before `--db`, so `WICKED_RUNTIME=team` without `WICKED_STORE_URL` failed every CLI command, even one that named its store, while the MCP served the same store silently. Both now serve the explicit store and warn. An unrecognized `WICKED_RUNTIME` value with `--db` is served and reported in both. Without `--db` it is still an error. | #726 |
+| #725, pre-existing leak, W3 | A store URL's user and password no longer reach any output. Before, `index` printed the spec whole (`indexed . (postgres://user:password@host/db) → …`), so a team run put the store password on stdout, and SQLite's open errors repeated a misplaced URL. Every place the CLI and the MCP server print, log or return a store spec (stdout, stderr, errors, bus events, `initialize`, `tools/list`, tool errors) now goes through one rule (`display_spec`). Kept as given: a plain path, even with `@`, `=` or `?` in it (`/home/me@corp/graph.db`), and a `sqlite://` spec with no credential (`sqlite://project/graph.db`). Cut to its scheme: any other `scheme://` URL, with or without credentials (`postgres://user:password@host/db` → `postgres://…`, and `sqlite://user:password@host/d.db` → `sqlite://…`). Replaced by `<store spec not shown: it may carry credentials>`: a spec whose text before `://` is not a scheme name (`u:p@h://d`), or a spec without `://` that starts with a `scheme:` (`file:graph.db`) or carries a `user:password@` or a `password=` / `passwd=` / `pwd=` / `key=` / `secret=` / `token=` value (`host=h password=p`). When a library error names a spec that is not kept as given, each exact copy of the spec in it is shown the same way. If the error still holds a credential, or the text after the scheme, its detail is replaced by `<error detail not shown: …>`. A failed SQLite open keeps its error code. `--codegraph` now refuses any store spec that this rule does not keep as given. | #726 |
+| #725 | Docs and site: `docs/team-runtime.md`, `docs/mcp-integration.md`, `README.md` and the site's storage section now say what happens: with `--db` under team, the server warns and serves the local store. Team users reach the shared store by naming the local graph in `WICKED_ESTATE_DB` instead of `--db`. The project `.mcp.json` recipe uses `${CLAUDE_PROJECT_DIR:-.}` (Claude Code does not expand `${workspaceFolder}`). | #726 |
+
+### Known limits
+
+| Area | W | Behavior |
+|---|---|---|
+| MCP on Postgres, #725 | W4-6 | The MCP server still cannot serve a Postgres store, and memory and knowledge are still local SQLite. Under team, the bundled plugin (which passes `--db`) serves the local project graph and warns. Without `--db` the server refuses to start. |
+| Inline short-flag values, #726 | W5 | A usage error for an unknown single-dash flag with an inline value (`-x=<value>`) still echoes the whole argument, so a credential typed that way is printed. This happens in the RetrievalTool bridge (`tool_bridge.rs:511`) and in `supports` (`main.rs:5364`, `:5414`). The shared parser and `--flag=value` hide the value. |
+| Release binaries, #703 | W6 | Release binaries still refuse `postgres://`. Team mode needs a `--features postgres` source build of the CLI. |
+
 ## [0.39.2] — 2026-12-08
 
 Patch release containing #709, #715, #721 and #722. W is the recorded severity × reach × introduced score; **W UNVERIFIED** means no individual score was sourced.
