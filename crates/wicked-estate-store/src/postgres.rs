@@ -264,18 +264,34 @@ fn checked_url(url: &str) -> Result<String> {
     Ok(url.to_string())
 }
 
-/// The meta key recording the schema DDL a store was last brought up to: [`schema_ddl_version`].
+/// The meta key recording the DDL a schema was last brought up to: [`ddl_version`].
 const SCHEMA_DDL_KEY: &str = "schema_ddl_sha1";
 
-/// This build's schema DDL version: the SHA-1 of [`SCHEMA`]. Any change to the DDL changes it,
-/// so a store is brought up once after the change, with no version number to remember to bump.
-fn schema_ddl_version() -> String {
-    format!("{:x}", Sha1::digest(SCHEMA.as_bytes()))
+/// What a writable open brings up in its Postgres schema. Every store kind that lives in a schema
+/// (the graph store here, the cross-edge overlay in its crate) is brought up by [`bring_up`], so
+/// schema creation, the DDL version gate, the advisory lock and the grants error are one path.
+pub struct SchemaDdl {
+    /// `;`-separated statements, run with the session pointed at the schema (unqualified names).
+    /// They must create `meta(k TEXT PRIMARY KEY, v TEXT NOT NULL)`: the version lives there.
+    /// Its SHA-1 is the version, so a change runs once, with no number to bump. The whole DDL
+    /// runs again on every version change, and again after a failure part-way (it is not one
+    /// transaction), so every statement must be idempotent (`IF NOT EXISTS`).
+    pub ddl: &'static str,
+    /// Statements run after the DDL and before the version is recorded (initial `meta` rows).
+    /// Each element is one statement (not split on `;`). They run again with the DDL, so each
+    /// must be idempotent (`ON CONFLICT ... DO NOTHING`). They are not part of the version:
+    /// changing only the seed runs nothing on a schema already at the DDL's version.
+    pub seed: Vec<String>,
 }
 
-/// True when the store in `schema` is already at this build's DDL: its `meta` table exists (a
-/// catalog read) and records [`schema_ddl_version`]. Reads only, so it takes no table lock
-/// beyond ACCESS SHARE on `meta`. `conn`'s session points at the store already.
+/// The DDL version of `ddl`: its SHA-1.
+fn ddl_version(ddl: &str) -> String {
+    format!("{:x}", Sha1::digest(ddl.as_bytes()))
+}
+
+/// True when `schema` is already at `version`: its `meta` table exists (a catalog read) and
+/// records it. Reads only, so it takes no table lock beyond ACCESS SHARE on `meta`. `conn`'s
+/// session points at the schema already.
 async fn schema_current(
     conn: &mut sqlx::PgConnection,
     schema: &crate::PgSchema,
@@ -299,18 +315,35 @@ async fn schema_current(
     Ok(recorded.as_deref() == Some(version))
 }
 
-/// Bring the store in `schema` up to this build's DDL, unless it already is. Runs under the
-/// schema's DDL advisory lock, and re-checks the version inside it: another process may have
-/// finished the DDL while this one waited.
-async fn create_store_if_needed(
+/// Bring `schema` up to `spec`, unless it already is at `version`. Runs under the schema's DDL
+/// advisory lock, and re-checks the version inside it: another process may have finished the DDL
+/// while this one waited.
+async fn ddl_if_needed(
     conn: &mut sqlx::PgConnection,
     schema: &crate::PgSchema,
+    spec: &SchemaDdl,
     version: &str,
 ) -> std::result::Result<(), sqlx::Error> {
     if schema_current(&mut *conn, schema, version).await? {
         return Ok(());
     }
-    create_store(&mut *conn, schema).await?;
+    // `CREATE SCHEMA IF NOT EXISTS` checks CREATE on the database before it checks existence, so
+    // it is issued only for a missing schema: an app role that owns an existing schema needs no
+    // database CREATE to bring it up or upgrade it.
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)")
+            .bind(schema.name())
+            .fetch_one(&mut *conn)
+            .await?;
+    if !exists {
+        sqlx::query(&format!("CREATE SCHEMA IF NOT EXISTS {}", schema.quoted()))
+            .execute(&mut *conn)
+            .await?;
+    }
+    // Run the DDL statement by statement (see `split_ddl`), then the seed rows.
+    for stmt in split_ddl(spec.ddl).iter().chain(&spec.seed) {
+        sqlx::query(stmt).execute(&mut *conn).await?;
+    }
     // Recorded last: a DDL run that fails part way leaves the old version, so it runs again.
     sqlx::query(
         "INSERT INTO meta(k, v) VALUES($1, $2) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v",
@@ -340,50 +373,105 @@ fn ddl_error(schema: &crate::PgSchema, e: sqlx::Error) -> Error {
     ))
 }
 
-/// Create the store in `schema` on `conn`, whose session already points there: the schema, the tables, the initial `graph_version`, and on an empty store both
-/// redaction epochs (a store with no file, content or node row holds nothing written before the
-/// current policy; a store an older build wrote is left for the migration).
-async fn create_store(
-    conn: &mut sqlx::PgConnection,
-    schema: &crate::PgSchema,
-) -> std::result::Result<(), sqlx::Error> {
+/// The graph store's [`SchemaDdl`]: [`SCHEMA`], the initial `graph_version`, and on an empty
+/// store both redaction epochs (B4, as `SqliteStore` does: a store with no file, content or node
+/// row holds nothing written before the current policy; a store an older build wrote is left for
+/// the migration).
+fn store_ddl() -> SchemaDdl {
     use wicked_estate_core::redact as r;
-    // `CREATE SCHEMA IF NOT EXISTS` checks CREATE on the database before it checks existence, so
-    // it is issued only for a missing schema: an app role that owns an existing schema needs no
-    // database CREATE to bring it up or upgrade it.
-    let exists: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)")
-            .bind(schema.name())
-            .fetch_one(&mut *conn)
-            .await?;
-    if !exists {
-        sqlx::query(&format!("CREATE SCHEMA IF NOT EXISTS {}", schema.quoted()))
-            .execute(&mut *conn)
-            .await?;
-    }
-    // Run schema DDL statement by statement (see `split_ddl`).
-    for stmt in split_ddl(SCHEMA) {
-        sqlx::query(&stmt).execute(&mut *conn).await?;
-    }
-    sqlx::query("INSERT INTO meta(k, v) VALUES('graph_version', '0') ON CONFLICT DO NOTHING")
-        .execute(&mut *conn)
-        .await?;
+    let mut seed =
+        vec!["INSERT INTO meta(k, v) VALUES('graph_version', '0') ON CONFLICT DO NOTHING".into()];
     for (key, epoch) in [
         (r::REDACTION_EPOCH_KEY, r::REDACTION_EPOCH),
         (r::TEXT_REDACTION_EPOCH_KEY, r::TEXT_REDACTION_EPOCH),
     ] {
-        sqlx::query(
-            "INSERT INTO meta(k, v) SELECT $1, $2 \
+        // Both are crate constants (a plain key, an integer), so they are safe as literals.
+        seed.push(format!(
+            "INSERT INTO meta(k, v) SELECT '{key}', '{epoch}' \
              WHERE NOT EXISTS (SELECT 1 FROM files) AND NOT EXISTS (SELECT 1 FROM content) \
                AND NOT EXISTS (SELECT 1 FROM nodes) \
-             ON CONFLICT (k) DO NOTHING",
-        )
-        .bind(key)
-        .bind(epoch.to_string())
-        .execute(&mut *conn)
-        .await?;
+             ON CONFLICT (k) DO NOTHING"
+        ));
     }
-    Ok(())
+    SchemaDdl { ddl: SCHEMA, seed }
+}
+
+/// Bring `schema` on the team database at `url` up to `spec`, and return the process pool for
+/// `url`. A schema already at `spec`'s DDL version (recorded in its `meta`) costs two reads and
+/// no DDL, so a process start takes no lock that blocks the schema's readers or writers
+/// (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS` takes ACCESS EXCLUSIVE even when the column
+/// exists). Otherwise it creates the schema if it is absent, runs the DDL and the seed rows, and
+/// records the version, under a session advisory lock per schema, re-checked inside it:
+/// concurrent `CREATE ... IF NOT EXISTS` race on Postgres. The DDL is not one transaction:
+/// holding every table lock until the last statement would deadlock against a writer whose
+/// batch is open.
+pub fn bring_up(url: &str, schema: &crate::PgSchema, spec: &SchemaDdl) -> Result<sqlx::PgPool> {
+    let (pool, ()) = bring_up_with(
+        url,
+        schema,
+        spec,
+        async |_| Ok(()),
+        |_| Some(()),
+        async |_, ()| Ok(()),
+    )?;
+    Ok(pool)
+}
+
+/// [`bring_up`] with a store kind's own step under the same lock. `pre` reads what the step
+/// needs before the fast path; `fast` answers from it when the DDL is current (`None` takes the
+/// lock anyway); `in_lock` runs inside the lock after the DDL.
+fn bring_up_with<P, T>(
+    url: &str,
+    schema: &crate::PgSchema,
+    spec: &SchemaDdl,
+    pre: impl AsyncFnOnce(&mut sqlx::PgConnection) -> Result<P>,
+    fast: impl FnOnce(&P) -> Option<T>,
+    in_lock: impl AsyncFnOnce(&mut sqlx::PgConnection, P) -> Result<T>,
+) -> Result<(sqlx::PgPool, T)> {
+    let pool = shared_pool(&checked_url(url)?)?;
+    let search_path = store_search_path(schema);
+    let out = rt_block(async {
+        let mut conn = pool.acquire().await.map_err(st)?;
+        session_setup(&mut conn, &search_path, false)
+            .await
+            .map_err(st)?;
+        let version = ddl_version(spec.ddl);
+        let p = pre(&mut conn).await?;
+        // A role that may not read `meta` fails here, before the lock: the same grants error.
+        if schema_current(&mut conn, schema, &version)
+            .await
+            .map_err(|e| ddl_error(schema, e))?
+        {
+            if let Some(t) = fast(&p) {
+                return Ok(t);
+            }
+        }
+        let key = format!("wicked-estate:ddl:{}", schema.name());
+        sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
+            .bind(&key)
+            .execute(&mut *conn)
+            .await
+            .map_err(st)?;
+        let done = async {
+            ddl_if_needed(&mut conn, schema, spec, &version)
+                .await
+                .map_err(|e| ddl_error(schema, e))?;
+            in_lock(&mut conn, p).await
+        }
+        .await;
+        let unlocked = sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
+            .bind(&key)
+            .execute(&mut *conn)
+            .await;
+        if unlocked.is_err() {
+            // A connection that may still hold the lock never goes back to the pool.
+            conn.close_on_drop();
+        }
+        let t = done?;
+        unlocked.map_err(st)?;
+        Ok::<_, Error>(t)
+    })?;
+    Ok((pool, out))
 }
 
 /// The ASCII-only fold of `name` that `idx_nodes_name_folded` indexes, in byte order (#577).
@@ -609,7 +697,7 @@ async fn trgm_state(conn: &mut sqlx::PgConnection) -> std::result::Result<Trgm, 
 }
 
 /// Build `idx_nodes_name_trgm` (on `pg_trgm` installed in `schema`) unless it exists. Runs under
-/// the store's DDL advisory lock, as [`create_store_if_needed`] does, and re-checks inside it:
+/// the store's DDL advisory lock, as [`ddl_if_needed`] does, and re-checks inside it:
 /// two opens that both found it missing build it once. It is not in [`SCHEMA`] because it
 /// exists only where the extension does. `Err` is the message the open fails with.
 async fn create_trgm_index_if_needed(
@@ -737,12 +825,12 @@ pub fn provision_extensions(url: &str, extensions: &[&str]) -> Result<Vec<Provis
     })
 }
 
-/// Every DDL statement of a store, run in order by [`create_store`] (split by [`split_ddl`]).
+/// Every DDL statement of a store, run in order by [`bring_up`] (split by [`split_ddl`]).
 /// To add DDL, append an idempotent statement here (`IF NOT EXISTS` forms) and nowhere else:
-/// its SHA-1 is [`schema_ddl_version`], so the change makes each store's next writable open run
+/// its SHA-1 is its [`ddl_version`], so the change makes each store's next writable open run
 /// this list once, under the per-schema advisory lock with the version re-checked inside it.
 /// DDL anywhere else is not versioned: in `open` it would run on every open, and elsewhere in
-/// `create_store` only when this list happens to change.
+/// a seed statement only when this list happens to change.
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS files (
   path    TEXT PRIMARY KEY,
@@ -1134,72 +1222,37 @@ impl PostgresStore {
 
     /// Open (or create) the store in `schema` of the team database at `url` (writable).
     ///
-    /// A store already at this build's DDL ([`schema_ddl_version`] in `meta`) is opened with two
-    /// reads and no DDL, so a process start takes no lock that blocks the store's readers or
-    /// writers (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS` takes ACCESS EXCLUSIVE even when the
-    /// column exists). Otherwise the open creates the schema if it is absent, runs the schema DDL
-    /// (`CREATE TABLE IF NOT EXISTS ...`) in it, inserts the initial `graph_version=0` meta row if
-    /// absent, records both redaction epochs on an empty store (B4, as `SqliteStore` does), and
-    /// records the DDL version. That runs under a session advisory lock per schema, re-checked
-    /// inside it: concurrent `CREATE ... IF NOT EXISTS` race on Postgres. The DDL is not one
-    /// transaction: holding every table lock until the last statement would deadlock against a
-    /// writer whose batch is open. With `pg_trgm` installed and the store's fuzzy name index
-    /// missing, the same lock builds it ([`create_trgm_index_if_needed`]).
+    /// The schema is brought up to [`SCHEMA`] by [`bring_up`]'s path (no DDL when current; else
+    /// the schema if absent, the DDL, the initial `graph_version=0` row, both redaction epochs on
+    /// an empty store (B4, as `SqliteStore` does) and the DDL version, under the per-schema
+    /// advisory lock). With `pg_trgm` installed and the store's fuzzy name index missing, the same
+    /// lock builds it ([`create_trgm_index_if_needed`]).
     pub fn open(url: &str, schema: &crate::PgSchema) -> Result<Self> {
-        let pool = shared_pool(&checked_url(url)?)?;
-        let search_path = store_search_path(schema);
         let trgm_err = |e: String| Error::Storage(crate::scrub_spec(&e, url));
-        let search_mode = rt_block(async {
-            let mut conn = pool.acquire().await.map_err(st)?;
-            session_setup(&mut conn, &search_path, false)
-                .await
-                .map_err(st)?;
-            let version = schema_ddl_version();
-            // D-5: the text search mode is fixed here, for the life of this store.
-            let trgm = trgm_state(&mut conn).await.map_err(trgm_err)?;
-            let current = schema_current(&mut conn, schema, &version)
-                .await
-                .map_err(st)?;
-            match trgm {
-                Trgm::Absent if current => return Ok(SearchMode::Tsvector),
-                Trgm::Indexed(ext) if current => {
-                    return Ok(SearchMode::TsvectorTrgm { schema: ext });
+        // D-5: the text search mode is fixed here, for the life of this store.
+        let (pool, search_mode) = bring_up_with(
+            url,
+            schema,
+            &store_ddl(),
+            async |conn| trgm_state(conn).await.map_err(trgm_err),
+            |trgm| match trgm {
+                Trgm::Absent => Some(SearchMode::Tsvector),
+                Trgm::Indexed(ext) => Some(SearchMode::TsvectorTrgm {
+                    schema: ext.clone(),
+                }),
+                Trgm::Unindexed(_) => None,
+            },
+            async |conn, trgm| match trgm {
+                Trgm::Absent => Ok(SearchMode::Tsvector),
+                Trgm::Indexed(ext) | Trgm::Unindexed(ext) => {
+                    create_trgm_index_if_needed(conn, &ext)
+                        .await
+                        .map_err(trgm_err)?;
+                    Ok(SearchMode::TsvectorTrgm { schema: ext })
                 }
-                _ => {}
-            }
-            let key = format!("wicked-estate:ddl:{}", schema.name());
-            sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
-                .bind(&key)
-                .execute(&mut *conn)
-                .await
-                .map_err(st)?;
-            let created = async {
-                create_store_if_needed(&mut conn, schema, &version)
-                    .await
-                    .map_err(|e| ddl_error(schema, e))?;
-                match trgm {
-                    Trgm::Absent => Ok::<_, Error>(SearchMode::Tsvector),
-                    Trgm::Indexed(ext) | Trgm::Unindexed(ext) => {
-                        create_trgm_index_if_needed(&mut conn, &ext)
-                            .await
-                            .map_err(trgm_err)?;
-                        Ok(SearchMode::TsvectorTrgm { schema: ext })
-                    }
-                }
-            }
-            .await;
-            let unlocked = sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
-                .bind(&key)
-                .execute(&mut *conn)
-                .await;
-            if unlocked.is_err() {
-                // A connection that may still hold the lock never goes back to the pool.
-                conn.close_on_drop();
-            }
-            let mode = created?;
-            unlocked.map_err(st)?;
-            Ok::<_, Error>(mode)
-        })?;
+            },
+        )?;
+        let search_path = store_search_path(schema);
         let mut store = Self::with_pool(pool, search_path, false);
         store.history_enabled = store.meta_get("history_enabled")?.is_some_and(|v| v == "1");
         store.search_mode = search_mode;
@@ -1209,7 +1262,7 @@ impl PostgresStore {
     /// Open the existing store in `schema` read-only (A5): no DDL, no schema creation, no meta
     /// write, and every session and batch is a read-only transaction, so a write fails at the
     /// server. A schema that lacks any store table is refused; it is never created here. So is a
-    /// store not at this build's DDL ([`schema_ddl_version`] in `meta`, absent or different):
+    /// store not at this build's DDL ([`ddl_version`] of [`SCHEMA`] in `meta`, absent or different):
     /// this build's statements may read a column it lacks (X1's `search_tsv`), and a read-only
     /// open cannot add it. One writable open by this build brings the store up to date. The
     /// session flag is the app's own guard; a read-only database role is the deployment's.
@@ -1245,7 +1298,7 @@ impl PostgresStore {
                 missing.join(", ")
             )));
         }
-        let version = schema_ddl_version();
+        let version = ddl_version(SCHEMA);
         let recorded = store.meta_get(SCHEMA_DDL_KEY)?;
         if recorded.as_deref() != Some(version.as_str()) {
             let short = |v: &str| v.chars().take(12).collect::<String>();
