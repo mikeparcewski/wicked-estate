@@ -516,7 +516,9 @@ mod tests {
             k("postgres://h:6000/d?schema=s")
         );
         assert_eq!(k("postgres://h/d?%73chema=s"), k("postgres://h/d?schema=s"));
-        // Omitted parts take the driver's defaults.
+        // Omitted parts take the defaults `store_key` applies (host `PGHOST` or localhost, port
+        // `PGPORT` or 5432, database `PGDATABASE` or the user), not all of the driver's: no
+        // `PGHOSTADDR`, OS user name or Unix-socket default.
         if std::env::var_os("PGHOST").is_none() && std::env::var_os("PGDATABASE").is_none() {
             assert_eq!(
                 k("postgres://alice@/?schema=s"),
