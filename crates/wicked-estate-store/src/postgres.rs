@@ -1168,10 +1168,11 @@ impl PostgresStore {
 
     /// Open the existing store in `schema` read-only (A5): no DDL, no schema creation, no meta
     /// write, and every session and batch is a read-only transaction, so a write fails at the
-    /// server. A schema that lacks any store table is refused; it is never created here. Only
-    /// the tables' presence is checked, not the DDL version or the columns: a store an older
-    /// build wrote opens, and a column it lacks fails the query that reads it. A writable open
-    /// brings it up to date. The session flag is the app's own guard; a read-only database role is the deployment's.
+    /// server. A schema that lacks any store table is refused; it is never created here. So is a
+    /// store not at this build's DDL ([`schema_ddl_version`] in `meta`, absent or different):
+    /// this build's statements may read a column it lacks (X1's `search_tsv`), and a read-only
+    /// open cannot add it. One writable open by this build brings the store up to date. The
+    /// session flag is the app's own guard; a read-only database role is the deployment's.
     pub fn open_readonly(url: &str, schema: &crate::PgSchema) -> Result<Self> {
         let pool = shared_pool(&checked_url(url)?)?;
         let mut store = Self::with_pool(pool, store_search_path(schema), true);
@@ -1202,6 +1203,21 @@ impl PostgresStore {
                  open never creates one, a writable open does",
                 schema.name(),
                 missing.join(", ")
+            )));
+        }
+        let version = schema_ddl_version();
+        let recorded = store.meta_get(SCHEMA_DDL_KEY)?;
+        if recorded.as_deref() != Some(version.as_str()) {
+            let short = |v: &str| v.chars().take(12).collect::<String>();
+            return Err(Error::Invalid(format!(
+                "Postgres schema {} is not at this build's DDL (recorded: {}; this build: {}), and \
+                 a read-only open runs no DDL; one writable open by this build (for example \
+                 `wicked-estate stats` on this store) brings the store up to date",
+                schema.name(),
+                recorded
+                    .as_deref()
+                    .map_or_else(|| "none".to_string(), short),
+                short(&version)
             )));
         }
         store.history_enabled = store.meta_get("history_enabled")?.is_some_and(|v| v == "1");
