@@ -122,17 +122,21 @@ A `v*` tag also produces prebuilt binaries (wicked-estate#360). `publish.yml` ca
   `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (built inside `manylinux_2_28`, so
   the glibc floor is 2.28), and `x86_64-pc-windows-msvc` (static CRT, checked with
   `dumpbin /dependents`).
-- **Each leg** builds `wicked-estate` and `wicked-estate-mcp` with the default features
-  (`--release --locked`). It packages them with `scripts/package-binary.py` into
+- **Each leg** builds `wicked-estate` and `wicked-estate-mcp` with the default features plus
+  the Postgres backend (`--release --locked --features wicked-estate/postgres,wicked-estate-mcp/postgres`,
+  estate#703; `gate-os` builds the same). It packages them with `scripts/package-binary.py` into
   `wicked-estate-<version>-<target>.tar.gz` (`.zip` on Windows, with `LICENSE`, `NOTICE` and
   `README.md`), extracts that archive into a fresh directory, and runs
   `scripts/smoke-binary.py` against the extracted copy before uploading. The smoke test checks four things: `--version` is exact; `index` +
   `stats --json` on `scripts/smoke-fixture` (Rust, TypeScript, Python, and VBScript from a
   vendored C grammar) gives nodes and `calls` edges; `blast-radius` finds the known dependent;
   and `wicked-estate-mcp` answers `initialize` + `tools/list` with the tool count `AGENTS.md`
-  states. A leg that fails uploads nothing.
+  states. It also checks that `stats --db postgres://…` on a closed port fails to connect rather
+  than refusing the scheme (the Postgres backend is built in). A leg that fails uploads nothing.
 - **The Linux archives** are smoke-tested again inside clean `rockylinux:8`, `rockylinux:9` and
-  `debian:12` containers with no Rust toolchain (the `clean-linux` job).
+  `debian:12` containers with no Rust toolchain (the `clean-linux` job). There the smoke also
+  runs `index`, `stats`, the grammar reads and `blast-radius` against a throwaway `postgres:16`
+  with TLS on, through a `sslmode=require` URL, and fails if the URL's password reaches any output.
 - **`registry`** runs after `publish`. It uses `scripts/publish.sh --list` to get every
   publishable crate in dependency order, then polls crates.io's sparse index every 30 seconds
   for the tag's version with `yanked == false`. It fails after 15 minutes if any crate is

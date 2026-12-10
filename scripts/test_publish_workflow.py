@@ -378,5 +378,33 @@ printf '%s\n' "      sdk 26.5" "   ntools 1"
             self.assertNotEqual(result.returncode, 0, (want, cli))
 
 
+class ReleaseBuildFeatureTests(unittest.TestCase):
+    """estate#703: every release build of the two binaries carries the Postgres backend.
+
+    binaries.yml builds what ships; gate-os (ci.yml) builds the same binaries on every PR, so a
+    packaging break shows up before a tag. Both must ask for the same features.
+    """
+
+    WANT = "--features wicked-estate/postgres,wicked-estate-mcp/postgres"
+
+    def release_builds(self):
+        found = []
+        for wf in ("binaries.yml", "ci.yml"):
+            text = (ROOT / ".github/workflows" / wf).read_text()
+            for m in re.finditer(r"run: >\n((?:          .*\n)+)", text):
+                cmd = " ".join(m.group(1).split())
+                if cmd.startswith("cargo build --release"):
+                    found.append((wf, cmd))
+        return found
+
+    def test_both_workflows_build_release_binaries(self):
+        self.assertEqual(sorted({wf for wf, _ in self.release_builds()}), ["binaries.yml", "ci.yml"])
+
+    def test_every_release_build_enables_postgres_in_both_binaries(self):
+        for wf, cmd in self.release_builds():
+            self.assertIn(self.WANT, cmd, f"{wf}: {cmd}")
+            self.assertIn("--bin wicked-estate --bin wicked-estate-mcp", cmd, f"{wf}: {cmd}")
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -2,6 +2,7 @@
 """Install smoke test for a prebuilt wicked-estate archive (wicked-estate#360).
 
     smoke-binary.py <unpacked-archive-dir> <expected-version> [--exec-prefix "<cmd …>"]
+                    [--postgres-url <postgres://…>]
 
 One script for every OS (python3 is on every hosted runner; shell variants would drift).
 Against the binaries in <unpacked-archive-dir> it checks:
@@ -15,6 +16,10 @@ Against the binaries in <unpacked-archive-dir> it checks:
      count AGENTS.md states ("N tools across 3 domains") — the one constant this reads.
   5. neither binary carries the recorded-SQL codegraph hook (`--features codegraph-fixture`, test
      builds only, estate#595): its `CODEGRAPH-FIXTURE:` marker is not in the file.
+  6. `wicked-estate` is built with the Postgres backend (estate#703): `stats --db postgres://…`
+     against a port nothing listens on fails to CONNECT, instead of refusing the scheme.
+  7. with `--postgres-url`, steps 2 and 3 run again against that live server: `index`, `stats`
+     and `blast-radius` on `postgres://`, and no output carries the URL's password.
 
 `--exec-prefix` runs every binary through a wrapper — e.g.
 `docker run --rm -i -v <dir>:<dir> -w <dir> rockylinux:8` — so the same checks prove a clean
@@ -31,6 +36,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
@@ -41,6 +47,12 @@ EXE = ".exe" if os.name == "nt" else ""
 # The marker the recorded-SQL hook prints; a binary that holds it can take codegraph's facts from
 # injected SQL. Read in chunks with an overlap, so a marker across a chunk boundary is found.
 FIXTURE_MARKER = b"CODEGRAPH-FIXTURE:"
+# What a build without the `postgres` feature says for a postgres:// spec (wicked-estate-store
+# open_store / open_store_ext).
+NO_POSTGRES_FEATURE = "requires the 'postgres' feature"
+# Nothing listens on port 1: a build with the feature fails to connect. sqlx retries a refused
+# connect until its pool's acquire timeout (30 s at its defaults), then reports a pool timeout.
+POSTGRES_PROBE = "postgres://smoke@127.0.0.1:1/smoke"
 READ_CHUNK = 1 << 20
 
 
@@ -55,6 +67,17 @@ def with_recorded_hook(binaries: list[Path]) -> list[Path]:
                     break
                 tail = chunk[-(len(FIXTURE_MARKER) - 1):]
     return hooked
+
+
+def postgres_compiled_in(returncode: int, stderr: str) -> str | None:
+    """None when `stats --db POSTGRES_PROBE` shows the Postgres backend tried to connect, else why not."""
+    if returncode == 0:
+        return "stats on a port nothing listens on succeeded"
+    if NO_POSTGRES_FEATURE in stderr:
+        return "the binary is built without the postgres feature"
+    if "connect" not in stderr.lower():
+        return "the error is not a connection failure"
+    return None
 
 
 def fail(step: str, detail: str) -> None:
@@ -77,8 +100,14 @@ def main() -> None:
         i = args.index("--exec-prefix")
         prefix = shlex.split(args[i + 1])
         del args[i : i + 2]
+    pg_url = None
+    if "--postgres-url" in args:
+        i = args.index("--postgres-url")
+        pg_url = args[i + 1]
+        del args[i : i + 2]
     if len(args) != 2:
-        fail("usage", "smoke-binary.py <unpacked-archive-dir> <expected-version> [--exec-prefix CMD]")
+        fail("usage", "smoke-binary.py <unpacked-archive-dir> <expected-version> "
+                      "[--exec-prefix CMD] [--postgres-url URL]")
     bindir = Path(args[0]).resolve()
     version = args[1].strip().lstrip("v")
     estate = bindir / f"wicked-estate{EXE}"
@@ -130,36 +159,67 @@ def main() -> None:
         fail("version", f"exit {out.returncode}, stdout {out.stdout!r}, stderr {out.stderr[-500:]!r}")
     print(f"ok  version: {out.stdout.strip()}")
 
-    # 2. index + stats
-    out = run(estate, ["index", str(work / "repo"), "--db", str(db)])
-    if out.returncode != 0:
-        fail("index", out.stderr[-2000:])
-    out = run(estate, ["stats", "--json", "--db", str(db)])
-    if out.returncode != 0:
-        fail("stats", out.stderr[-2000:])
-    stats = json.loads(out.stdout)
-    # `edges_by_kind` keys are the stored (JSON) spelling of the kind: `"calls"` with its quotes.
-    calls = sum(v for k, v in (stats.get("edges_by_kind") or {}).items() if k.strip('"') == "calls")
-    langs = {k.strip('"') for k in (stats.get("nodes_by_kind") or {})}
-    if stats.get("nodes", 0) <= 0 or calls <= 0:
-        fail("stats", f"nodes={stats.get('nodes')} calls={calls}: {out.stdout[:2000]}")
-    print(f"ok  index: {stats['nodes']} nodes, {calls} calls edges, kinds {sorted(langs)}")
-    for ext in (".rs", ".ts", ".py", ".vbs"):
-        q = run(estate, ["source", "--file", f"src/sample{ext}", "--json", "--db", str(db)])
-        nodes = json.loads(q.stdout).get("nodes", []) if q.returncode == 0 else []
-        if not any(str(n.get("kind", "")).lower() != "file" for n in nodes):
-            fail("index", f"no symbols from src/sample{ext} (grammar not loaded?): {q.stdout[:500]} {q.stderr[-500:]}")
-    print("ok  grammars: rust, typescript, python, vbscript (vendored C) all extracted")
+    # The password as a leak would show it. A short one (CI's is a test word that also occurs in
+    # ordinary output) is matched in its URL form only, as tests/team_runtime_pg_cli.rs does.
+    password = (urlsplit(pg_url).password or "") if pg_url else ""
+    secret = password if len(password) >= 12 else (f":{password}@" if password else "")
 
-    # 3. blast radius of a known symbol
-    out = run(estate, ["blast-radius", "smoke_leaf", "--json", "--db", str(db)])
-    if out.returncode != 0:
-        fail("blast-radius", out.stderr[-2000:])
-    doc = json.loads(out.stdout)
-    names = {d.get("name") for d in doc.get("dependents", [])}
-    if "smoke_caller" not in names:
-        fail("blast-radius", f"smoke_caller is not a dependent of smoke_leaf: {out.stdout[:2000]}")
-    print("ok  blast-radius: smoke_leaf <- smoke_caller")
+    def shown(text: str) -> str:
+        return text.replace(secret, "<password>") if secret else text
+
+    def graph_checks(spec: str, label: str) -> None:
+        """Index the fixture into `spec`, then read it back: stats, every grammar, blast-radius."""
+        def checked(argv: list[str]) -> subprocess.CompletedProcess:
+            out = run(estate, argv)
+            # estate#725: a store URL's password never reaches any output.
+            if secret and (secret in out.stdout or secret in out.stderr):
+                fail(f"{label} {argv[0]}", "the store password reached the output")
+            return out
+
+        # 2. index + stats
+        out = checked(["index", str(work / "repo"), "--db", spec])
+        if out.returncode != 0:
+            fail(f"{label} index", shown(out.stderr[-2000:]))
+        out = checked(["stats", "--json", "--db", spec])
+        if out.returncode != 0:
+            fail(f"{label} stats", shown(out.stderr[-2000:]))
+        stats = json.loads(out.stdout)
+        # `edges_by_kind` keys are the stored (JSON) spelling of the kind: `"calls"` with its quotes.
+        calls = sum(v for k, v in (stats.get("edges_by_kind") or {}).items() if k.strip('"') == "calls")
+        langs = {k.strip('"') for k in (stats.get("nodes_by_kind") or {})}
+        if stats.get("nodes", 0) <= 0 or calls <= 0:
+            fail(f"{label} stats", f"nodes={stats.get('nodes')} calls={calls}: {out.stdout[:2000]}")
+        print(f"ok  {label} index: {stats['nodes']} nodes, {calls} calls edges, kinds {sorted(langs)}")
+        for ext in (".rs", ".ts", ".py", ".vbs"):
+            q = checked(["source", "--file", f"src/sample{ext}", "--json", "--db", spec])
+            nodes = json.loads(q.stdout).get("nodes", []) if q.returncode == 0 else []
+            if not any(str(n.get("kind", "")).lower() != "file" for n in nodes):
+                fail(f"{label} index", f"no symbols from src/sample{ext} (grammar not loaded?): "
+                                       f"{q.stdout[:500]} {shown(q.stderr[-500:])}")
+        print(f"ok  {label} grammars: rust, typescript, python, vbscript (vendored C) all extracted")
+
+        # 3. blast radius of a known symbol
+        out = checked(["blast-radius", "smoke_leaf", "--json", "--db", spec])
+        if out.returncode != 0:
+            fail(f"{label} blast-radius", shown(out.stderr[-2000:]))
+        doc = json.loads(out.stdout)
+        names = {d.get("name") for d in doc.get("dependents", [])}
+        if "smoke_caller" not in names:
+            fail(f"{label} blast-radius", f"smoke_caller is not a dependent of smoke_leaf: {out.stdout[:2000]}")
+        print(f"ok  {label} blast-radius: smoke_leaf <- smoke_caller")
+
+    graph_checks(str(db), "sqlite")
+
+    # 6. the Postgres backend is in the binary (estate#703)
+    out = run(estate, ["stats", "--db", POSTGRES_PROBE])
+    why = postgres_compiled_in(out.returncode, out.stderr)
+    if why:
+        fail("postgres", f"{why}: exit {out.returncode}, stderr {out.stderr[-1000:]!r}")
+    print("ok  postgres: built in (stats on a closed port fails to connect, not on the scheme)")
+
+    # 7. a live Postgres, when one is given
+    if pg_url:
+        graph_checks(pg_url, "postgres")
 
     # 4. MCP over stdio
     env["WICKED_ESTATE_DB"] = str(db)
