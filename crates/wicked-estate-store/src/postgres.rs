@@ -271,15 +271,18 @@ fn checked_url(url: &str) -> Result<String> {
     Ok(url.to_string())
 }
 
-/// The meta key recording the DDL a schema was last brought up to: [`ddl_version`].
-const SCHEMA_DDL_KEY: &str = "schema_ddl_sha1";
+/// The meta key recording the DDL a schema was last brought up to: [`ddl_version`]. A read-only
+/// open of another store kind (the cross-edge overlay) compares it with [`SchemaDdl::version`].
+pub const SCHEMA_DDL_KEY: &str = "schema_ddl_sha1";
 
 /// What a writable open brings up in its Postgres schema. Every store kind that lives in a schema
 /// (the graph store here, the cross-edge overlay in its crate) is brought up by [`bring_up`], so
 /// schema creation, the DDL version gate, the advisory lock and the grants error are one path.
 pub struct SchemaDdl {
     /// `;`-separated statements, run with the session pointed at the schema (unqualified names).
-    /// They must create `meta(k TEXT PRIMARY KEY, v TEXT NOT NULL)`: the version lives there.
+    /// They must create `meta(k TEXT PRIMARY KEY, v TEXT NOT NULL)`, with exactly these types
+    /// (no collation): the version lives there, and every kind reads it with one SQL text on the
+    /// shared pool, where a cached statement whose result type changes is refused.
     /// Its SHA-1 is the version, so a change runs once, with no number to bump. The whole DDL
     /// runs again on every version change, and again after a failure part-way (it is not one
     /// transaction), so every statement must be idempotent (`IF NOT EXISTS`).
@@ -289,6 +292,13 @@ pub struct SchemaDdl {
     /// must be idempotent (`ON CONFLICT ... DO NOTHING`). They are not part of the version:
     /// changing only the seed runs nothing on a schema already at the DDL's version.
     pub seed: Vec<String>,
+}
+
+impl SchemaDdl {
+    /// The version [`bring_up`] records for this DDL under [`SCHEMA_DDL_KEY`].
+    pub fn version(&self) -> String {
+        ddl_version(self.ddl)
+    }
 }
 
 /// The DDL version of `ddl`: its SHA-1.

@@ -590,6 +590,53 @@ mod postgres {
         assert!(!err.contains("meta,"), "only the missing table: {err}");
     }
 
+    /// The overlay and the graph store share one pool per URL, and both read their `meta` with
+    /// the same SQL text, each under its own `search_path`. Postgres re-plans a cached statement
+    /// when the `search_path` changes and refuses the plan when its result type changed (column
+    /// collation included), so the overlay's `meta` has the store's column types.
+    #[test]
+    fn postgres_overlay_and_graph_store_take_turns_on_one_connection() {
+        let Some(url) = url() else { return };
+        let (x, g) = (Scratch::new(&url), Scratch::new(&url));
+        // A URL of the test's own, so its pool is new and these opens, one after another, reuse
+        // one connection.
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let own = format!("{url}{sep}application_name={}", x.name);
+        for _ in 0..2 {
+            drop(PgXedgeStore::open(&own, &x.schema()).expect("the overlay opens"));
+            drop(
+                wicked_estate_store::PostgresStore::open(&own, &g.schema())
+                    .expect("the graph store opens after the overlay"),
+            );
+        }
+    }
+
+    /// A read-only open refuses an overlay an older build brought up (its recorded DDL version is
+    /// not this build's), naming the fix; one writable open by this build brings it up to date.
+    #[test]
+    fn postgres_readonly_open_refuses_an_older_ddl() {
+        let Some(url) = url() else { return };
+        let scratch = Scratch::new(&url);
+        drop(PgXedgeStore::open(&url, &scratch.schema()).unwrap());
+        exec(
+            &url,
+            &format!(
+                "UPDATE \"{}\".meta SET v = 'an-older-build' WHERE k = 'schema_ddl_sha1'",
+                scratch.name
+            ),
+        );
+        let err = PgXedgeStore::open_readonly(&url, &scratch.schema())
+            .err()
+            .expect("an older DDL is refused")
+            .to_string();
+        assert!(
+            err.contains("not at this build's DDL") && err.contains("writable open"),
+            "{err}"
+        );
+        drop(PgXedgeStore::open(&url, &scratch.schema()).unwrap());
+        PgXedgeStore::open_readonly(&url, &scratch.schema()).expect("brought up to date");
+    }
+
     /// A read-only open runs no DDL: it refuses a schema without the overlay tables, and reads
     /// what a writable open wrote.
     #[test]

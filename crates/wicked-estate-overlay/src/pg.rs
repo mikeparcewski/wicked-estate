@@ -3,8 +3,8 @@
 //! one team database, a schema per store). It passes the same conformance suite as `xedge.db`.
 //!
 //! How it matches SQLite:
-//! - Every text column is `COLLATE "C"`, so ordering and the owner-prefix range read compare
-//!   bytes, as SQLite's `BINARY` collation does.
+//! - Every text column of the edge tables is `COLLATE "C"`, so ordering and the owner-prefix
+//!   range read compare bytes, as SQLite's `BINARY` collation does.
 //! - Epochs are `BIGINT` and confidence is `DOUBLE PRECISION` (SQLite's `INTEGER` and `REAL`).
 //! - `data_version` is a `meta` row that every write that changes rows bumps in its own
 //!   transaction, so it becomes visible exactly when the write does. SQLite's
@@ -27,7 +27,7 @@ use crate::typed::{check_typed, prefix_upper};
 use crate::xedge::XEDGE_SCHEMA_VERSION;
 use crate::{Endpoint, TypedXEdge, XEdge};
 use wicked_estate_store::PgSchema;
-use wicked_estate_store::postgres::{SchemaDdl, bring_up, rt_block, shared_pool};
+use wicked_estate_store::postgres::{SCHEMA_DDL_KEY, SchemaDdl, bring_up, rt_block, shared_pool};
 
 fn pg_err(e: sqlx::Error) -> Error {
     Error::Invalid(format!("xedge (postgres): {e}"))
@@ -89,10 +89,14 @@ const ORDER_TYPED: &str = "ORDER BY rel, src_store, src_id, tgt_store, tgt_id, o
 
 /// The overlay's tables and indexes, brought up by the store crate's one gated-DDL path
 /// ([`bring_up`]): its SHA-1 is the version recorded in `meta`, so a change runs once.
+///
+/// `meta` has exactly the graph store's column types, without `COLLATE "C"`: both read it with
+/// the same SQL text on one shared pool, and Postgres refuses a cached statement whose result
+/// type (collation included) changes with the `search_path`.
 const OVERLAY_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
-    k TEXT COLLATE "C" PRIMARY KEY,
-    v TEXT COLLATE "C" NOT NULL
+    k TEXT PRIMARY KEY,
+    v TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS xedges (
     src_engine TEXT COLLATE "C" NOT NULL,
@@ -154,8 +158,8 @@ impl PgXedgeStore {
         })
     }
 
-    /// Open an existing overlay for reading only: no DDL, no `meta` write; a schema missing any
-    /// overlay table is an error.
+    /// Open an existing overlay for reading only: no DDL, no `meta` write. A schema missing any
+    /// overlay table, or not at this build's [`OVERLAY_DDL`] version, is an error.
     pub fn open_readonly(url: &str, schema: &PgSchema) -> Result<PgXedgeReader> {
         let inner = Inner {
             pool: shared_pool(url)?,
@@ -167,6 +171,29 @@ impl PgXedgeStore {
                 "xedge (postgres): schema {} has no {} table; open it writable once to create it",
                 schema.name(),
                 missing.join(", ")
+            )));
+        }
+        // A schema an older build brought up may lack what this build's reads need, and a
+        // read-only open cannot add it, so it is refused, as the graph store's read-only open is.
+        let version = overlay_ddl().version();
+        let sql = format!("SELECT v FROM {} WHERE k = $1", inner.t("meta"));
+        let recorded: Option<String> = rt_block(
+            sqlx::query_scalar(&sql)
+                .bind(SCHEMA_DDL_KEY)
+                .fetch_optional(&inner.pool),
+        )
+        .map_err(pg_err)?;
+        if recorded.as_deref() != Some(version.as_str()) {
+            let short = |v: &str| v.chars().take(12).collect::<String>();
+            return Err(Error::Invalid(format!(
+                "xedge (postgres): schema {} is not at this build's DDL (recorded: {}; this \
+                 build: {}), and a read-only open runs no DDL; one writable open by this build \
+                 brings it up to date",
+                schema.name(),
+                recorded
+                    .as_deref()
+                    .map_or_else(|| "none".to_string(), short),
+                short(&version)
             )));
         }
         Ok(PgXedgeReader {
