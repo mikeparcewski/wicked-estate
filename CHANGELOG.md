@@ -6,7 +6,13 @@
 
 | Area | Change | Fix |
 |---|---|---|
-| Store seam for memory and knowledge (Postgres team mode, C1) | The memory crate's `MemStore` trait moved to the store crate as `wicked_estate_store::DomainStore`, and gained `rollback_batch`, `meta_get` and `data_version`. This breaks library callers that named `wicked_estate_memory::MemStore`; no consumer repo does. `KnowledgeEngine` now holds a `Box<dyn DomainStore>` and has `KnowledgeEngine::with_backend(store, spec)`; `open` goes through it, so SQLite behaves as before. The knowledge crate has a `postgres` feature. On Postgres, `data_version` returns an error (no exact equivalent yet), so the knowledge `neighbors` walk refuses there instead of returning a mixed read. Nothing in the MCP server or CLI opens memory or knowledge on Postgres yet. | this PR |
+| Store seam for memory and knowledge (Postgres team mode, C1) | The memory crate's `MemStore` trait moved to the store crate as `wicked_estate_store::DomainStore`, and gained `rollback_batch`, `meta_get` and `data_version`. This breaks library callers that named `wicked_estate_memory::MemStore`. No checked production consumer names it (wicked-core 0.36.2 deps and imports, crew, garden). wicked-core calls `MemoryEngine::with_backend(Box::new(store), …)` without naming the trait. `KnowledgeEngine` now holds a `Box<dyn DomainStore>` and has `KnowledgeEngine::with_backend(store, spec)`; `open` goes through it, so SQLite behaves as before. The knowledge crate has a `postgres` feature. On Postgres, `data_version` returns an error (no exact equivalent yet), so the knowledge `neighbors` walk refuses there instead of returning a mixed read. Nothing in the MCP server or CLI opens memory or knowledge on Postgres yet. | this PR |
+
+### Known limits
+
+| Area | W | Behavior |
+|---|---|---|
+| `MemStore` removed (C1) | W4 | Out-of-tree code that imports `wicked_estate_memory::MemStore` no longer compiles. It must import `wicked_estate_store::DomainStore` instead, and implement `rollback_batch`, `meta_get` and `data_version` if it implements the trait. |
 
 ## [0.40.0] — 2026-12-10
 
