@@ -175,20 +175,31 @@ mod postgres {
         assert!(err.contains("data_version"), "names the capability: {err}");
     }
 
-    /// Capability-honest: PG reports `vector_search: false`, so nothing is stored and `nearest`
-    /// yields nothing (unchanged from the memory crate's impl this moved from).
+    /// C2: PG stores the vector and `nearest` answers from it (before C2 both were no-ops);
+    /// `remove_nodes` takes the vector with the node. The full suites are in `embeddings.rs`.
     #[test]
-    fn postgres_embeddings_are_capability_honest() {
+    fn postgres_embeddings_through_the_trait_object() {
         let Some(url) = url() else { return };
         let _g = LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let t = tag();
         let mut store: Box<dyn DomainStore> = Box::new(open(&url).unwrap());
-        assert!(!store.capabilities().vector_search);
         store.upsert_nodes(&[node(&t)]).unwrap();
-        store.set_embedding(&sym(&t), &[1.0, 0.0]).unwrap();
-        assert!(store.nearest(&[1.0, 0.0], 5).unwrap().is_empty());
+        // A dimension of the run's own: the schema is shared with other runs' vectors.
+        let mut v = vec![0.0_f32; 11];
+        v[3] = 1.0;
+        store.set_embedding(&sym(&t), &v).unwrap();
+        let hits = store.nearest(&v, usize::MAX).unwrap();
+        assert!(hits.contains(&(sym(&t), 1.0)), "{hits:?}");
         assert_eq!(store.remove_nodes(&[sym(&t)]).unwrap(), 1);
+        assert!(
+            !store
+                .nearest(&v, usize::MAX)
+                .unwrap()
+                .iter()
+                .any(|(id, _)| id == &sym(&t)),
+            "the removed node's vector is gone"
+        );
     }
 }

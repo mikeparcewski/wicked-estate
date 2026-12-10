@@ -49,14 +49,22 @@ fn nearest_suite(s: &mut dyn DomainStore) {
     let hits = s.nearest(&unit(4, 0), 3).unwrap();
     assert_eq!(ids(&hits), vec![sym("a"), sym("b"), sym("c")], "{hits:?}");
     assert_eq!(hits[0].1, 1.0);
-    assert_eq!((hits[1].1, hits[2].1), (0.0, 0.0), "orthogonal: ties by symbol");
+    assert_eq!(
+        (hits[1].1, hits[2].1),
+        (0.0, 0.0),
+        "orthogonal: ties by symbol"
+    );
     assert_eq!(s.nearest(&unit(4, 0), 1).unwrap().len(), 1, "k truncates");
 
     // Replace: `a` now points where `c` does; the tie with `c` breaks by symbol.
     s.set_embedding(&sym("a"), &unit(4, 2)).unwrap();
     let hits = s.nearest(&unit(4, 2), 2).unwrap();
     assert_eq!(ids(&hits), vec![sym("a"), sym("c")], "{hits:?}");
-    assert_eq!(s.nearest(&unit(4, 0), 1).unwrap()[0].1, 0.0, "the old vector is gone");
+    assert_eq!(
+        s.nearest(&unit(4, 0), 1).unwrap()[0].1,
+        0.0,
+        "the old vector is gone"
+    );
 
     // A vector of another dimension is skipped, and answers a query of its own dimension.
     s.set_embedding(&sym("d2"), &[1.0, 0.0]).unwrap();
@@ -64,7 +72,10 @@ fn nearest_suite(s: &mut dyn DomainStore) {
     assert!(!ids(&four).contains(&sym("d2")), "{four:?}");
     assert_eq!(four.len(), 3);
     assert_eq!(ids(&s.nearest(&[1.0, 0.0], 10).unwrap()), vec![sym("d2")]);
-    assert!(s.nearest(&[1.0, 0.0, 0.0], 10).unwrap().is_empty(), "no 3-d vectors");
+    assert!(
+        s.nearest(&[1.0, 0.0, 0.0], 10).unwrap().is_empty(),
+        "no 3-d vectors"
+    );
 
     assert!(s.nearest(&[], 10).unwrap().is_empty(), "empty query");
     assert!(s.nearest(&unit(4, 0), 0).unwrap().is_empty(), "k = 0");
@@ -138,7 +149,10 @@ fn remove_file_suite(s: &mut dyn DomainStore) {
     let kept = s.get_node(&sym("shared_spec")).unwrap().unwrap();
     assert_eq!(kept.location.file, "imp/a.rs", "the Import is re-homed");
     let twofile = s.get_node(&sym("twofile")).unwrap().unwrap();
-    assert_eq!(twofile.location.file, "imp/z.rs", "the survivor is re-homed");
+    assert_eq!(
+        twofile.location.file, "imp/z.rs",
+        "the survivor is re-homed"
+    );
     let mut left = ids(&s.nearest(&[1.0; 5], 10).unwrap());
     left.sort();
     assert_eq!(
@@ -157,7 +171,10 @@ fn rollback_suite(s: &mut dyn DomainStore) {
     s.set_embedding(&sym("flip"), &unit(2, 0)).unwrap();
     s.rollback_batch().unwrap();
     assert!(s.get_node(&sym("flip")).unwrap().is_none());
-    assert!(s.nearest(&unit(2, 0), 10).unwrap().is_empty(), "the vector rolled back too");
+    assert!(
+        s.nearest(&unit(2, 0), 10).unwrap().is_empty(),
+        "the vector rolled back too"
+    );
     s.begin_batch().unwrap();
     s.set_embedding(&sym("flip"), &unit(2, 1)).unwrap();
     s.commit_batch().unwrap();
@@ -172,7 +189,12 @@ fn parity_rows() -> Vec<(SymbolId, Vec<f32>)> {
             let x = i as f32;
             (
                 sym(&format!("p{i:02}")),
-                vec![(x * 0.37).sin(), (x * 1.3).cos(), 0.1 * x - 1.7, 1.0 / (x + 1.0)],
+                vec![
+                    (x * 0.37).sin(),
+                    (x * 1.3).cos(),
+                    0.1 * x - 1.7,
+                    1.0 / (x + 1.0),
+                ],
             )
         })
         .collect();
@@ -272,7 +294,10 @@ mod postgres {
 
     impl Drop for Fresh {
         fn drop(&mut self) {
-            self.admin(&format!("DROP SCHEMA IF EXISTS {} CASCADE", self.schema.quoted()));
+            self.admin(&format!(
+                "DROP SCHEMA IF EXISTS {} CASCADE",
+                self.schema.quoted()
+            ));
         }
     }
 
@@ -315,10 +340,39 @@ mod postgres {
         assert_eq!(lite[2].len(), 1, "only the 3-d row");
         let bits = |a: &[Vec<(SymbolId, f32)>]| -> Vec<Vec<(String, u32)>> {
             a.iter()
-                .map(|hits| hits.iter().map(|(id, s)| (id.0.clone(), s.to_bits())).collect())
+                .map(|hits| {
+                    hits.iter()
+                        .map(|(id, s)| (id.0.clone(), s.to_bits()))
+                        .collect()
+                })
                 .collect()
         };
         assert_eq!(bits(&pg), bits(&lite));
+    }
+
+    /// `all_embeddings` (the semantic-clustering input) returns the same rows, bit for bit, on
+    /// both backends, a replaced vector included.
+    #[test]
+    fn postgres_all_embeddings_matches_sqlite() {
+        let Some(url) = url() else { return };
+        let fresh = Fresh::new(&url, "all");
+        let mut pg = fresh.open();
+        let mut lite = SqliteStore::in_memory().unwrap();
+        for (id, v) in parity_rows() {
+            pg.set_embedding(&id, &v).unwrap();
+            lite.set_embedding(&id, &v).unwrap();
+        }
+        pg.set_embedding(&sym("p00"), &[9.0, 8.0]).unwrap();
+        lite.set_embedding(&sym("p00"), &[9.0, 8.0]).unwrap();
+        let rows = |mut v: Vec<(SymbolId, Vec<f32>)>| -> Vec<(String, Vec<u32>)> {
+            v.sort_by(|a, b| a.0.0.cmp(&b.0.0));
+            v.into_iter()
+                .map(|(id, v)| (id.0, v.iter().map(|f| f.to_bits()).collect()))
+                .collect()
+        };
+        let pg_rows = rows(pg.all_embeddings().unwrap());
+        assert_eq!(pg_rows.len(), 43);
+        assert_eq!(pg_rows, rows(lite.all_embeddings().unwrap()));
     }
 
     /// A vector written through one open is read by another (the team store is shared): a
