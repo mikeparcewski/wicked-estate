@@ -43,11 +43,12 @@ import type { CSSProperties, ReactNode, KeyboardEvent as ReactKeyboardEvent } fr
      (wicked-estate-mcp): the [[bin]] entries in crates/wicked-estate/Cargo.toml
      and crates/wicked-estate-mcp/Cargo.toml, shipped by
      .github/workflows/binaries.yml. Never "one binary".
-   - Storage: the MCP server, memory and knowledge use local SQLite; a shared
-     PostgreSQL code graph is an optional CLI build (--features postgres), and
-     the MCP server refuses the team store (WICKED_STORE_URL), except that a
-     local --db or WICKED_ESTATE_DB outranks it: the server then warns and serves
-     the local store (docs/team-runtime.md). Estate reads no WICKED_RUNTIME.
+   - Storage: memory and knowledge use local SQLite; a shared PostgreSQL code
+     graph (the team store, WICKED_STORE_URL) is served by the CLI and the MCP
+     server on a postgres build (the release binaries, or --features postgres).
+     A local --db or WICKED_ESTATE_DB outranks the team store: the binary then
+     warns and serves the local store (docs/team-runtime.md). Estate reads no
+     WICKED_RUNTIME.
    - The playground is scripted: it shows the shape of real answers, it never
      runs a query. Every datum below (BLAST, WHY, STACK, the order.paid edges,
      TIERS, TOOLSETS) is that scripted data; the scenes only re-show it.
@@ -1125,14 +1126,14 @@ function Storage() {
     ['Store', 'a local graph.db (one repo, or several with --repo)', 'a Postgres you host'],
     ['Writers', 'one writer, no daemon', 'the whole team, concurrently'],
     ['Setup', 'nothing to run', 'WICKED_STORE_URL=postgres://…?schema=…, on a --features postgres build'],
-    ['MCP server', 'serves it', 'not yet: it refuses the team store; with --db or WICKED_ESTATE_DB it warns and serves the local store'],
+    ['MCP server', 'serves it', 'serves the team graph; with --db or WICKED_ESTATE_DB it warns and serves the local store'],
     ['Memory and knowledge', 'local SQLite', 'still local SQLite; not shared yet'],
   ]
   const mode = shared ? 'team' : 'solo'
   return (
     <Section id="storage">
       <Head n="04" label="Where it lives" title="Local by default." wide
-        sub={<>The CLI and the MCP server keep the graph, memory and knowledge in local SQLite, with no database server to run. <span className="sub-fine">A shared PostgreSQL code graph for a team is an optional CLI build; the MCP server, memory and knowledge do not use it yet. Given --db in team mode, the MCP server warns and serves the local store.</span></>} />
+        sub={<>The CLI and the MCP server keep the graph, memory and knowledge in local SQLite, with no database server to run. <span className="sub-fine">A shared PostgreSQL code graph for a team is optional; the CLI and the MCP server both serve it, while memory and knowledge stay local for now. Given --db in team mode, either one warns and serves the local store.</span></>} />
       <div className="seg-row" role="group" aria-label="Storage">
         <button type="button" className="seg" aria-pressed={!shared} data-on={!shared} onClick={() => setShared(false)}>SQLite · solo</button>
         <button type="button" className="seg" aria-pressed={shared} data-on={shared} onClick={() => setShared(true)}>PostgreSQL · team</button>
@@ -1141,13 +1142,13 @@ function Storage() {
       <div className="sd-grid">
         <div className="rock-panel sd" data-mode={mode} role="img"
           aria-label={shared
-            ? 'Team: the code graph moves to a shared PostgreSQL on a CLI build with --features postgres; memory, knowledge and the MCP server stay local, and the MCP server refuses team mode'
+            ? 'Team: the code graph moves to a shared PostgreSQL that the CLI and the MCP server both serve; memory and knowledge stay local'
             : 'Solo: one machine holds graph.db, memory and knowledge in SQLite, with the CLI and the MCP server attached'}>
           <div className="sd-box sd-box--local">
             <p className="sd-label">Your machine</p>
             <div className="sd-procs">
               <span className="sd-proc"><code>wicked-estate</code><small>CLI</small></span>
-              <span className="sd-proc sd-proc--mcp"><code>wicked-estate-mcp</code><small>MCP server</small><em className="sd-refuse">refuses team mode</em></span>
+              <span className="sd-proc sd-proc--mcp"><code>wicked-estate-mcp</code><small>MCP server</small><em className="sd-team">serves the team graph</em></span>
             </div>
             <div className="sd-dbs">
               <span className="cyl cyl--graph sd-local-graph"><i />graph.db</span>
@@ -1165,7 +1166,7 @@ function Storage() {
               <span className="cyl cyl--graph sd-shared-graph"><i />code graph</span>
               <span className="sd-empty"><span className="stk"><span data-off={shared ? 'true' : undefined}>not used solo</span><span data-off={!shared ? 'true' : undefined}>the whole team, concurrently</span></span></span>
             </div>
-            <p className="sd-foot">CLI build, <code>--features postgres</code></p>
+            <p className="sd-foot">built with <code>--features postgres</code></p>
           </div>
         </div>
         {/* a phone gives the details a frame of their own, with the same switch at hand */}

@@ -174,7 +174,7 @@ test('the page never scrolls sideways', async ({ page }) => {
 
 test('the sub-line and benefits say a local CLI and MCP server, never one binary', async ({ page }) => {
   await page.goto('/');
-  // Two executables ship (wicked-estate, wicked-estate-mcp); team Postgres is an optional CLI build.
+  // Two executables ship (wicked-estate, wicked-estate-mcp); a team Postgres code graph is optional.
   await expect(page.locator('.hero-head p')).toContainText('a local CLI and MCP server');
   // This page's own sections only: the shared family map (#foundation) takes its blurbs from the
   // pinned wicked-web, which carries the same fix in its own PR and arrives with a re-pin.
