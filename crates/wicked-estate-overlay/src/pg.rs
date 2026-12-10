@@ -6,8 +6,8 @@
 //! - Every text column is `COLLATE "C"`, so ordering and the owner-prefix range read compare
 //!   bytes, as SQLite's `BINARY` collation does.
 //! - Epochs are `BIGINT` and confidence is `DOUBLE PRECISION` (SQLite's `INTEGER` and `REAL`).
-//! - `data_version` is a `meta` row that every write bumps in its own transaction, so it becomes
-//!   visible exactly when the write does. SQLite's `PRAGMA data_version` ignores the reading
+//! - `data_version` is a `meta` row that every write that changes rows bumps in its own
+//!   transaction, so it becomes visible exactly when the write does. SQLite's `PRAGMA data_version` ignores the reading
 //!   connection's own commits; this row counts every commit. Readers only compare it for
 //!   equality around a read, so an own commit can only cause one extra re-read.
 //! - Tables are named with their schema (`"<schema>".xedges`), so no statement depends on the
@@ -38,22 +38,29 @@ impl Inner {
         format!("{}.{table}", self.schema)
     }
 
-    /// The overlay tables this schema does not have yet.
+    /// The overlay tables this schema does not have yet (one statement, one snapshot).
+    async fn missing_on<'e, E>(&self, ex: E) -> std::result::Result<Vec<&'static str>, sqlx::Error>
+    where
+        E: sqlx::PgExecutor<'e>,
+    {
+        let names: Vec<String> = TABLES.iter().map(|t| self.t(t)).collect();
+        let present: Vec<bool> = sqlx::query_scalar(
+            "SELECT to_regclass(t) IS NOT NULL FROM unnest($1::TEXT[]) WITH ORDINALITY AS u(t, i)
+             ORDER BY i",
+        )
+        .bind(&names)
+        .fetch_all(ex)
+        .await?;
+        Ok(TABLES
+            .iter()
+            .zip(present)
+            .filter(|(_, p)| !p)
+            .map(|(t, _)| *t)
+            .collect())
+    }
+
     fn missing_tables(&self) -> Result<Vec<&'static str>> {
-        crate::pg_shim::rt_block(async {
-            let mut missing = Vec::new();
-            for t in TABLES {
-                let present: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
-                    .bind(self.t(t))
-                    .fetch_one(&self.pool)
-                    .await?;
-                if !present {
-                    missing.push(t);
-                }
-            }
-            Ok::<_, sqlx::Error>(missing)
-        })
-        .map_err(pg_err)
+        crate::pg_shim::rt_block(self.missing_on(&self.pool)).map_err(pg_err)
     }
 }
 
@@ -80,7 +87,7 @@ fn ddl(s: &str) -> Vec<String> {
         format!(
             "CREATE TABLE IF NOT EXISTS {s}.meta (
                  key   TEXT COLLATE \"C\" PRIMARY KEY,
-                 value TEXT NOT NULL)"
+                 value TEXT COLLATE \"C\" NOT NULL)"
         ),
         format!(
             "CREATE TABLE IF NOT EXISTS {s}.xedges (
@@ -92,7 +99,7 @@ fn ddl(s: &str) -> Vec<String> {
                  tgt_epoch  BIGINT NOT NULL,
                  rel        TEXT COLLATE \"C\" NOT NULL,
                  confidence DOUBLE PRECISION NOT NULL,
-                 provenance TEXT NOT NULL,
+                 provenance TEXT COLLATE \"C\" NOT NULL,
                  PRIMARY KEY (src_engine, src_id, src_epoch, tgt_engine, tgt_id, tgt_epoch, rel))"
         ),
         format!("CREATE INDEX IF NOT EXISTS idx_xedges_tgt ON {s}.xedges (tgt_engine, tgt_id, rel)"),
@@ -108,7 +115,7 @@ fn ddl(s: &str) -> Vec<String> {
                  rel        TEXT COLLATE \"C\" NOT NULL,
                  owner      TEXT COLLATE \"C\" NOT NULL,
                  confidence DOUBLE PRECISION NOT NULL,
-                 meta       TEXT NOT NULL DEFAULT '{{}}',
+                 meta       TEXT COLLATE \"C\" NOT NULL DEFAULT '{{}}',
                  PRIMARY KEY (src_store, src_id, tgt_store, tgt_id, rel, owner))"
         ),
         format!(
@@ -130,9 +137,10 @@ fn ddl(s: &str) -> Vec<String> {
 const TABLES: [&str; 3] = ["meta", "xedges", "typed_xedges"];
 
 impl PgXedgeStore {
-    /// Open the overlay in `schema` on the team database at `url`, creating the schema, tables and
-    /// `meta` rows when any is absent. The DDL runs in one transaction (all of it lands or none),
-    /// serialised across processes by a transaction-scoped advisory lock keyed on the schema; an
+    /// Open the overlay in `schema` on the team database at `url`. When any overlay table is
+    /// absent it creates the schema, the tables and their `meta` rows in one transaction (all of
+    /// it lands or none), serialised across processes by a transaction-scoped advisory lock keyed
+    /// on the schema, and re-checked inside the lock: an open that lost the race runs no DDL. An
     /// open that finds every table takes no lock and runs no DDL.
     pub fn open(url: &str, schema: &crate::pg_shim::PgSchema) -> Result<Self> {
         let inner = Inner {
@@ -156,6 +164,9 @@ impl PgXedgeStore {
                 .bind(&lock_key)
                 .execute(&mut *tx)
                 .await?;
+            if inner.missing_on(&mut *tx).await?.is_empty() {
+                return tx.commit().await;
+            }
             for stmt in &stmts {
                 sqlx::query(stmt).execute(&mut *tx).await?;
             }
@@ -187,9 +198,12 @@ impl PgXedgeStore {
         })
     }
 
-    /// Run `body` in one transaction that also bumps `data_version`, so the bump commits with the
-    /// write and only with it.
-    fn write<T, F>(&self, body: F) -> Result<T>
+    /// Run `body` in one transaction that also bumps `data_version` when `changed` says the body
+    /// changed rows, so the bump commits with the write and only with it (a delete of nothing
+    /// leaves it, as SQLite's does). The transaction locks the version row first, so writers run
+    /// one at a time, as on SQLite: two batches touching the same keys in opposite orders wait
+    /// for each other instead of deadlocking.
+    fn write<T, F>(&self, changed: fn(&T) -> bool, body: F) -> Result<T>
     where
         F: for<'c> FnOnce(
             &'c mut sqlx::PgConnection,
@@ -199,6 +213,10 @@ impl PgXedgeStore {
         >,
     {
         let inner = &*self.inner;
+        let lock = format!(
+            "SELECT value FROM {} WHERE key = 'data_version' FOR UPDATE",
+            inner.t("meta")
+        );
         let bump = format!(
             "UPDATE {} SET value = (value::BIGINT + 1)::TEXT WHERE key = 'data_version'",
             inner.t("meta")
@@ -208,8 +226,11 @@ impl PgXedgeStore {
             sqlx::query("SET TRANSACTION READ WRITE")
                 .execute(&mut *tx)
                 .await?;
+            sqlx::query(&lock).execute(&mut *tx).await?;
             let out = body(&mut tx, inner).await?;
-            sqlx::query(&bump).execute(&mut *tx).await?;
+            if changed(&out) {
+                sqlx::query(&bump).execute(&mut *tx).await?;
+            }
             tx.commit().await?;
             Ok(out)
         })
@@ -223,6 +244,17 @@ impl PgXedgeStore {
             .map_err(pg_err)?;
         Ok(n as u64)
     }
+}
+
+/// SQLite stores a NaN confidence as NULL, which the `NOT NULL` column refuses; Postgres would keep
+/// the NaN. Refused here, before any write, so both backends refuse the same edges.
+fn check_confidence(confidence: f32) -> Result<()> {
+    if confidence.is_nan() {
+        return Err(Error::Invalid(
+            "xedge: confidence is NaN; it must be a number".into(),
+        ));
+    }
+    Ok(())
 }
 
 async fn upsert_typed(
@@ -267,8 +299,9 @@ impl XedgeWrite for PgXedgeStore {
     }
 
     fn put_edge(&self, edge: &XEdge) -> Result<()> {
+        check_confidence(edge.confidence)?;
         let edge = edge.clone();
-        self.write(move |c, inner| {
+        self.write(|_| true, move |c, inner| {
             Box::pin(async move {
                 let sql = format!(
                     "INSERT INTO {} ({PLAIN_COLS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
@@ -299,40 +332,51 @@ impl XedgeWrite for PgXedgeStore {
 
     fn delete_by_src_id(&self, src_engine: &str, src_id: &str) -> Result<u64> {
         let (engine, id) = (src_engine.to_string(), src_id.to_string());
-        self.write(move |c, inner| {
-            Box::pin(async move {
-                let sql = format!(
-                    "DELETE FROM {} WHERE src_engine = $1 AND src_id = $2",
-                    inner.t("xedges")
-                );
-                let r = sqlx::query(&sql).bind(&engine).bind(&id).execute(c).await?;
-                Ok(r.rows_affected())
-            })
-        })
+        self.write(
+            |n| *n > 0,
+            move |c, inner| {
+                Box::pin(async move {
+                    let sql = format!(
+                        "DELETE FROM {} WHERE src_engine = $1 AND src_id = $2",
+                        inner.t("xedges")
+                    );
+                    let r = sqlx::query(&sql).bind(&engine).bind(&id).execute(c).await?;
+                    Ok(r.rows_affected())
+                })
+            },
+        )
     }
 
     fn put_typed(&self, e: &TypedXEdge) -> Result<()> {
         check_typed(e)?;
+        check_confidence(e.confidence)?;
         let e = e.clone();
-        self.write(move |c, inner| Box::pin(async move { upsert_typed(c, inner, &e).await }))
+        self.write(
+            |_| true,
+            move |c, inner| Box::pin(async move { upsert_typed(c, inner, &e).await }),
+        )
     }
 
     fn put_typed_batch(&self, edges: &[TypedXEdge]) -> Result<()> {
         for e in edges {
             check_typed(e)?;
+            check_confidence(e.confidence)?;
         }
         if edges.is_empty() {
             return Ok(());
         }
         let edges = edges.to_vec();
-        self.write(move |c, inner| {
-            Box::pin(async move {
-                for e in &edges {
-                    upsert_typed(&mut *c, inner, e).await?;
-                }
-                Ok(())
-            })
-        })
+        self.write(
+            |_| true,
+            move |c, inner| {
+                Box::pin(async move {
+                    for e in &edges {
+                        upsert_typed(&mut *c, inner, e).await?;
+                    }
+                    Ok(())
+                })
+            },
+        )
     }
 
     fn delete_typed_by_owners(&self, owners: &[String]) -> Result<u64> {
@@ -340,16 +384,19 @@ impl XedgeWrite for PgXedgeStore {
             return Ok(0);
         }
         let owners = owners.to_vec();
-        self.write(move |c, inner| {
-            Box::pin(async move {
-                let sql = format!(
-                    "DELETE FROM {} WHERE owner = ANY($1)",
-                    inner.t("typed_xedges")
-                );
-                let r = sqlx::query(&sql).bind(&owners).execute(c).await?;
-                Ok(r.rows_affected())
-            })
-        })
+        self.write(
+            |n| *n > 0,
+            move |c, inner| {
+                Box::pin(async move {
+                    let sql = format!(
+                        "DELETE FROM {} WHERE owner = ANY($1)",
+                        inner.t("typed_xedges")
+                    );
+                    let r = sqlx::query(&sql).bind(&owners).execute(c).await?;
+                    Ok(r.rows_affected())
+                })
+            },
+        )
     }
 
     fn delete_typed_by_owner(&self, owner: &str) -> Result<u64> {

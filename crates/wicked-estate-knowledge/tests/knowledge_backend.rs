@@ -64,23 +64,6 @@ fn round_trip(
     let out = e.out_edges(&note_sym).expect("out edges");
     assert!(out.iter().any(|x| x.target == doc), "the typed edge landed");
 
-    let q = NeighborsQuery {
-        store: "knowledge".into(),
-        id: note_sym.0.clone(),
-        rels: vec![],
-        depth: 1,
-        visible: Visible::none(),
-    };
-    let walk = e.neighbors(&q, &SqliteStore::in_memory().unwrap());
-    if neighbors_ok {
-        walk.expect("the walk answers on this backend");
-    } else {
-        let err = walk
-            .expect_err("the walk refuses without data_version")
-            .to_string();
-        assert!(err.contains("data_version"), "names the gap: {err}");
-    }
-
     // Cross-edges the note owns go with it; another owner's typed edge stays.
     let survivor = format!("survivor-{tag}");
     xedge
@@ -100,9 +83,37 @@ fn round_trip(
                 rel: "describes".into(),
                 owner: owner.to_string(),
                 confidence: 1.0,
-                meta: "{}".into(),
+                meta: r#"{"repo":"r1"}"#.into(),
             })
             .unwrap();
+    }
+
+    // The walk reads the cross-edge store: from the note it finds the typed edge the note owns,
+    // and drops the one whose owner is not a live knowledge node. A code end is visible only
+    // with its repo's dep.
+    let q = NeighborsQuery {
+        store: "knowledge".into(),
+        id: note_sym.0.clone(),
+        rels: vec![],
+        depth: 1,
+        visible: Visible::from_deps(["repo:r1"]).unwrap(),
+    };
+    let walk = e.neighbors(&q, &SqliteStore::in_memory().unwrap());
+    if neighbors_ok {
+        let n = walk
+            .expect("the walk answers on this backend")
+            .expect("the note is known and visible");
+        let edges: Vec<(&str, &str, &str)> = n
+            .edges
+            .iter()
+            .map(|x| (x.rel.as_str(), x.to.1.as_str(), x.owner.as_str()))
+            .collect();
+        assert_eq!(edges, vec![("describes", "code", note_sym.0.as_str())]);
+    } else {
+        let err = walk
+            .expect_err("the walk refuses without data_version")
+            .to_string();
+        assert!(err.contains("data_version"), "names the gap: {err}");
     }
 
     let report = e
@@ -153,14 +164,21 @@ fn postgres_backend_round_trips() {
     );
     let store: Box<dyn DomainStore> =
         Box::new(wicked_estate_store::PostgresStore::open(&url).expect("open postgres"));
-    round_trip(store, &url, &tag, false, pg_xedge(&url));
+    round_trip(
+        store,
+        &url,
+        &tag,
+        false,
+        pg_xedge(&url, "estate_xedge_ktest_pg"),
+    );
 }
 
-/// The xedge overlay in its own Postgres schema (ruling D-2), shared by the runs of this file;
-/// every row a run writes carries run-unique ids and is erased by the run.
+/// The xedge overlay in a Postgres schema of its own (ruling D-2), one per test so a test's
+/// writes never move the version another test's `neighbors` walk compares; every row a run
+/// writes carries run-unique ids and is erased by the run.
 #[cfg(feature = "postgres")]
-fn pg_xedge(url: &str) -> Arc<dyn XedgeWrite> {
-    let schema = wicked_estate_overlay::pg_shim::PgSchema::parse("estate_xedge_ktest").unwrap();
+fn pg_xedge(url: &str, schema: &str) -> Arc<dyn XedgeWrite> {
+    let schema = wicked_estate_overlay::pg_shim::PgSchema::parse(schema).unwrap();
     Arc::new(wicked_estate_overlay::PgXedgeStore::open(url, &schema).expect("open pg xedge"))
 }
 
@@ -184,5 +202,11 @@ fn sqlite_knowledge_with_postgres_xedge_round_trips() {
             .as_nanos()
     );
     let store: Box<dyn DomainStore> = Box::new(SqliteStore::open(spec).unwrap());
-    round_trip(store, spec, &tag, true, pg_xedge(&url));
+    round_trip(
+        store,
+        spec,
+        &tag,
+        true,
+        pg_xedge(&url, "estate_xedge_ktest_sqlite"),
+    );
 }

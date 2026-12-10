@@ -51,7 +51,14 @@ fn untyped_rows(s: &dyn XedgeWrite) {
     assert_eq!(s.len().unwrap(), 0);
     assert!(s.is_empty().unwrap());
 
-    let big = 1u64 << 40;
+    // A NaN confidence is refused (SQLite stores NaN as NULL, which `NOT NULL` refuses).
+    assert!(
+        s.put_edge(&plain("m1", "c1", "about", 0, f32::NAN, "p"))
+            .is_err()
+    );
+    assert_eq!(s.len().unwrap(), 0);
+
+    let big = u64::MAX;
     let m1 = XEdge::about("m1", "c1", 3);
     let m2 = XEdge::about("m2", "c1", big);
     let men = plain("m1", "c2", "mentions", 0, 0.25, "subscriber:x");
@@ -134,6 +141,14 @@ fn typed_rows(s: &dyn XedgeWrite) {
         .is_err(),
         "one bad edge refuses the whole batch"
     );
+    let mut nan = typed("doc:a", "T", "describes", "shape:a");
+    nan.confidence = f32::NAN;
+    assert!(s.put_typed(&nan).is_err(), "a NaN confidence is refused");
+    assert!(
+        s.put_typed_batch(&[typed("doc:a", "U", "describes", "shape:a"), nan])
+            .is_err(),
+        "a NaN confidence refuses the whole batch"
+    );
     assert_eq!(s.typed_len().unwrap(), 0);
     s.put_typed_batch(&[]).unwrap();
 
@@ -185,6 +200,20 @@ fn typed_rows(s: &dyn XedgeWrite) {
         vec![t("governed_by", "doc:a", "shape:a")]
     );
     assert!(r.typed_out("estate", "doc:a", &[], 100).unwrap().is_empty());
+    assert!(
+        r.typed_out("knowledge", "doc:a", &[], 0)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(r.typed_in("estate", "T", &[], 0).unwrap().is_empty());
+    assert_eq!(r.typed_in("estate", "T", &[], usize::MAX).unwrap().len(), 4);
+    assert!(r.typed_owners_with_prefix("shape:", 0).unwrap().is_empty());
+    assert_eq!(
+        r.typed_owners_with_prefix("shape:", usize::MAX)
+            .unwrap()
+            .len(),
+        3
+    );
 
     let full = r.typed_by_owner("shape:a").unwrap();
     assert_eq!(
@@ -217,6 +246,17 @@ fn typed_rows(s: &dyn XedgeWrite) {
     s.put_typed(&moved).unwrap();
     assert_eq!(s.typed_len().unwrap(), 5);
     assert_eq!(r.typed_by_owner("shape:a").unwrap()[0], moved);
+
+    // One batch that puts the same key twice keeps the last; epochs keep all 64 bits.
+    let mut first = rows[0].clone();
+    first.meta = r#"{"n":1}"#.into();
+    let mut last = rows[0].clone();
+    last.source.epoch = u64::MAX;
+    last.target.epoch = 1 << 40;
+    last.meta = r#"{"n":2}"#.into();
+    s.put_typed_batch(&[first, last.clone()]).unwrap();
+    assert_eq!(s.typed_len().unwrap(), 5);
+    assert_eq!(r.typed_by_owner("shape:a").unwrap()[0], last);
 
     assert!(
         r.has_link("knowledge", "doc:_x").unwrap(),
@@ -254,11 +294,19 @@ fn data_version_moves_on_other_commits(open: &dyn Fn() -> Arc<dyn XedgeWrite>) {
     let v3 = ra.data_version().unwrap();
     assert_ne!(v3, v2, "another handle's delete");
     b.delete_by_src_id("memory", "dv").unwrap();
-    assert_ne!(
-        ra.data_version().unwrap(),
-        v3,
-        "another handle's plain delete"
+    let v4 = ra.data_version().unwrap();
+    assert_ne!(v4, v3, "another handle's plain delete");
+
+    // Writes that change nothing leave it.
+    assert_eq!(b.delete_by_src_id("memory", "none").unwrap(), 0);
+    assert_eq!(b.delete_typed_by_owner("shape:none").unwrap(), 0);
+    assert_eq!(b.delete_typed_by_owners(&[]).unwrap(), 0);
+    b.put_typed_batch(&[]).unwrap();
+    assert!(
+        b.put_typed(&typed("doc:dv", "T", "likes", "shape:dv"))
+            .is_err()
     );
+    assert_eq!(ra.data_version().unwrap(), v4, "no change, no move");
 }
 
 fn suite(open: &dyn Fn() -> Arc<dyn XedgeWrite>) {
@@ -299,13 +347,15 @@ mod postgres {
 
     impl Scratch {
         fn new(url: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Self {
                 url: url.to_string(),
-                name: format!("estate_xedge_t{nanos}"),
+                name: format!("estate_xedge_t{nanos}_{}_{seq}", std::process::id()),
             }
         }
         fn schema(&self) -> PgSchema {
@@ -339,6 +389,141 @@ mod postgres {
         let scratch = Scratch::new(&url);
         let schema = scratch.schema();
         suite(&|| Arc::new(PgXedgeStore::open(&url, &schema).unwrap()) as Arc<dyn XedgeWrite>);
+    }
+
+    fn exec(url: &str, sql: &str) {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let pool = sqlx::PgPool::connect(url).await.unwrap();
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        });
+    }
+
+    /// A batch that fails inside Postgres (here a trigger refuses its second row, after the first
+    /// row's INSERT ran) lands nothing and leaves `data_version` where it was.
+    #[test]
+    fn postgres_batch_rolls_back_on_a_database_failure() {
+        let Some(url) = url() else { return };
+        let scratch = Scratch::new(&url);
+        let s = PgXedgeStore::open(&url, &scratch.schema()).unwrap();
+        let q = format!("\"{}\"", scratch.name);
+        exec(
+            &url,
+            &format!(
+                "CREATE FUNCTION {q}.boom() RETURNS trigger LANGUAGE plpgsql AS $$ \
+                 BEGIN IF NEW.tgt_id = 'boom' THEN RAISE EXCEPTION 'boom'; END IF; RETURN NEW; END $$"
+            ),
+        );
+        exec(
+            &url,
+            &format!(
+                "CREATE TRIGGER boom BEFORE INSERT ON {q}.typed_xedges \
+                 FOR EACH ROW EXECUTE FUNCTION {q}.boom()"
+            ),
+        );
+        let r = s.reader();
+        let v0 = r.data_version().unwrap();
+        assert!(
+            s.put_typed_batch(&[
+                typed("doc:a", "T", "describes", "shape:a"),
+                typed("doc:a", "boom", "describes", "shape:a"),
+            ])
+            .is_err()
+        );
+        assert_eq!(s.typed_len().unwrap(), 0, "the first row rolled back");
+        assert_eq!(r.data_version().unwrap(), v0, "no bump without a commit");
+    }
+
+    /// Simultaneous first opens of one new schema all succeed (the DDL is serialised), and
+    /// concurrent writers each move `data_version` once per committed write.
+    #[test]
+    fn postgres_concurrent_first_opens_and_writers() {
+        const N: usize = 6;
+        const WRITES: usize = 10;
+        let Some(url) = url() else { return };
+        let scratch = Scratch::new(&url);
+        let schema = scratch.schema();
+        let gate = std::sync::Barrier::new(N);
+        let stores: Vec<PgXedgeStore> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..N)
+                .map(|_| {
+                    sc.spawn(|| {
+                        gate.wait();
+                        PgXedgeStore::open(&url, &schema)
+                    })
+                })
+                .collect();
+            hs.into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap()
+                        .expect("every concurrent first open succeeds")
+                })
+                .collect()
+        });
+        let v0 = stores[0].reader().data_version().unwrap();
+        std::thread::scope(|sc| {
+            for (i, s) in stores.iter().enumerate() {
+                let gate = &gate;
+                sc.spawn(move || {
+                    gate.wait();
+                    for j in 0..WRITES {
+                        s.put_edge(&XEdge::about(format!("w{i}"), format!("c{j}"), 0))
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(stores[0].len().unwrap(), (N * WRITES) as u64);
+        assert_eq!(
+            stores[0].reader().data_version().unwrap() - v0,
+            (N * WRITES) as u64,
+            "one bump per committed write, none lost"
+        );
+    }
+
+    /// Two writers putting the same keys in opposite orders, over and over, never deadlock: the
+    /// writes run one at a time, as on SQLite.
+    #[test]
+    fn postgres_opposite_order_batches_do_not_deadlock() {
+        const ROUNDS: usize = 40;
+        let Some(url) = url() else { return };
+        let scratch = Scratch::new(&url);
+        let s = PgXedgeStore::open(&url, &scratch.schema()).unwrap();
+        let e1 = typed("doc:a", "T", "describes", "shape:a");
+        let e2 = typed("doc:b", "T", "describes", "shape:a");
+        let gate = std::sync::Barrier::new(2);
+        std::thread::scope(|sc| {
+            for batch in [[e1.clone(), e2.clone()], [e2.clone(), e1.clone()]] {
+                let (s, gate) = (&s, &gate);
+                sc.spawn(move || {
+                    gate.wait();
+                    for _ in 0..ROUNDS {
+                        s.put_typed_batch(&batch).expect("no deadlock");
+                        s.delete_typed_by_owners(&["shape:a".into()])
+                            .expect("no deadlock");
+                    }
+                });
+            }
+        });
+    }
+
+    /// A read-only open of a schema missing one overlay table names that table.
+    #[test]
+    fn postgres_readonly_open_names_a_missing_table() {
+        let Some(url) = url() else { return };
+        let scratch = Scratch::new(&url);
+        drop(PgXedgeStore::open(&url, &scratch.schema()).unwrap());
+        exec(
+            &url,
+            &format!("DROP TABLE \"{}\".typed_xedges", scratch.name),
+        );
+        let err = PgXedgeStore::open_readonly(&url, &scratch.schema())
+            .err()
+            .expect("a table is missing")
+            .to_string();
+        assert!(err.contains("typed_xedges"), "{err}");
+        assert!(!err.contains("meta,"), "only the missing table: {err}");
     }
 
     /// A read-only open runs no DDL: it refuses a schema without the overlay tables, and reads
