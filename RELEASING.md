@@ -172,8 +172,9 @@ Recovery after publication still replaces assets with `--clobber` (the existing 
 **Dry run.** A pull request that changes `binaries.yml`, `publish.yml` or the packaging scripts
 runs the whole `binaries.yml` matrix, including the clean-container smoke, without releasing
 anything. Every PR also runs `gate-os` (`ci.yml`), which builds release binaries on macOS and
-Windows and smoke-tests them. Its macOS leg is `x86_64-apple-darwin` on `macos-15-intel` (the check
-keeps the name `gate-os (macos-latest)`), so on other PRs nothing builds `aarch64-apple-darwin`.
+Windows and smoke-tests them. Its macOS leg (check name `gate-os (macos-latest)`) builds
+`x86_64-apple-darwin` on `macos-15-intel` for a pull request, and `aarch64-apple-darwin` on
+`macos-latest` for the push to `main`, so an arm64-only regression shows up on main after the merge.
 
 ## Notes
 

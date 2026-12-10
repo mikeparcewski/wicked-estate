@@ -214,16 +214,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # x86_64 on the Intel image (#743): GitHub kept cancelling the arm64 `macos-latest` job
-          # before it started (0 steps, "not acquired by hosted runner", arm64 capacity), and
-          # binaries.yml already builds on macos-15-intel. `check` holds the check name apart from
-          # the runner label: the required-checks ruleset names `gate-os (macos-latest)`.
-          # arm64 (aarch64-apple-darwin on macos-latest) is built and smoke-tested only by
-          # binaries.yml: at every `v*` tag, and on a PR that changes the packaging.
-          - os: macos-15-intel
+          # The runner depends on the event (#743). A pull request runs x86_64 on macos-15-intel:
+          # GitHub kept cancelling the arm64 job before it started (0 steps, "not acquired by
+          # hosted runner", arm64 capacity), and binaries.yml already builds on that pinned image
+          # (when GitHub retires it, both move together). Every other event (CI runs on
+          # pull_request and on push to main only) runs arm64 on macos-latest, so main stays gated
+          # on arm64 and an arm64-only regression shows up on the main push right after its merge,
+          # not on the PR. `check` holds the check name apart from the runner label: the
+          # required-checks ruleset names `gate-os (macos-latest)`.
+          - os: ${{ github.event_name == 'pull_request' && 'macos-15-intel' || 'macos-latest' }}
             check: macos-latest
             py: python3
-            target: x86_64-apple-darwin
+            target: ${{ github.event_name == 'pull_request' && 'x86_64-apple-darwin' || 'aarch64-apple-darwin' }}
             release_rustflags: ''
           - os: windows-latest
             check: windows-latest
