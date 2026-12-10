@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+| Issue | Correction | Fix |
+|---|---|---|
+| [#703](https://github.com/mikeparcewski/wicked-estate/issues/703), W6 | The release binaries include the Postgres backend, so `wicked-estate --db postgres://…` works without a source build. `wicked-estate-mcp` gains a `postgres` feature that forwards to the store; the release builds enable it in both binaries. sqlx uses rustls with ring and webpki-roots, so the glibc 2.28 floor, the macOS 11.0 minimum and the static Windows CRT hold, and their release checks are unchanged. The smoke test checks that every archive has the backend, and on Linux it indexes and reads a live Postgres that accepts only TLS, from rockylinux:8, rockylinux:9 and debian:12. It fails if a store password reaches any output, on the failed connect and on the live run. The MCP server still refuses a Postgres store at startup. CI adds a clippy step for the MCP with the feature and a `postgres-mcp` job that runs the MCP tests with the feature against a live Postgres. | this PR |
+
 ## [0.40.0] — 2026-12-10
 
 Minor release containing #726 (Refs #725). It is a minor bump because `wicked_estate_store::resolve_store_spec` and `resolve_store_spec_from` now return `ResolvedStore { spec, warning }` instead of `String`, which breaks library callers. No consumer repo calls them (wicked-core pins the estate crates at 0.36.2 and does not use this function).
