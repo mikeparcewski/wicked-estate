@@ -96,7 +96,7 @@ fn typed_table_exists(conn: &rusqlite::Connection) -> Result<bool> {
 }
 
 /// The checks every typed write runs: a closed rel, an owner, no self-loop.
-fn check_typed(e: &TypedXEdge) -> Result<()> {
+pub(crate) fn check_typed(e: &TypedXEdge) -> Result<()> {
     if !is_typed_rel(&e.rel) {
         return Err(Error::Invalid(format!(
             "typed xedge: unknown rel {:?} (expected one of {})",
@@ -145,7 +145,7 @@ fn upsert_typed(conn: &rusqlite::Connection, e: &TypedXEdge) -> Result<()> {
 /// The exclusive upper bound of the owners that start with `prefix` (its last byte plus one), so a
 /// prefix read is an index range. `None` for a prefix that is empty, or does not end in ASCII
 /// below DEL.
-fn prefix_upper(prefix: &str) -> Option<String> {
+pub(crate) fn prefix_upper(prefix: &str) -> Option<String> {
     let last = *prefix.as_bytes().last()?;
     if !(0x20..0x7f).contains(&last) {
         return None;

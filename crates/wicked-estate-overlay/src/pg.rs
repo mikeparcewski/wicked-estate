@@ -1,0 +1,564 @@
+//! The cross-edge overlay on a team Postgres (C5): [`PgXedgeStore`] / [`PgXedgeReader`], the
+//! Postgres side of the [`XedgeWrite`] / [`XedgeRead`] seam, in a schema of its own (ruling D-2:
+//! one team database, a schema per store). It passes the same conformance suite as `xedge.db`.
+//!
+//! How it matches SQLite:
+//! - Every text column is `COLLATE "C"`, so ordering and the owner-prefix range read compare
+//!   bytes, as SQLite's `BINARY` collation does.
+//! - Epochs are `BIGINT` and confidence is `DOUBLE PRECISION` (SQLite's `INTEGER` and `REAL`).
+//! - `data_version` is a `meta` row that every write bumps in its own transaction, so it becomes
+//!   visible exactly when the write does. SQLite's `PRAGMA data_version` ignores the reading
+//!   connection's own commits; this row counts every commit. Readers only compare it for
+//!   equality around a read, so an own commit can only cause one extra re-read.
+//! - Tables are named with their schema (`"<schema>".xedges`), so no statement depends on the
+//!   connection's `search_path`.
+
+use std::sync::Arc;
+
+use sqlx::Row;
+use wicked_estate_core::{Error, Result};
+
+use crate::seam::{XedgeRead, XedgeWrite};
+use crate::typed::{check_typed, prefix_upper};
+use crate::xedge::XEDGE_SCHEMA_VERSION;
+use crate::{Endpoint, TypedXEdge, XEdge};
+
+fn pg_err(e: sqlx::Error) -> Error {
+    Error::Invalid(format!("xedge (postgres): {e}"))
+}
+
+struct Inner {
+    pool: sqlx::PgPool,
+    /// The quoted schema name, e.g. `"estate_xedge"`.
+    schema: String,
+}
+
+impl Inner {
+    fn t(&self, table: &str) -> String {
+        format!("{}.{table}", self.schema)
+    }
+
+    /// The overlay tables this schema does not have yet.
+    fn missing_tables(&self) -> Result<Vec<&'static str>> {
+        crate::pg_shim::rt_block(async {
+            let mut missing = Vec::new();
+            for t in TABLES {
+                let present: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+                    .bind(self.t(t))
+                    .fetch_one(&self.pool)
+                    .await?;
+                if !present {
+                    missing.push(t);
+                }
+            }
+            Ok::<_, sqlx::Error>(missing)
+        })
+        .map_err(pg_err)
+    }
+}
+
+/// The xedge overlay in a Postgres schema.
+pub struct PgXedgeStore {
+    inner: Arc<Inner>,
+}
+
+/// A read handle on a [`PgXedgeStore`]'s schema (shares its pool).
+#[derive(Clone)]
+pub struct PgXedgeReader {
+    inner: Arc<Inner>,
+}
+
+const PLAIN_COLS: &str =
+    "src_engine, src_id, src_epoch, tgt_engine, tgt_id, tgt_epoch, rel, confidence, provenance";
+const TYPED_COLS: &str =
+    "src_store, src_id, src_epoch, tgt_store, tgt_id, tgt_epoch, rel, owner, confidence, meta";
+const ORDER_TYPED: &str = "ORDER BY rel, src_store, src_id, tgt_store, tgt_id, owner";
+
+fn ddl(s: &str) -> Vec<String> {
+    vec![
+        format!("CREATE SCHEMA IF NOT EXISTS {s}"),
+        format!(
+            "CREATE TABLE IF NOT EXISTS {s}.meta (
+                 key   TEXT COLLATE \"C\" PRIMARY KEY,
+                 value TEXT NOT NULL)"
+        ),
+        format!(
+            "CREATE TABLE IF NOT EXISTS {s}.xedges (
+                 src_engine TEXT COLLATE \"C\" NOT NULL,
+                 src_id     TEXT COLLATE \"C\" NOT NULL,
+                 src_epoch  BIGINT NOT NULL,
+                 tgt_engine TEXT COLLATE \"C\" NOT NULL,
+                 tgt_id     TEXT COLLATE \"C\" NOT NULL,
+                 tgt_epoch  BIGINT NOT NULL,
+                 rel        TEXT COLLATE \"C\" NOT NULL,
+                 confidence DOUBLE PRECISION NOT NULL,
+                 provenance TEXT NOT NULL,
+                 PRIMARY KEY (src_engine, src_id, src_epoch, tgt_engine, tgt_id, tgt_epoch, rel))"
+        ),
+        format!("CREATE INDEX IF NOT EXISTS idx_xedges_tgt ON {s}.xedges (tgt_engine, tgt_id, rel)"),
+        format!("CREATE INDEX IF NOT EXISTS idx_xedges_src ON {s}.xedges (src_engine, src_id, rel)"),
+        format!(
+            "CREATE TABLE IF NOT EXISTS {s}.typed_xedges (
+                 src_store  TEXT COLLATE \"C\" NOT NULL,
+                 src_id     TEXT COLLATE \"C\" NOT NULL,
+                 src_epoch  BIGINT NOT NULL,
+                 tgt_store  TEXT COLLATE \"C\" NOT NULL,
+                 tgt_id     TEXT COLLATE \"C\" NOT NULL,
+                 tgt_epoch  BIGINT NOT NULL,
+                 rel        TEXT COLLATE \"C\" NOT NULL,
+                 owner      TEXT COLLATE \"C\" NOT NULL,
+                 confidence DOUBLE PRECISION NOT NULL,
+                 meta       TEXT NOT NULL DEFAULT '{{}}',
+                 PRIMARY KEY (src_store, src_id, tgt_store, tgt_id, rel, owner))"
+        ),
+        format!(
+            "CREATE INDEX IF NOT EXISTS idx_typed_xedges_src ON {s}.typed_xedges (src_store, src_id, rel)"
+        ),
+        format!(
+            "CREATE INDEX IF NOT EXISTS idx_typed_xedges_tgt ON {s}.typed_xedges (tgt_store, tgt_id, rel)"
+        ),
+        format!("CREATE INDEX IF NOT EXISTS idx_typed_xedges_owner ON {s}.typed_xedges (owner)"),
+        format!(
+            "INSERT INTO {s}.meta (key, value) VALUES ('XEDGE_SCHEMA_VERSION', '{XEDGE_SCHEMA_VERSION}')
+             ON CONFLICT (key) DO NOTHING"
+        ),
+        format!("INSERT INTO {s}.meta (key, value) VALUES ('data_version', '0') ON CONFLICT (key) DO NOTHING"),
+    ]
+}
+
+/// The tables a read-only open requires.
+const TABLES: [&str; 3] = ["meta", "xedges", "typed_xedges"];
+
+impl PgXedgeStore {
+    /// Open the overlay in `schema` on the team database at `url`, creating the schema, tables and
+    /// `meta` rows when any is absent. The DDL runs in one transaction (all of it lands or none),
+    /// serialised across processes by a transaction-scoped advisory lock keyed on the schema; an
+    /// open that finds every table takes no lock and runs no DDL.
+    pub fn open(url: &str, schema: &crate::pg_shim::PgSchema) -> Result<Self> {
+        let inner = Inner {
+            pool: crate::pg_shim::shared_pool(url)?,
+            schema: schema.quoted(),
+        };
+        if inner.missing_tables()?.is_empty() {
+            return Ok(Self {
+                inner: Arc::new(inner),
+            });
+        }
+        let stmts = ddl(&inner.schema);
+        let lock_key = format!("wicked-estate xedge ddl {}", schema.name());
+        crate::pg_shim::rt_block(async {
+            let mut tx = inner.pool.begin().await?;
+            // The shared pool's sessions may default to read-only (a read-only store's checkout).
+            sqlx::query("SET TRANSACTION READ WRITE")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(&lock_key)
+                .execute(&mut *tx)
+                .await?;
+            for stmt in &stmts {
+                sqlx::query(stmt).execute(&mut *tx).await?;
+            }
+            tx.commit().await
+        })
+        .map_err(pg_err)?;
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
+    }
+
+    /// Open an existing overlay for reading only: no DDL, no `meta` write; a schema missing any
+    /// overlay table is an error.
+    pub fn open_readonly(url: &str, schema: &crate::pg_shim::PgSchema) -> Result<PgXedgeReader> {
+        let inner = Inner {
+            pool: crate::pg_shim::shared_pool(url)?,
+            schema: schema.quoted(),
+        };
+        let missing = inner.missing_tables()?;
+        if !missing.is_empty() {
+            return Err(Error::Invalid(format!(
+                "xedge (postgres): schema {} has no {} table; open it writable once to create it",
+                schema.name(),
+                missing.join(", ")
+            )));
+        }
+        Ok(PgXedgeReader {
+            inner: Arc::new(inner),
+        })
+    }
+
+    /// Run `body` in one transaction that also bumps `data_version`, so the bump commits with the
+    /// write and only with it.
+    fn write<T, F>(&self, body: F) -> Result<T>
+    where
+        F: for<'c> FnOnce(
+            &'c mut sqlx::PgConnection,
+            &'c Inner,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = std::result::Result<T, sqlx::Error>> + Send + 'c>,
+        >,
+    {
+        let inner = &*self.inner;
+        let bump = format!(
+            "UPDATE {} SET value = (value::BIGINT + 1)::TEXT WHERE key = 'data_version'",
+            inner.t("meta")
+        );
+        crate::pg_shim::rt_block(async {
+            let mut tx = inner.pool.begin().await?;
+            sqlx::query("SET TRANSACTION READ WRITE")
+                .execute(&mut *tx)
+                .await?;
+            let out = body(&mut tx, inner).await?;
+            sqlx::query(&bump).execute(&mut *tx).await?;
+            tx.commit().await?;
+            Ok(out)
+        })
+        .map_err(pg_err)
+    }
+
+    fn count(&self, table: &str) -> Result<u64> {
+        let inner = &*self.inner;
+        let sql = format!("SELECT COUNT(*) FROM {}", inner.t(table));
+        let n: i64 = crate::pg_shim::rt_block(sqlx::query_scalar(&sql).fetch_one(&inner.pool))
+            .map_err(pg_err)?;
+        Ok(n as u64)
+    }
+}
+
+async fn upsert_typed(
+    c: &mut sqlx::PgConnection,
+    inner: &Inner,
+    e: &TypedXEdge,
+) -> std::result::Result<(), sqlx::Error> {
+    let sql = format!(
+        "INSERT INTO {} ({TYPED_COLS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+         ON CONFLICT (src_store, src_id, tgt_store, tgt_id, rel, owner)
+         DO UPDATE SET src_epoch = EXCLUDED.src_epoch, tgt_epoch = EXCLUDED.tgt_epoch,
+                       confidence = EXCLUDED.confidence, meta = EXCLUDED.meta",
+        inner.t("typed_xedges")
+    );
+    sqlx::query(&sql)
+        .bind(&e.source.engine)
+        .bind(&e.source.stable_id)
+        .bind(e.source.epoch as i64)
+        .bind(&e.target.engine)
+        .bind(&e.target.stable_id)
+        .bind(e.target.epoch as i64)
+        .bind(&e.rel)
+        .bind(&e.owner)
+        .bind(e.confidence as f64)
+        .bind(&e.meta)
+        .execute(c)
+        .await?;
+    Ok(())
+}
+
+impl XedgeWrite for PgXedgeStore {
+    fn schema_version(&self) -> Result<i64> {
+        let inner = &*self.inner;
+        let sql = format!(
+            "SELECT value FROM {} WHERE key = 'XEDGE_SCHEMA_VERSION'",
+            inner.t("meta")
+        );
+        let v: Option<String> =
+            crate::pg_shim::rt_block(sqlx::query_scalar(&sql).fetch_optional(&inner.pool))
+                .map_err(pg_err)?;
+        Ok(v.and_then(|s| s.parse().ok()).unwrap_or(0))
+    }
+
+    fn put_edge(&self, edge: &XEdge) -> Result<()> {
+        let edge = edge.clone();
+        self.write(move |c, inner| {
+            Box::pin(async move {
+                let sql = format!(
+                    "INSERT INTO {} ({PLAIN_COLS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                     ON CONFLICT (src_engine, src_id, src_epoch, tgt_engine, tgt_id, tgt_epoch, rel)
+                     DO UPDATE SET confidence = EXCLUDED.confidence, provenance = EXCLUDED.provenance",
+                    inner.t("xedges")
+                );
+                sqlx::query(&sql)
+                    .bind(&edge.source.engine)
+                    .bind(&edge.source.stable_id)
+                    .bind(edge.source.epoch as i64)
+                    .bind(&edge.target.engine)
+                    .bind(&edge.target.stable_id)
+                    .bind(edge.target.epoch as i64)
+                    .bind(&edge.rel)
+                    .bind(edge.confidence as f64)
+                    .bind(&edge.provenance)
+                    .execute(c)
+                    .await?;
+                Ok(())
+            })
+        })
+    }
+
+    fn len(&self) -> Result<u64> {
+        self.count("xedges")
+    }
+
+    fn delete_by_src_id(&self, src_engine: &str, src_id: &str) -> Result<u64> {
+        let (engine, id) = (src_engine.to_string(), src_id.to_string());
+        self.write(move |c, inner| {
+            Box::pin(async move {
+                let sql = format!(
+                    "DELETE FROM {} WHERE src_engine = $1 AND src_id = $2",
+                    inner.t("xedges")
+                );
+                let r = sqlx::query(&sql).bind(&engine).bind(&id).execute(c).await?;
+                Ok(r.rows_affected())
+            })
+        })
+    }
+
+    fn put_typed(&self, e: &TypedXEdge) -> Result<()> {
+        check_typed(e)?;
+        let e = e.clone();
+        self.write(move |c, inner| Box::pin(async move { upsert_typed(c, inner, &e).await }))
+    }
+
+    fn put_typed_batch(&self, edges: &[TypedXEdge]) -> Result<()> {
+        for e in edges {
+            check_typed(e)?;
+        }
+        if edges.is_empty() {
+            return Ok(());
+        }
+        let edges = edges.to_vec();
+        self.write(move |c, inner| {
+            Box::pin(async move {
+                for e in &edges {
+                    upsert_typed(&mut *c, inner, e).await?;
+                }
+                Ok(())
+            })
+        })
+    }
+
+    fn delete_typed_by_owners(&self, owners: &[String]) -> Result<u64> {
+        if owners.is_empty() {
+            return Ok(0);
+        }
+        let owners = owners.to_vec();
+        self.write(move |c, inner| {
+            Box::pin(async move {
+                let sql = format!(
+                    "DELETE FROM {} WHERE owner = ANY($1)",
+                    inner.t("typed_xedges")
+                );
+                let r = sqlx::query(&sql).bind(&owners).execute(c).await?;
+                Ok(r.rows_affected())
+            })
+        })
+    }
+
+    fn delete_typed_by_owner(&self, owner: &str) -> Result<u64> {
+        self.delete_typed_by_owners(&[owner.to_string()])
+    }
+
+    fn typed_len(&self) -> Result<u64> {
+        self.count("typed_xedges")
+    }
+
+    fn reader(&self) -> Arc<dyn XedgeRead> {
+        Arc::new(PgXedgeReader {
+            inner: Arc::clone(&self.inner),
+        })
+    }
+}
+
+fn row_to_plain(r: &sqlx::postgres::PgRow) -> std::result::Result<XEdge, sqlx::Error> {
+    Ok(XEdge {
+        source: Endpoint::new(
+            r.try_get::<String, _>(0)?,
+            r.try_get::<String, _>(1)?,
+            r.try_get::<i64, _>(2)? as u64,
+        ),
+        target: Endpoint::new(
+            r.try_get::<String, _>(3)?,
+            r.try_get::<String, _>(4)?,
+            r.try_get::<i64, _>(5)? as u64,
+        ),
+        rel: r.try_get(6)?,
+        confidence: r.try_get::<f64, _>(7)? as f32,
+        provenance: r.try_get(8)?,
+    })
+}
+
+fn row_to_typed(r: &sqlx::postgres::PgRow) -> std::result::Result<TypedXEdge, sqlx::Error> {
+    Ok(TypedXEdge {
+        source: Endpoint::new(
+            r.try_get::<String, _>(0)?,
+            r.try_get::<String, _>(1)?,
+            r.try_get::<i64, _>(2)? as u64,
+        ),
+        target: Endpoint::new(
+            r.try_get::<String, _>(3)?,
+            r.try_get::<String, _>(4)?,
+            r.try_get::<i64, _>(5)? as u64,
+        ),
+        rel: r.try_get(6)?,
+        owner: r.try_get(7)?,
+        confidence: r.try_get::<f64, _>(8)? as f32,
+        meta: r.try_get(9)?,
+    })
+}
+
+fn limit_i64(limit: usize) -> i64 {
+    limit.min(i64::MAX as usize) as i64
+}
+
+impl PgXedgeReader {
+    fn plain_by(
+        &self,
+        engine_col: &str,
+        id_col: &str,
+        engine: &str,
+        id: &str,
+        rels: &[&str],
+    ) -> Result<Vec<XEdge>> {
+        let inner = &*self.inner;
+        let rels: Vec<String> = rels.iter().map(|r| r.to_string()).collect();
+        let sql = format!(
+            "SELECT {PLAIN_COLS} FROM {} WHERE {engine_col} = $1 AND {id_col} = $2
+             AND (cardinality($3::TEXT[]) = 0 OR rel = ANY($3))",
+            inner.t("xedges")
+        );
+        let rows = crate::pg_shim::rt_block(
+            sqlx::query(&sql)
+                .bind(engine)
+                .bind(id)
+                .bind(&rels)
+                .fetch_all(&inner.pool),
+        )
+        .map_err(pg_err)?;
+        rows.iter()
+            .map(|r| row_to_plain(r).map_err(pg_err))
+            .collect()
+    }
+
+    fn typed_by(
+        &self,
+        store_col: &str,
+        id_col: &str,
+        store: &str,
+        id: &str,
+        rels: &[&str],
+        limit: usize,
+    ) -> Result<Vec<TypedXEdge>> {
+        let inner = &*self.inner;
+        let rels: Vec<String> = rels.iter().map(|r| r.to_string()).collect();
+        let sql = format!(
+            "SELECT {TYPED_COLS} FROM {} WHERE {store_col} = $1 AND {id_col} = $2
+             AND (cardinality($3::TEXT[]) = 0 OR rel = ANY($3)) {ORDER_TYPED} LIMIT $4",
+            inner.t("typed_xedges")
+        );
+        let rows = crate::pg_shim::rt_block(
+            sqlx::query(&sql)
+                .bind(store)
+                .bind(id)
+                .bind(&rels)
+                .bind(limit_i64(limit))
+                .fetch_all(&inner.pool),
+        )
+        .map_err(pg_err)?;
+        rows.iter()
+            .map(|r| row_to_typed(r).map_err(pg_err))
+            .collect()
+    }
+}
+
+impl XedgeRead for PgXedgeReader {
+    fn in_edges(&self, engine: &str, id: &str, rels: &[&str]) -> Result<Vec<XEdge>> {
+        self.plain_by("tgt_engine", "tgt_id", engine, id, rels)
+    }
+
+    fn out_edges(&self, engine: &str, id: &str, rels: &[&str]) -> Result<Vec<XEdge>> {
+        self.plain_by("src_engine", "src_id", engine, id, rels)
+    }
+
+    fn typed_out(
+        &self,
+        store: &str,
+        id: &str,
+        rels: &[&str],
+        limit: usize,
+    ) -> Result<Vec<TypedXEdge>> {
+        self.typed_by("src_store", "src_id", store, id, rels, limit)
+    }
+
+    fn typed_in(
+        &self,
+        store: &str,
+        id: &str,
+        rels: &[&str],
+        limit: usize,
+    ) -> Result<Vec<TypedXEdge>> {
+        self.typed_by("tgt_store", "tgt_id", store, id, rels, limit)
+    }
+
+    fn has_link(&self, engine: &str, id: &str) -> Result<bool> {
+        let inner = &*self.inner;
+        let sql = format!(
+            "SELECT EXISTS (SELECT 1 FROM {x} WHERE (tgt_engine = $1 AND tgt_id = $2)
+                                                 OR (src_engine = $1 AND src_id = $2))
+                 OR EXISTS (SELECT 1 FROM {t} WHERE (tgt_store = $1 AND tgt_id = $2)
+                                                 OR (src_store = $1 AND src_id = $2))",
+            x = inner.t("xedges"),
+            t = inner.t("typed_xedges")
+        );
+        crate::pg_shim::rt_block(
+            sqlx::query_scalar::<_, bool>(&sql)
+                .bind(engine)
+                .bind(id)
+                .fetch_one(&inner.pool),
+        )
+        .map_err(pg_err)
+    }
+
+    fn data_version(&self) -> Result<u64> {
+        let inner = &*self.inner;
+        let sql = format!(
+            "SELECT value FROM {} WHERE key = 'data_version'",
+            inner.t("meta")
+        );
+        let v: String = crate::pg_shim::rt_block(sqlx::query_scalar(&sql).fetch_one(&inner.pool))
+            .map_err(pg_err)?;
+        v.parse()
+            .map_err(|e| Error::Invalid(format!("xedge (postgres): data_version {v:?}: {e}")))
+    }
+
+    fn typed_owners_with_prefix(&self, prefix: &str, limit: usize) -> Result<Vec<String>> {
+        let upper = prefix_upper(prefix).ok_or_else(|| {
+            Error::Invalid(format!(
+                "typed xedge: owner prefix {prefix:?} must end in printable ASCII"
+            ))
+        })?;
+        let inner = &*self.inner;
+        let sql = format!(
+            "SELECT DISTINCT owner FROM {} WHERE owner >= $1 AND owner < $2 ORDER BY owner LIMIT $3",
+            inner.t("typed_xedges")
+        );
+        crate::pg_shim::rt_block(
+            sqlx::query_scalar::<_, String>(&sql)
+                .bind(prefix)
+                .bind(&upper)
+                .bind(limit_i64(limit))
+                .fetch_all(&inner.pool),
+        )
+        .map_err(pg_err)
+    }
+
+    fn typed_by_owner(&self, owner: &str) -> Result<Vec<TypedXEdge>> {
+        let inner = &*self.inner;
+        let sql = format!(
+            "SELECT {TYPED_COLS} FROM {} WHERE owner = $1 {ORDER_TYPED}",
+            inner.t("typed_xedges")
+        );
+        let rows = crate::pg_shim::rt_block(sqlx::query(&sql).bind(owner).fetch_all(&inner.pool))
+            .map_err(pg_err)?;
+        rows.iter()
+            .map(|r| row_to_typed(r).map_err(pg_err))
+            .collect()
+    }
+}

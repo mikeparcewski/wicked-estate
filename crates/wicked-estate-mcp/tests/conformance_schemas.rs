@@ -146,10 +146,10 @@ fn tools_list_map_with_domains() -> HashMap<String, Value> {
     );
     let mut memory = MemoryEngine::open(memory_path.to_str().unwrap())
         .expect("memory_v0121.db: open must succeed")
-        .with_xedge_store(Arc::clone(&xedge));
+        .with_xedge_store(xedge.clone());
     let mut knowledge = KnowledgeEngine::open(knowledge_path.to_str().unwrap())
         .expect("knowledge_v0121.db: open must succeed")
-        .with_xedge_store(Arc::clone(&xedge));
+        .with_xedge_store(xedge.clone());
 
     let ctx = McpContext::default();
     let req = json!({
