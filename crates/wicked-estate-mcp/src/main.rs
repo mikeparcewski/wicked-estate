@@ -145,6 +145,9 @@ fn ensure_store_dir(spec: &str) -> std::io::Result<()> {
 /// opened read-only: a hot journal, a WAL graph whose `-shm` cannot be created) is refused with the
 /// reason; whoever owns the graph migrates it on its next write. A Postgres graph is opened with
 /// no DDL and no write, and a schema that holds no store is refused, never created.
+///
+/// A Postgres graph that holds text written before secret redaction (#405) is refused too:
+/// unlike SQLite, its reads do not withhold that text, so serving it could disclose a secret.
 fn open_graph(
     spec: &str,
     read_only: bool,
@@ -162,7 +165,7 @@ fn open_graph(
     } else {
         wicked_estate_store::open_store_ext(spec)
     };
-    opened.map_err(|e| {
+    let store = opened.map_err(|e| {
         let shown = wicked_estate_store::display_spec(spec);
         let err = wicked_estate_store::scrub_spec(&e.to_string(), spec);
         if read_only {
@@ -177,7 +180,18 @@ fn open_graph(
                  it until it opens"
             )
         }
-    })
+    })?;
+    if matches!(StoreBackend::parse(spec), StoreBackend::Postgres { .. })
+        && store.redaction_pending()
+    {
+        return Err(format!(
+            "the Postgres graph at '{}' holds text written before secret redaction (#405), and a \
+             Postgres graph cannot withhold it on read. Re-index the repo into a new schema; \
+             nothing is answered from this one",
+            wicked_estate_store::display_spec(spec)
+        ));
+    }
+    Ok(store)
 }
 
 /// `scheme:` = two or more scheme chars before the colon (`sqlite:`, `postgres://`), so a
@@ -331,6 +345,10 @@ async fn serve() -> Result<()> {
     };
     // The graph's file when it is a SQLite graph on disk: the mtime watch and the vector store
     // read it. `None` for `:memory:`, a refused graph and a server-side store.
+    let graph_in_memory = matches!(
+        StoreBackend::parse(&db_path),
+        StoreBackend::Sqlite { ref path } if path == ":memory:"
+    );
     let graph_file: Option<String> = match StoreBackend::parse(&db_path) {
         StoreBackend::Sqlite { path } if graph_refused.is_none() && path != ":memory:" => {
             Some(path)
@@ -351,7 +369,7 @@ async fn serve() -> Result<()> {
     // (#351) Freshness is measured per call, after the response cache, by one probe that owns
     // its own store handle (the dispatch path holds only `&dyn GraphRead`), opened the way the
     // graph was. Best-effort: a probe with no readable graph states "unknown".
-    let freshness_store = if graph_refused.is_some() || db_path == ":memory:" {
+    let freshness_store = if graph_refused.is_some() || graph_in_memory {
         None
     } else {
         match open_graph(&db_path, read_only) {
@@ -395,7 +413,7 @@ async fn serve() -> Result<()> {
     // fails to open is reported the same way, never swallowed.
     let mut semantic_unavailable: Option<String> = None;
     let semantic: Option<std::sync::Arc<wicked_estate_retrieve::SemanticSearch>> =
-        if graph_refused.is_some() || db_path == ":memory:" {
+        if graph_refused.is_some() || graph_in_memory {
             None
         } else if !wicked_estate_core::GraphRead::capabilities(sync_store.as_ref()).vector_search {
             semantic_unavailable = Some(
@@ -840,8 +858,15 @@ async fn serve() -> Result<()> {
             });
         }
 
-        // Store in cache (tools/call only; skip notifications which return null).
-        if let Some(key) = cache_key {
+        // Store in cache (tools/call only; skip notifications which return null). An error or a
+        // refusal is never cached: it may be transient (a pool timeout), and on a team store the
+        // L2 row would serve it to every session until the next index.
+        let failed = resp.get("error").is_some()
+            || resp
+                .pointer("/result/isError")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        if let Some(key) = cache_key.filter(|_| !failed) {
             request_cache.insert(key.clone(), resp.clone());
             // L2 — persist to the graph store for cross-restart reuse; best-effort. A read-only
             // server writes nothing, its cache included.

@@ -28,6 +28,14 @@ fn url() -> Option<String> {
     }
 }
 
+/// The URL's password in its `:password@` form, which ordinary output never contains.
+fn url_password(url: &str) -> Option<String> {
+    url.split_once("://")
+        .and_then(|(_, rest)| rest.split_once('@'))
+        .and_then(|(userinfo, _)| userinfo.split_once(':'))
+        .map(|(_, p)| format!(":{p}@"))
+}
+
 fn spec(url: &str, schema: &str) -> String {
     let sep = if url.contains('?') { '&' } else { '?' };
     format!("{url}{sep}schema={schema}")
@@ -91,12 +99,16 @@ impl Admin {
             .is_empty()
     }
 
-    /// Everything a server could write to the database: the schemas, `schema`'s tables and
-    /// indexes, and every table's rows (count and an md5 of the rows in a fixed order).
+    /// Everything a server could write to the database: this run's schemas (other suites on the
+    /// same database name theirs differently), `schema`'s tables and indexes, and every table's
+    /// rows (count and an md5 of the rows in a fixed order).
     fn fingerprint(&self, schema: &str) -> Vec<String> {
-        let mut out = self.texts(
-            "SELECT 'schemas=' || string_agg(nspname::text, ',' ORDER BY nspname) FROM pg_namespace",
-        );
+        let prefix = schema_name("");
+        let mut out = self.texts(&format!(
+            "SELECT 'schemas=' || coalesce(string_agg(nspname::text, ',' ORDER BY nspname), '') \
+             FROM pg_namespace WHERE left(nspname, {}) = '{prefix}'",
+            prefix.len()
+        ));
         out.extend(self.texts(&format!(
             "SELECT 'index=' || indexname::text FROM pg_indexes WHERE schemaname = '{schema}' \
              ORDER BY indexname"
@@ -290,6 +302,7 @@ fn a_writable_server_serves_a_postgres_graph() {
             call("ExportScope", export_args()),
             call("SearchEntity", search_args("NoSuchSymbol")),
             call("SemanticSearch", json!({ "query": "order" })),
+            call("SearchEntity", json!({ "name": 5 })),
         ],
     );
     let hit = payload(&r.responses[2]);
@@ -321,19 +334,42 @@ fn a_writable_server_serves_a_postgres_graph() {
         "{refused}"
     );
 
-    // A2: the response cache row is in the Postgres graph store.
-    let store = wicked_estate_store::open_store_ext(&spec).unwrap();
+    // A2: the response cache row is in the Postgres graph store; a refused call is not cached
+    // (on a team store the row would answer every session until the next index).
+    let mut store = wicked_estate_store::open_store_ext(&spec).unwrap();
     let key = wicked_estate_mcp::response_cache_key("SearchEntity", &search_args("Order"));
     let cached = store
         .cache_get_key(&key)
         .expect("the L2 cache row for SearchEntity is in the Postgres store");
     assert!(cached.contains("Order"), "{cached}");
-    let password = url
-        .split_once("://")
-        .and_then(|(_, rest)| rest.split_once('@'))
-        .and_then(|(userinfo, _)| userinfo.split_once(':'))
-        .map(|(_, p)| format!(":{p}@"));
-    if let Some(p) = password {
+    assert_eq!(
+        r.responses[6]["result"]["isError"],
+        json!(true),
+        "{}",
+        r.responses[6]
+    );
+    let bad = wicked_estate_mcp::response_cache_key("SearchEntity", &json!({ "name": 5 }));
+    assert_eq!(store.cache_get_key(&bad), None, "a refused call was cached");
+
+    // A2: a new process answers from the L2 row: replace it with a marked answer and ask again.
+    let mut marked: Value = serde_json::from_str(&cached).unwrap();
+    marked["result"]["content"][0]["text"] = json!(
+        json!({ "resolved": true, "matches": [], "l2_marker": "from-the-cache" }).to_string()
+    );
+    store.cache_put_key(&key, &marked.to_string());
+    let again = run(
+        home.path(),
+        &["--db", &spec],
+        &[],
+        &[initialize(), call("SearchEntity", search_args("Order"))],
+    );
+    assert_eq!(
+        payload(&again.responses[1])["l2_marker"],
+        json!("from-the-cache"),
+        "the second process did not answer from the L2 cache: {}",
+        again.responses[1]
+    );
+    if let Some(p) = url_password(&url) {
         let all = format!("{}\n{:?}", r.stderr, r.responses);
         assert!(!all.contains(&p), "the store URL credential leaked");
     }
@@ -454,4 +490,50 @@ fn a_readonly_server_never_creates_a_missing_schema() {
         !admin.schema_exists(&schema),
         "a --readonly server created the schema"
     );
+    if let Some(p) = url_password(&url) {
+        let all = format!("{}\n{:?}", r.stderr, r.responses);
+        assert!(!all.contains(&p), "the store URL credential leaked");
+    }
+}
+
+/// A Postgres graph that holds text written before secret redaction (#405) is refused: its reads
+/// do not withhold that text the way SQLite's do, so it is never served.
+#[test]
+fn a_postgres_graph_pending_redaction_is_refused() {
+    let Some(url) = url() else { return };
+    let admin = Admin::leased(&url);
+    let schema = schema_name("pending");
+    admin.drop_schema(&schema);
+    let spec = spec(&url, &schema);
+    seed(&spec);
+    // An older build's graph: an indexed root and no redaction epoch.
+    admin.exec(&format!(
+        "INSERT INTO \"{schema}\".meta(k, v) VALUES ('indexed_root', '/repo') \
+         ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v"
+    ));
+    admin.exec(&format!(
+        "DELETE FROM \"{schema}\".meta WHERE k = 'redaction_epoch'"
+    ));
+    let home = tempfile::tempdir().unwrap();
+    for args in [
+        vec!["--db", spec.as_str()],
+        vec!["--readonly", "--db", spec.as_str()],
+    ] {
+        let r = run(
+            home.path(),
+            &args,
+            &[],
+            &[initialize(), call("SearchEntity", search_args("Order"))],
+        );
+        let refused = r.responses[1].to_string();
+        assert!(
+            refused.contains("refused") && refused.contains("before secret redaction"),
+            "{args:?}: {refused}"
+        );
+        assert!(
+            !refused.contains("\"resolved\""),
+            "{args:?}: answered: {refused}"
+        );
+    }
+    admin.drop_schema(&schema);
 }

@@ -657,6 +657,10 @@ pub struct PostgresStore {
     /// the store follows the single-writer contract, so the lock is uncontended. Dropping
     /// the store mid-batch rolls the transaction back (sqlx `Transaction` drop semantics).
     batch: std::sync::Mutex<Option<sqlx::Transaction<'static, sqlx::Postgres>>>,
+    /// The thread whose [`PostgresStore::read_snapshot`] transaction is in the batch slot (`None`
+    /// when the slot holds a batch, which `&mut self` owns). Only that thread's statements ride
+    /// it; another thread sharing the handle reads on pooled connections. Locked after `batch`.
+    snapshot_owner: std::sync::Mutex<Option<std::thread::ThreadId>>,
     history_enabled: bool,
 }
 
@@ -847,6 +851,7 @@ impl PostgresStore {
             read_only,
             redaction_guard: std::sync::Mutex::new(None),
             batch: std::sync::Mutex::new(None),
+            snapshot_owner: std::sync::Mutex::new(None),
             history_enabled: false,
         }
     }
@@ -887,41 +892,73 @@ impl PostgresStore {
     }
 
     /// Run `f` on ONE read snapshot (A4, wicked-garden#1652): a `REPEATABLE READ, READ ONLY`
-    /// transaction placed in the batch slot, so every statement `f`'s reads make rides it and sees
-    /// the store as of its first statement, whatever another connection commits meanwhile. Inside
-    /// an open batch `f` simply runs in it. The slot's lock is never held while `f` runs (each
-    /// method takes it per statement: acquire late, drop early), and the transaction leaves the
-    /// slot when `f` returns or unwinds, so the store never keeps reading an old snapshot.
+    /// transaction placed in the batch slot, so every statement `f`'s reads make on this thread
+    /// rides it and sees the store as of its first statement, whatever another connection commits
+    /// meanwhile. The slot's lock is never held while `f` runs (each method takes it per statement:
+    /// acquire late, drop early), and the transaction leaves the slot when `f` returns or unwinds,
+    /// so the store never keeps reading an old snapshot.
+    ///
+    /// Inside an open batch, or inside this thread's own snapshot, `f` simply runs in it; a batch
+    /// is `READ COMMITTED`, so there `f` sees what other connections commit. While another thread
+    /// sharing this handle holds a snapshot, the call is refused (give each thread its own handle)
+    /// and that thread's plain reads use pooled connections, never the snapshot.
     pub fn read_snapshot<R>(&self, f: impl FnOnce(&Self) -> R) -> Result<R> {
-        let open = self
-            .batch
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some();
-        if open {
-            return Ok(f(self));
+        let me = std::thread::current().id();
+        {
+            let mut slot = self
+                .batch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot.is_some() {
+                let owner = *self
+                    .snapshot_owner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if owner.is_some_and(|t| t != me) {
+                    return Err(Error::Invalid(
+                        "this store handle's read snapshot is held by another thread; give each \
+                         thread its own handle"
+                            .into(),
+                    ));
+                }
+                drop(slot);
+                return Ok(f(self));
+            }
+            // Begun under the slot lock, so two threads never both find it empty.
+            let tx = rt_block(async {
+                let mut tx = self.pool.begin().await?;
+                sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("SELECT set_config('search_path', $1, true)")
+                    .bind(&self.search_path)
+                    .execute(&mut *tx)
+                    .await?;
+                Ok::<_, sqlx::Error>(tx)
+            })
+            .map_err(st)?;
+            *slot = Some(tx);
+            *self
+                .snapshot_owner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(me);
         }
-        let tx = rt_block(async {
-            let mut tx = self.pool.begin().await?;
-            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("SELECT set_config('search_path', $1, true)")
-                .bind(&self.search_path)
-                .execute(&mut *tx)
-                .await?;
-            Ok::<_, sqlx::Error>(tx)
-        })
-        .map_err(st)?;
         /// Takes the snapshot out of the slot on every exit; an unwinding exit drops it, which
         /// rolls it back and returns the connection inside the process runtime.
-        struct Slot<'a>(&'a std::sync::Mutex<Option<sqlx::Transaction<'static, sqlx::Postgres>>>);
+        struct Slot<'a>(&'a PostgresStore);
         impl Slot<'_> {
             fn take(&self) -> Option<sqlx::Transaction<'static, sqlx::Postgres>> {
-                self.0
+                let mut slot = self
+                    .0
+                    .batch
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *self
+                    .0
+                    .snapshot_owner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                slot.take()
             }
         }
         impl Drop for Slot<'_> {
@@ -932,11 +969,7 @@ impl PostgresStore {
                 }
             }
         }
-        *self
-            .batch
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx);
-        let slot = Slot(&self.batch);
+        let slot = Slot(self);
         let r = f(self);
         if let Some(tx) = slot.take() {
             rt_block(tx.commit()).map_err(st)?;
@@ -955,7 +988,15 @@ impl PostgresStore {
             .batch
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.is_some() {
+        // A batch (no snapshot owner) or this thread's own snapshot; another thread's snapshot is
+        // not this statement's.
+        let mine = || {
+            self.snapshot_owner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none_or(|t| t == std::thread::current().id())
+        };
+        if guard.is_some() && mine() {
             return Ok(ConnHandle::Tx(guard));
         }
         drop(guard);

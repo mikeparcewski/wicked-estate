@@ -1680,9 +1680,9 @@ fn explicit_spec_warning(
             Some(format!(
                 "WICKED_RUNTIME=team is set, but {named} outranks it: this process serves that \
                  LOCAL store, NOT the shared team store{url_state}. Without the explicit store \
-                 (--db), the team profile applies (the MCP server cannot serve a Postgres store \
-                 yet, so it then refuses to start). To keep this store and silence this warning, \
-                 set WICKED_RUNTIME=local."
+                 (--db), the team profile applies (the MCP server then serves the team code \
+                 graph; its memory and knowledge stay local). To keep this store and silence \
+                 this warning, set WICKED_RUNTIME=local."
             ))
         }
         Some(other) => Some(format!(
@@ -1920,8 +1920,10 @@ pub trait GraphStoreMutExt: GraphStore {
 
     /// Run `f` on ONE read snapshot of the store (wicked-garden#1652): every read `f` makes sees
     /// the store as it was when the snapshot began, whatever another connection or process commits
-    /// meanwhile. Inside an open batch `f` simply runs in it. A backend without snapshots refuses,
-    /// and the caller then refuses its answer (an `ExportScope` is never served from mixed reads).
+    /// meanwhile. Inside an open batch `f` simply runs in it, at the batch's isolation (Postgres
+    /// batches are `READ COMMITTED`, so there `f` does see other connections' commits). A backend
+    /// without snapshots refuses, and the caller then refuses its answer (an `ExportScope` is
+    /// never served from mixed reads).
     fn with_read_snapshot(
         &self,
         _f: &mut dyn FnMut(&dyn GraphStoreMutExt),

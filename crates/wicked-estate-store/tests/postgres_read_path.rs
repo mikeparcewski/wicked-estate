@@ -171,6 +171,62 @@ fn a_read_snapshot_does_not_see_a_write_committed_inside_it() {
     admin.drop_schema(&schema);
 }
 
+/// A4: one handle shared by two threads. While thread A holds a snapshot, thread B's own snapshot
+/// is refused (it would ride A's transaction and lose it when A ends), and B's plain reads use a
+/// pooled connection, so they see a commit A's snapshot does not. A's snapshot stays intact.
+#[test]
+fn a_snapshot_belongs_to_the_thread_that_took_it() {
+    let Some(url) = url() else { return };
+    let admin = Admin::new(&url);
+    let schema = schema_name("snap_threads");
+    admin.drop_schema(&schema);
+    let name = wicked_estate_store::PgSchema::parse(&schema).expect("schema name");
+
+    within("shared-handle snapshot", move || {
+        use std::sync::{Arc, Barrier};
+        let mut writer = wicked_estate_store::PostgresStore::open(&url, &name).expect("writer");
+        writer.meta_set("probe", "before").expect("seed");
+        let shared =
+            Arc::new(wicked_estate_store::PostgresStore::open(&url, &name).expect("shared"));
+        let (inside, done) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+        let a = {
+            let (shared, inside, done) = (shared.clone(), inside.clone(), done.clone());
+            std::thread::spawn(move || {
+                shared
+                    .read_snapshot(|s| {
+                        let first = s.meta_get("probe").unwrap();
+                        inside.wait();
+                        done.wait();
+                        (first, s.meta_get("probe").unwrap())
+                    })
+                    .expect("thread A's snapshot")
+            })
+        };
+        inside.wait();
+        let refused = shared.read_snapshot(|_| ());
+        writer.meta_set("probe", "after").expect("commit");
+        let plain = shared.meta_get("probe").unwrap();
+        done.wait();
+        let (first, second) = a.join().expect("thread A");
+        assert!(
+            refused.is_err(),
+            "a second thread's snapshot rode the first thread's transaction"
+        );
+        assert_eq!(
+            plain.as_deref(),
+            Some("after"),
+            "a plain read on another thread rode the snapshot"
+        );
+        assert_eq!(first.as_deref(), Some("before"));
+        assert_eq!(
+            second.as_deref(),
+            Some("before"),
+            "thread A's snapshot saw a commit made inside it"
+        );
+    });
+    admin.drop_schema(&schema);
+}
+
 /// A4: a snapshot whose closure panics leaves no transaction in the batch slot, so the store
 /// still reads fresh and writes afterwards.
 #[test]
