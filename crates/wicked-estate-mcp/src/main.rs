@@ -108,8 +108,9 @@ fn read_only_store(spec: String, read_only: bool, store: &str) -> String {
         return spec;
     }
     eprintln!(
-        "[wicked-estate] read-only: no {store} store at '{spec}'; serving it empty in memory \
-         (a read-only server creates no file)"
+        "[wicked-estate] read-only: no {store} store at '{}'; serving it empty in memory \
+         (a read-only server creates no file)",
+        wicked_estate_store::display_spec(&spec)
     );
     ":memory:".to_string()
 }
@@ -170,8 +171,9 @@ fn readonly_graph(read_only: bool, spec: &str) -> ReadonlyGraph {
     // SQLite opens a `file:` URI itself, so the writer opens would reach the graph (codex r2 #5).
     if spec.starts_with("file:") {
         return ReadonlyGraph::Refuse(format!(
-            "a read-only server does not open a `file:` URI graph ('{spec}'); pass its path. \
-             Nothing was opened"
+            "a read-only server does not open a `file:` URI graph ('{}'); pass its path. \
+             Nothing was opened",
+            wicked_estate_store::display_spec(spec)
         ));
     }
     if is_scheme_spec(spec) && !spec.starts_with("sqlite://") {
@@ -188,9 +190,10 @@ fn readonly_graph(read_only: bool, spec: &str) -> ReadonlyGraph {
     match SqliteStore::open_readonly_current(&path) {
         Ok(store) => ReadonlyGraph::Serve(path, store),
         Err(e) => ReadonlyGraph::Refuse(format!(
-            "the graph at '{path}' is not served read-only ({e}). If its schema is older, a \
+            "the graph at '{}' is not served read-only ({e}). If its schema is older, a \
              writer must re-index or migrate it (its owner does on its next write). Nothing was \
-             written"
+             written",
+            wicked_estate_store::display_spec(&path)
         )),
     }
 }
@@ -344,7 +347,13 @@ async fn serve() -> Result<()> {
     } else {
         wicked_estate::open_async_store(&db_path)
     }
-    .with_context(|| format!("failed to open async store at '{db_path}'"))?;
+    .map_err(|e| anyhow::anyhow!(wicked_estate_store::scrub_spec(&e.to_string(), &db_path)))
+    .with_context(|| {
+        format!(
+            "failed to open async store at '{}'",
+            wicked_estate_store::display_spec(&db_path)
+        )
+    })?;
 
     let otel_sink = wicked_estate_observe::init_sink_from_env();
     let otel_resource = wicked_estate_core::observability::Resource::service(
@@ -471,7 +480,7 @@ async fn serve() -> Result<()> {
                         "Store path collision: '{}' and '{}' both resolve to '{}'",
                         real[i].0,
                         real[j].0,
-                        real[i].1.display()
+                        wicked_estate_store::display_spec(&real[i].1.to_string_lossy())
                     );
                 }
             }
@@ -487,19 +496,37 @@ async fn serve() -> Result<()> {
                 ("knowledge", &knowledge_path),
             ] {
                 ensure_store_dir(path).map_err(|e| {
-                    anyhow::anyhow!("{store} store directory could not be created ({path}): {e}")
+                    anyhow::anyhow!(
+                        "{store} store directory could not be created ({}): {e}",
+                        wicked_estate_store::display_spec(path)
+                    )
                 })?;
             }
         }
-        let xedge = std::sync::Arc::new(
-            XedgeStore::open(&xedge_path)
-                .map_err(|e| anyhow::anyhow!("xedge store unavailable ({xedge_path}): {e}"))?,
-        );
+        let xedge = std::sync::Arc::new(XedgeStore::open(&xedge_path).map_err(|e| {
+            anyhow::anyhow!(
+                "xedge store unavailable ({}): {}",
+                wicked_estate_store::display_spec(&xedge_path),
+                wicked_estate_store::scrub_spec(&e.to_string(), &xedge_path)
+            )
+        })?);
         let mem_engine = MemoryEngine::open(&memory_path)
-            .map_err(|e| anyhow::anyhow!("memory store unavailable ({memory_path}): {e}"))?
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "memory store unavailable ({}): {}",
+                    wicked_estate_store::display_spec(&memory_path),
+                    wicked_estate_store::scrub_spec(&e.to_string(), &memory_path)
+                )
+            })?
             .with_xedge_store(std::sync::Arc::clone(&xedge));
         let know_engine = KnowledgeEngine::open(&knowledge_path)
-            .map_err(|e| anyhow::anyhow!("knowledge store unavailable ({knowledge_path}): {e}"))?
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "knowledge store unavailable ({}): {}",
+                    wicked_estate_store::display_spec(&knowledge_path),
+                    wicked_estate_store::scrub_spec(&e.to_string(), &knowledge_path)
+                )
+            })?
             .with_xedge_store(xedge);
         Ok((mem_engine, know_engine))
     })();

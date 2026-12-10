@@ -31,8 +31,9 @@ pub fn acquire(db_path: &str, command: &str, wait: Duration) -> Result<WriterLoc
             if matches!(f.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) =>
         {
             Err(Error::Invalid(format!(
-                "WRITER-BUSY: another estate writer holds {db_path} (waited {}s); `{command}` \
+                "WRITER-BUSY: another estate writer holds {} (waited {}s); `{command}` \
                  refused instead of interleaving writes",
+                crate::display_spec(db_path),
                 wait.as_secs()
             )))
         }

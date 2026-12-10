@@ -831,9 +831,10 @@ pub struct ServerStatus {
     /// The tools stay advertised; every call is refused with this reason, and the `initialize`
     /// `instructions` and the `tools/list` `_meta` carry it. `None` = the graph is served.
     pub graph_unavailable: Option<String>,
-    /// Set when an explicit `--db` outranks `WICKED_RUNTIME=team` (wicked-estate#725): the server
-    /// serves that local store, not the shared team store. Never silent: it rides the
-    /// `initialize` `instructions` and the `tools/list` `_meta`. Carries no URL or credential.
+    /// Set when an explicit `--db` outranks `WICKED_RUNTIME=team`, or an unrecognized
+    /// `WICKED_RUNTIME` value (wicked-estate#725): the server serves that store, not a shared team
+    /// store. Never silent: it rides the `initialize` `instructions` and the `tools/list` `_meta`.
+    /// Carries no URL or credential.
     pub store_profile_warning: Option<String>,
 }
 

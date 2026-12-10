@@ -1042,6 +1042,12 @@ fn st<E: std::fmt::Display>(e: E) -> Error {
     Error::Storage(e.to_string())
 }
 
+/// A failed open: SQLite names the spec it was handed, which can be a misplaced URL carrying a
+/// password, so it is shown as [`crate::display_spec`] shows it (wicked-estate#725).
+fn open_failed(path: &std::path::Path, e: rusqlite::Error) -> Error {
+    Error::Storage(crate::scrub_spec(&e.to_string(), &path.to_string_lossy()))
+}
+
 /// Escape a user-supplied string for use in an FTS5 `MATCH` expression.
 ///
 /// FTS5 phrase syntax: `"<term>"` treats the content as a phrase / prefix search and bypasses
@@ -1601,7 +1607,8 @@ impl SqliteStore {
     /// so a tighter bound is the backstop that keeps the log from outgrowing the database
     /// between explicit [`checkpoint_truncate`](Self::checkpoint_truncate) calls.
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
-        let conn = Connection::open(path).map_err(st)?;
+        let path = path.as_ref();
+        let conn = Connection::open(path).map_err(|e| open_failed(path, e))?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL; \
              PRAGMA synchronous=NORMAL; \
@@ -1660,11 +1667,12 @@ impl SqliteStore {
     /// Returns an error if the file does not already exist (there is no schema to create and
     /// nothing to read anyway).
     pub fn open_readonly(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        let path = path.as_ref();
         let conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
-        .map_err(st)?;
+        .map_err(|e| open_failed(path, e))?;
         // Tuning only — no schema DDL, no WAL pragma (WAL mode is set on the writer side; a
         // read-only connection rides the existing WAL automatically).
         conn.execute_batch(

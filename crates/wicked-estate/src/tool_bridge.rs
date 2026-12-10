@@ -680,8 +680,9 @@ pub fn run(cmd: &BridgedCommand, args: &[String], span: SpanEmitter<'_>) -> Resu
             [] => {
                 let (found, _) = super::name_miss(&mut *store, given);
                 anyhow::bail!(
-                    "{}: no symbol named {given:?} and no node with that id in {db}\n{}",
+                    "{}: no symbol named {given:?} and no node with that id in {}\n{}",
                     cmd.name,
+                    wicked_estate_store::display_spec(&db),
                     wicked_estate_retrieve::suggest::miss_text(given, &found).join("\n")
                 )
             }

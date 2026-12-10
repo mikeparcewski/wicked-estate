@@ -1536,12 +1536,64 @@ fn is_postgres_spec(spec: &str) -> bool {
     matches!(StoreBackend::parse(spec), StoreBackend::Postgres { .. })
 }
 
-/// How a warning names an explicit spec: a plain path verbatim, anything with a URL scheme only by
-/// its scheme (a URL can carry credentials).
-fn spec_for_display(spec: &str) -> String {
-    match spec.split_once("://") {
-        Some((scheme, _)) => format!("an explicit {scheme}:// store"),
-        None => format!("the explicit store '{spec}'"),
+/// What [`display_spec`] prints for a spec it will not show.
+const HIDDEN_SPEC: &str = "<store spec not shown: it may carry credentials>";
+
+/// A URI scheme name (RFC 3986: a letter, then letters, digits, `+`, `-`, `.`), at least two
+/// characters so a Windows drive letter (`C:`) is not one.
+fn is_scheme_name(s: &str) -> bool {
+    s.len() > 1
+        && s.starts_with(|c: char| c.is_ascii_alphabetic())
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// How a store spec is shown in any output: stdout, stderr, an error, a bus event or an MCP
+/// response (wicked-estate#725). A plain path is shown as it is. A `scheme://` URL is shown by its
+/// scheme only (`postgres://…`), because a URL can carry a user and password. Anything else that
+/// could hold a credential (a `scheme:` URI, a libpq `key=value` string, `user@host`, a `?query`)
+/// is not shown at all.
+pub fn display_spec(spec: &str) -> String {
+    if let Some((scheme, _)) = spec.split_once("://") {
+        return if is_scheme_name(scheme) {
+            format!("{scheme}://…")
+        } else {
+            HIDDEN_SPEC.to_string()
+        };
+    }
+    let scheme_prefixed = spec
+        .split_once(':')
+        .is_some_and(|(head, _)| is_scheme_name(head));
+    if scheme_prefixed || spec.contains(['@', '?', '=']) {
+        HIDDEN_SPEC.to_string()
+    } else {
+        spec.to_string()
+    }
+}
+
+/// `message` with every occurrence of `spec` shown as [`display_spec`] shows it: for an error a
+/// library built around the raw spec (SQLite's "unable to open database file: <path>").
+pub fn scrub_spec(message: &str, spec: &str) -> String {
+    let shown = display_spec(spec);
+    if spec.is_empty() || shown == spec {
+        message.to_string()
+    } else {
+        message.replace(spec, &shown)
+    }
+}
+
+/// How an error or warning names a `WICKED_RUNTIME` value: a plain profile-like name is quoted,
+/// anything else (a pasted URL, say) is not shown.
+fn display_profile(value: &str) -> String {
+    let plain = !value.is_empty()
+        && value.len() <= 32
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+    if plain {
+        format!("WICKED_RUNTIME='{value}'")
+    } else {
+        "WICKED_RUNTIME (its value is not shown: it is not a plain profile name)".to_string()
     }
 }
 
@@ -1552,7 +1604,7 @@ fn explicit_spec_warning(
     profile: Option<&str>,
     store_url: Option<&str>,
 ) -> Option<String> {
-    let named = spec_for_display(spec);
+    let named = format!("the explicit store '{}'", display_spec(spec));
     match profile {
         None | Some("local") => None,
         Some("team") if is_postgres_spec(spec) => None,
@@ -1566,15 +1618,16 @@ fn explicit_spec_warning(
             };
             Some(format!(
                 "WICKED_RUNTIME=team is set, but {named} outranks it: this process serves that \
-                 LOCAL store, NOT the shared team store{url_state}. To use the team store, drop \
-                 the explicit store (--db) and let WICKED_STORE_URL name it; to keep this store \
-                 and silence this warning, set WICKED_RUNTIME=local."
+                 LOCAL store, NOT the shared team store{url_state}. Without the explicit store \
+                 (--db), the team profile applies (the MCP server cannot serve a Postgres store \
+                 yet, so it then refuses to start). To keep this store and silence this warning, \
+                 set WICKED_RUNTIME=local."
             ))
         }
         Some(other) => Some(format!(
-            "WICKED_RUNTIME='{other}' is not a recognized runtime profile (expected 'local' or \
-             'team'); it is ignored because {named} outranks it. Without an explicit store this \
-             is an error."
+            "{} is not a recognized runtime profile (expected 'local' or 'team'); it is ignored \
+             because {named} outranks it. Without an explicit store this is an error.",
+            display_profile(other)
         )),
     }
 }
@@ -1630,15 +1683,16 @@ pub fn resolve_store_spec_from(
             if !(url.starts_with("postgres://") || url.starts_with("postgresql://")) {
                 return Err(Error::Invalid(format!(
                     "WICKED_RUNTIME=team requires a postgres:// (or postgresql://) \
-                     WICKED_STORE_URL — got '{url}'. The team profile is a self-hosted \
-                     shared Postgres, not a local file"
+                     WICKED_STORE_URL — got '{}'. The team profile is a self-hosted \
+                     shared Postgres, not a local file",
+                    display_spec(url)
                 )));
             }
             Ok(url.to_string())
         }
         Some(other) => Err(Error::Invalid(format!(
-            "WICKED_RUNTIME='{other}' is not a recognized runtime profile \
-             (expected 'local' or 'team')"
+            "{} is not a recognized runtime profile (expected 'local' or 'team')",
+            display_profile(other)
         ))),
     }?;
     Ok(ResolvedStore {
@@ -2946,6 +3000,81 @@ mod runtime_profile_tests {
                 "the team URL reached the warning: {w}"
             );
             assert!(!w.contains("@h/d"), "a URL reached the warning: {w}");
+        }
+        // Specs with no `://` that can still carry a credential: a libpq keyword string,
+        // user@host, a `scheme:` URI with a query.
+        for spec in [
+            "host=pg.internal user=wicked password=s3cr3t-pw dbname=estate", // ggignore: made-up test value
+            "wicked:s3cr3t-pw@pg.internal/estate",
+            "file:graph.db?key=s3cr3t-pw",
+        ] {
+            let w = resolved(spec, Some("team"), Some(PG))
+                .warning
+                .expect("warns");
+            assert!(
+                !w.contains("s3cr3t-pw"),
+                "a credential reached the warning: {w}"
+            );
+        }
+        // A credential-bearing value pasted into WICKED_RUNTIME itself.
+        let w = resolved("/repo/g.db", Some(secret_url), None)
+            .warning
+            .expect("an unrecognized profile warns");
+        assert!(
+            !w.contains("s3cr3t-pw"),
+            "WICKED_RUNTIME's value reached the warning: {w}"
+        );
+    }
+
+    #[test]
+    fn profile_errors_never_carry_a_url_or_its_credentials() {
+        let secret_url = "postgres://wicked:s3cr3t-pw@pg.internal:5432/estate"; // ggignore: made-up test value
+        let errors = [
+            // A non-postgres team URL with credentials.
+            resolve_store_spec_from(
+                None,
+                Some("team"),
+                Some("mysql://u:s3cr3t-pw@h/d"),
+                None,
+                DEFAULT,
+            ),
+            // A URL pasted into WICKED_RUNTIME.
+            resolve_store_spec_from(None, Some(secret_url), None, None, DEFAULT),
+        ];
+        for e in errors {
+            let e = e.unwrap_err().to_string();
+            assert!(
+                !e.contains("s3cr3t-pw"),
+                "a credential reached the error: {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn display_spec_shows_paths_and_hides_credentials() {
+        use super::display_spec;
+        for path in [
+            "/repo/.wicked-estate/graph.db",
+            "graph.db",
+            ":memory:",
+            r"C:\repo\graph.db",
+        ] {
+            assert_eq!(display_spec(path), path);
+        }
+        assert_eq!(
+            display_spec("postgres://u:s3cr3t-pw@h:5432/d"),
+            "postgres://…"
+        );
+        assert_eq!(display_spec("postgresql://u@h/d"), "postgresql://…");
+        assert_eq!(display_spec("sqlite:///tmp/x.db"), "sqlite://…");
+        for hidden in [
+            "host=h user=u password=s3cr3t-pw", // ggignore: made-up test value
+            "u:s3cr3t-pw@h/d",
+            "file:x.db?key=s3cr3t-pw",
+            "u:s3cr3t-pw@h://d",
+        ] {
+            let shown = display_spec(hidden);
+            assert!(!shown.contains("s3cr3t-pw"), "{hidden} shown as {shown}");
         }
     }
 }

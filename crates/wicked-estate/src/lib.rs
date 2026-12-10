@@ -5870,11 +5870,17 @@ pub fn cross_graph_search(db_paths: &[String], name: &str) -> FedResult {
     for db_path in db_paths {
         match open_read_store(db_path) {
             Err(e) => {
-                errors.push(format!("{db_path}: failed to open — {e}"));
+                errors.push(format!(
+                    "{}: failed to open — {e}",
+                    wicked_estate_store::display_spec(db_path)
+                ));
             }
             Ok(store) => match search(store.as_ref(), name) {
                 Err(e) => {
-                    errors.push(format!("{db_path}: search error — {e}"));
+                    errors.push(format!(
+                        "{}: search error — {e}",
+                        wicked_estate_store::display_spec(db_path)
+                    ));
                 }
                 Ok(nodes) => {
                     for node in nodes {
@@ -5944,26 +5950,33 @@ pub fn cross_graph_blast_radius(
     for db_path in db_paths {
         match open_read_store(db_path) {
             Err(e) => {
-                errors.push(format!("{db_path}: failed to open — {e}"));
+                errors.push(format!(
+                    "{}: failed to open — {e}",
+                    wicked_estate_store::display_spec(db_path)
+                ));
             }
             Ok(store) => match blast_radius_by_name(store.as_ref(), name, depth) {
                 Err(e) => {
-                    errors.push(format!("{db_path}: blast-radius error — {e}"));
+                    errors.push(format!(
+                        "{}: blast-radius error — {e}",
+                        wicked_estate_store::display_spec(db_path)
+                    ));
                 }
                 Ok(br) => {
+                    let shown = wicked_estate_store::display_spec(db_path);
                     // A per-repo cut must not vanish into the union: surface it in `errors`,
                     // which is the channel this federated path already prints as a warning
                     // (wicked-estate#190). Silently unioning floors reads as a complete answer.
                     if br.depth_horizon_reached {
                         errors.push(format!(
-                            "{db_path}: DEPTH-HORIZON — dependents of '{name}' extend beyond \
+                            "{shown}: DEPTH-HORIZON — dependents of '{name}' extend beyond \
                              depth {depth}; this repo's rows are a floor (single-repo `blast-radius --depth N` \
                              follows further)"
                         ));
                     }
                     if br.node_cap_reached {
                         errors.push(format!(
-                            "{db_path}: NODE-CAP — the traversal node budget dropped reachable \
+                            "{shown}: NODE-CAP — the traversal node budget dropped reachable \
                              dependents of '{name}'; this repo's rows are a floor"
                         ));
                     }

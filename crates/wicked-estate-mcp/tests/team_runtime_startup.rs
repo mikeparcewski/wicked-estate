@@ -156,6 +156,10 @@ fn team_with_a_store_url_refuses_to_start_and_keeps_the_credential_out() {
         !stderr.contains(SECRET),
         "the store URL credential reached stderr"
     );
+    assert!(
+        !stderr.contains("pg.invalid"),
+        "the store URL reached stderr"
+    );
     // The profile outranks an ambient WICKED_ESTATE_DB, so the env form reaches the refusal too.
     let ambient = home.path().join("ambient.db");
     seed(&ambient);
@@ -173,6 +177,10 @@ fn team_with_a_store_url_refuses_to_start_and_keeps_the_credential_out() {
         "served the ambient local graph under team: {stderr}"
     );
     assert!(stderr.contains("cannot serve a Postgres store"), "{stderr}");
+    assert!(
+        !stderr.contains(SECRET) && !stderr.contains("pg.invalid"),
+        "{stderr}"
+    );
 }
 
 /// The text an agent and an operator can see: stderr, the `initialize` instructions and the
@@ -196,6 +204,14 @@ fn assert_warns_local(s: &Served, graph: &Path) {
     assert_eq!(meta["profile_overridden"], json!(true), "{}", s.tools_list);
     assert!(
         meta["warning"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("NOT the shared team store"),
+        "{}",
+        s.tools_list
+    );
+    assert!(
+        meta["notice"]
             .as_str()
             .unwrap_or_default()
             .contains("NOT the shared team store"),
@@ -240,8 +256,109 @@ fn team_without_a_store_url_and_an_explicit_db_serves_the_local_store_and_warns(
     );
     assert_eq!(s.search["resolved"], json!(true), "{}", s.search);
     assert!(s.stderr.contains("no team store to serve"), "{}", s.stderr);
+    assert!(
+        s.initialize["result"]["instructions"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("no team store to serve"),
+        "{}",
+        s.initialize
+    );
     let meta = &s.tools_list["result"]["_meta"]["wicked-estate/store"];
     assert_eq!(meta["profile_overridden"], json!(true), "{}", s.tools_list);
+}
+
+#[test]
+fn an_unrecognized_profile_refuses_without_db_and_warns_with_it() {
+    let home = tempfile::tempdir().unwrap();
+    let (code, stderr) = refused(home.path(), &[], &[("WICKED_RUNTIME", "prod")]);
+    assert_ne!(code, 0, "started under WICKED_RUNTIME=prod: {stderr}");
+    assert!(stderr.contains("'prod'"), "{stderr}");
+    // main served --db under any profile value; that stays, and is reported.
+    let graph = home.path().join("graph.db");
+    seed(&graph);
+    let s = served(
+        home.path(),
+        &["--db", graph.to_str().unwrap()],
+        &[("WICKED_RUNTIME", "prod")],
+    );
+    assert_eq!(s.search["resolved"], json!(true), "{}", s.search);
+    let instructions = s.initialize["result"]["instructions"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(instructions.contains("'prod'"), "{}", s.initialize);
+    let meta = &s.tools_list["result"]["_meta"]["wicked-estate/store"];
+    assert_eq!(meta["profile_overridden"], json!(true), "{}", s.tools_list);
+    assert_eq!(
+        s.stderr.matches("[wicked-estate] WARNING:").count(),
+        1,
+        "{}",
+        s.stderr
+    );
+}
+
+/// Every surface a started server writes: stderr, `initialize`, `tools/list`, one tool call.
+fn all_text(s: &Served) -> String {
+    format!(
+        "{}\n{}\n{}\n{}",
+        s.stderr, s.initialize, s.tools_list, s.search
+    )
+}
+
+#[test]
+fn a_credential_never_reaches_any_surface() {
+    let home = tempfile::tempdir().unwrap();
+    // A postgres --db is refused (this server cannot serve one) without echoing it.
+    let (code, stderr) = refused(home.path(), &["--db", TEAM_URL], &[]);
+    assert_ne!(code, 0, "{stderr}");
+    assert!(
+        !stderr.contains(SECRET) && !stderr.contains("pg.invalid"),
+        "{stderr}"
+    );
+    // A non-postgres team URL is refused without echoing it.
+    let (code, stderr) = refused(
+        home.path(),
+        &[],
+        &[
+            ("WICKED_RUNTIME", "team"),
+            ("WICKED_STORE_URL", "mysql://u:t3am-s3cret@h/d"),
+        ],
+    );
+    assert_ne!(code, 0, "{stderr}");
+    assert!(!stderr.contains(SECRET), "{stderr}");
+    // A URL pasted into WICKED_RUNTIME, with and without --db.
+    let (code, stderr) = refused(home.path(), &[], &[("WICKED_RUNTIME", TEAM_URL)]);
+    assert_ne!(code, 0, "{stderr}");
+    assert!(
+        !stderr.contains(SECRET) && !stderr.contains("pg.invalid"),
+        "{stderr}"
+    );
+    let graph = home.path().join("graph.db");
+    seed(&graph);
+    let s = served(
+        home.path(),
+        &["--db", graph.to_str().unwrap()],
+        &[("WICKED_RUNTIME", TEAM_URL)],
+    );
+    let text = all_text(&s);
+    assert!(
+        !text.contains(SECRET) && !text.contains("pg.invalid"),
+        "{text}"
+    );
+    assert_eq!(
+        s.tools_list["result"]["_meta"]["wicked-estate/store"]["profile_overridden"],
+        json!(true),
+        "{}",
+        s.tools_list
+    );
+    // A domain store spec that cannot open: its reason rides initialize and tools/list.
+    let s = served(
+        home.path(),
+        &["--db", graph.to_str().unwrap()],
+        &[("WICKED_MEMORY_DB", "mysql://u:t3am-s3cret@h/d")],
+    );
+    let text = all_text(&s);
+    assert!(!text.contains(SECRET), "{text}");
 }
 
 #[test]

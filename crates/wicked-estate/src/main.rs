@@ -108,7 +108,10 @@ fn codegraph_config(
         return Ok(None);
     };
     if db.contains("://") {
-        anyhow::bail!("--codegraph needs a graph file (its state lives next to it), not {db}");
+        anyhow::bail!(
+            "--codegraph needs a graph file (its state lives next to it), not {}",
+            wicked_estate_store::display_spec(db)
+        );
     }
     let languages: Vec<String> = args
         .list("codegraph-languages")
@@ -181,14 +184,15 @@ fn lock_writer(
 }
 
 fn require_existing_graph(db: &str, cmd: &str) -> anyhow::Result<()> {
+    let db_shown = wicked_estate_store::display_spec(db);
     if let wicked_estate_store::StoreBackend::Sqlite { path } =
         wicked_estate_store::StoreBackend::parse(db)
     {
         let no_graph = std::fs::metadata(&path).map_or(true, |m| m.len() == 0);
         if path != ":memory:" && no_graph {
             anyhow::bail!(
-                "no graph at {db} ({cmd} never creates one) — run \
-                 `wicked-estate index <path> --db {db}` first, or pass the right --db"
+                "no graph at {db_shown} ({cmd} never creates one) — run \
+                 `wicked-estate index <path> --db {db_shown}` first, or pass the right --db"
             );
         }
         // #405 (R6 loud marker): a store written before secret redaction is served with its
@@ -197,9 +201,9 @@ fn require_existing_graph(db: &str, cmd: &str) -> anyhow::Result<()> {
             if let Ok(s) = SqliteStore::open_readonly(&path) {
                 if s.redaction_pending() {
                     eprintln!(
-                        "REDACTION-PENDING: {db} was written before secret redaction (#405); \
+                        "REDACTION-PENDING: {db_shown} was written before secret redaction (#405); \
                          source text, signatures and docs are withheld until it is cleaned — run \
-                         `wicked-estate redact-store --db {db}` (or any `index`)"
+                         `wicked-estate redact-store --db {db_shown}` (or any `index`)"
                     );
                 }
             }
@@ -298,6 +302,7 @@ fn stats_json(
 /// required. An id-scheme change churns definition ids: annotations/xedges keyed on the old ids
 /// are NOT carried over.
 fn maybe_warn_version_mismatch(store: &dyn wicked_estate_store::GraphStoreMutExt, db: &str) {
+    let db_shown = wicked_estate_store::display_spec(db);
     let current = env!("CARGO_PKG_VERSION");
     let current_scheme = wicked_estate_extract::SYMBOL_ID_SCHEME;
     // A labelled repo records its binary version under `repo:<label>:indexed_version` and never
@@ -311,7 +316,7 @@ fn maybe_warn_version_mismatch(store: &dyn wicked_estate_store::GraphStoreMutExt
             if let Some(indexed) = store.meta_get_key(&key) {
                 if indexed != current {
                     eprintln!(
-                        "VERSION MISMATCH: '{label}' in {db} was indexed with v{indexed}, current \
+                        "VERSION MISMATCH: '{label}' in {db_shown} was indexed with v{indexed}, current \
                          binary is v{current}. Re-index to apply extraction fixes: \
                          `wicked-estate index {root} --repo {label}`.",
                         label = rec.label,
@@ -327,7 +332,7 @@ fn maybe_warn_version_mismatch(store: &dyn wicked_estate_store::GraphStoreMutExt
                 .unwrap_or_else(|| "1".to_string());
             if scheme != current_scheme {
                 eprintln!(
-                    "SYMBOL-ID SCHEME MISMATCH: '{label}' in {db} holds scheme-{scheme} ids; \
+                    "SYMBOL-ID SCHEME MISMATCH: '{label}' in {db_shown} holds scheme-{scheme} ids; \
                      symbol ids under types changed — annotations/xedges keyed on old ids are NOT \
                      carried over. Re-index: `wicked-estate index {root} --repo {label}`.",
                     label = rec.label,
@@ -353,7 +358,7 @@ fn maybe_warn_version_mismatch(store: &dyn wicked_estate_store::GraphStoreMutExt
                 .meta_get_key("indexed_root")
                 .unwrap_or_else(|| "<path>".to_string());
             eprintln!(
-                "SYMBOL-ID SCHEME MISMATCH: {db} holds scheme-{scheme} ids; symbol ids under \
+                "SYMBOL-ID SCHEME MISMATCH: {db_shown} holds scheme-{scheme} ids; symbol ids under \
                  types changed — annotations/xedges keyed on old ids are NOT carried over. \
                  Re-index: `wicked-estate index {root_hint}`."
             );
@@ -368,7 +373,7 @@ fn maybe_warn_version_mismatch(store: &dyn wicked_estate_store::GraphStoreMutExt
             .meta_get_key("indexed_root")
             .unwrap_or_else(|| "<path>".to_string());
         eprintln!(
-            "VERSION MISMATCH: {db} was indexed with v{indexed}, current binary is v{current}. \
+            "VERSION MISMATCH: {db_shown} was indexed with v{indexed}, current binary is v{current}. \
              Re-index to apply extraction fixes: `wicked-estate index {root_hint}`."
         );
     }
@@ -966,23 +971,27 @@ fn main() -> Result<()> {
     // is absent. A help request, or a command no row names, goes to the usage arm.
     // A store rule sees the store this run would open: the explicit --db, else `profile_db`.
     let parsed = cli_flags::parse(cmd, rest, &profile_db).map_err(anyhow::Error::msg)?;
-    // `supports` reads `--db` itself, strictly, and resolves its store in its own arm.
-    let self_parsing = matches!(parsed, cli_flags::Parsed::SelfParsing);
-    let (cmd, args) = match parsed {
-        cli_flags::Parsed::Unlisted | cli_flags::Parsed::Help => ("help", cli_flags::Args::none()),
-        cli_flags::Parsed::SelfParsing => (cmd, cli_flags::Args::none()),
-        cli_flags::Parsed::Args(a) => (cmd, a),
+    let (cmd, args, opens_store) = match parsed {
+        cli_flags::Parsed::Unlisted | cli_flags::Parsed::Help => {
+            ("help", cli_flags::Args::none(), false)
+        }
+        cli_flags::Parsed::SelfParsing => (cmd, cli_flags::Args::none(), false),
+        cli_flags::Parsed::Args(a) => (cmd, a, true),
     };
     let explicit_db = if args.owns("db") {
         args.all(&["db"]).last().map(|spec| spec.to_string())
     } else {
         None
     };
-    let mut db = if self_parsing {
-        profile_db
-    } else {
+    // Help and usage open no store, so a broken profile never stands between a caller and its
+    // help. `supports` reads `--db` itself, strictly, and resolves its store in its own arm. The
+    // empty spec they get fails closed: it never stands in for a store.
+    let mut db = if opens_store {
         resolve_cli_store(explicit_db.as_deref())?
+    } else {
+        String::new()
     };
+    let db_shown = wicked_estate_store::display_spec(&db);
 
     match cmd {
         "index" => {
@@ -1050,11 +1059,11 @@ fn main() -> Result<()> {
             // rather than let a labelled run read as if it had produced all of them itself.
             match as_repo {
                 Some(label) => println!(
-                    "indexed {path} as '{label}' ({db}) → graph now has {} nodes, {} edges, {} files",
+                    "indexed {path} as '{label}' ({db_shown}) → graph now has {} nodes, {} edges, {} files",
                     stats.node_count, stats.edge_count, stats.file_count
                 ),
                 None => println!(
-                    "indexed {path} ({db}) → {} nodes, {} edges, {} files",
+                    "indexed {path} ({db_shown}) → {} nodes, {} edges, {} files",
                     stats.node_count, stats.edge_count, stats.file_count
                 ),
             }
@@ -1067,7 +1076,7 @@ fn main() -> Result<()> {
                 "estate.index",
                 serde_json::json!({
                     "path": path,
-                    "db": db,
+                    "db": db_shown,
                     "repo": as_repo,
                     "nodes": stats.node_count,
                     "edges": stats.edge_count,
@@ -1100,21 +1109,21 @@ fn main() -> Result<()> {
                 if !known.is_empty() {
                     match as_repo {
                         None => anyhow::bail!(
-                            "REPO COLLISION: {db} holds {n} labelled repo(s) [{list}] — say which \
+                            "REPO COLLISION: {db_shown} holds {n} labelled repo(s) [{list}] — say which \
                              one this SCIP index belongs to: `wicked-estate scip {root_str} --db \
-                             {db} --repo <name>`",
+                             {db_shown} --repo <name>`",
                             n = known.len(),
                             list = known.join(", "),
                         ),
                         Some(l) if !known.iter().any(|k| k == l) => anyhow::bail!(
-                            "unknown repo label '{l}' in {db} — this graph holds [{list}]",
+                            "unknown repo label '{l}' in {db_shown} — this graph holds [{list}]",
                             list = known.join(", "),
                         ),
                         Some(_) => {}
                     }
                 } else if let Some(l) = as_repo {
                     anyhow::bail!(
-                        "--repo {l} was given but {db} is a single-repo graph (no labelled repos) \
+                        "--repo {l} was given but {db_shown} is a single-repo graph (no labelled repos) \
                          — drop the flag, or index the repos with `--repo` first"
                     );
                 }
@@ -1128,7 +1137,7 @@ fn main() -> Result<()> {
                 let count = wicked_estate::ingest_scip_as(store.as_mut(), root, scip_path, as_repo)
                     .map_err(to_any)?;
                 println!(
-                    "scip (explicit): ingested {count} precise edge(s) from {explicit} into {db}"
+                    "scip (explicit): ingested {count} precise edge(s) from {explicit} into {db_shown}"
                 );
                 return Ok(());
             }
@@ -1164,7 +1173,7 @@ fn main() -> Result<()> {
                         .map_err(to_any)?;
                 let path_display = result.path.display();
                 println!(
-                    "scip ({}): ingested {count} precise edge(s) from {path_display} into {db}",
+                    "scip ({}): ingested {count} precise edge(s) from {path_display} into {db_shown}",
                     result.lang
                 );
             }
@@ -1199,16 +1208,16 @@ fn main() -> Result<()> {
                 let known = wicked_estate::repo_scope::labels(store.as_ref());
                 match (known.is_empty(), as_repo) {
                     (false, None) => anyhow::bail!(
-                        "REPO COLLISION: {db} holds {} labelled repo(s) [{}] — pass --repo <name>",
+                        "REPO COLLISION: {db_shown} holds {} labelled repo(s) [{}] — pass --repo <name>",
                         known.len(),
                         known.join(", ")
                     ),
                     (false, Some(l)) if !known.iter().any(|k| k == l) => anyhow::bail!(
-                        "unknown repo label '{l}' in {db} — this graph holds [{}]",
+                        "unknown repo label '{l}' in {db_shown} — this graph holds [{}]",
                         known.join(", ")
                     ),
                     (true, Some(l)) => anyhow::bail!(
-                        "--repo {l} was given but {db} is a single-repo graph (no labelled repos)"
+                        "--repo {l} was given but {db_shown} is a single-repo graph (no labelled repos)"
                     ),
                     _ => {}
                 }
@@ -1266,7 +1275,9 @@ fn main() -> Result<()> {
             // #405: a store written before secret redaction is cleaned before this write.
             wicked_estate::ensure_redacted(&mut *store).map_err(to_any)?;
             let n = wicked_estate::ingest_tfstate(store.as_mut(), &json).map_err(to_any)?;
-            println!("tfstate: upserted {n} live resource node(s) from '{file_path}' into {db}");
+            println!(
+                "tfstate: upserted {n} live resource node(s) from '{file_path}' into {db_shown}"
+            );
         }
         // Brain consolidation: bulk-import access_log + search_misses telemetry from a JSON file
         // produced by the brain-side export tool. The file shape is `TelemetryImport`
@@ -1303,7 +1314,7 @@ fn main() -> Result<()> {
                 .import_search_misses(&payload.search_misses)
                 .map_err(to_any)?;
             println!(
-                "import-telemetry: imported {a} access-log row(s), {m} search-miss(es) into {db}"
+                "import-telemetry: imported {a} access-log row(s), {m} search-miss(es) into {db_shown}"
             );
         }
         // Task C: W10 drift report.
@@ -1374,7 +1385,7 @@ fn main() -> Result<()> {
                 "wicked.estate.drifted",
                 "estate.drift",
                 serde_json::json!({
-                    "db": db,
+                    "db": db_shown,
                     "managed": report.managed.len(),
                     "undeployed": report.undeployed.len(),
                     "unmanaged": report.unmanaged.len(),
@@ -2487,6 +2498,7 @@ fn main() -> Result<()> {
                         "no symbol named '{name}' in any of the specified databases — did you mean:"
                     );
                     for (repo, s) in &found {
+                        let repo = wicked_estate_store::display_spec(repo);
                         println!(
                             "  [repo: {repo}] {:?}  {}  ({}:{})   [{}]",
                             s.node.kind,
@@ -2503,7 +2515,7 @@ fn main() -> Result<()> {
                 let mut current_repo = "";
                 for (repo, node) in &search_results {
                     if repo.as_str() != current_repo {
-                        println!("\n  [repo: {repo}]");
+                        println!("\n  [repo: {}]", wicked_estate_store::display_spec(repo));
                         current_repo = repo.as_str();
                     }
                     println!("    {:?} {} ({})", node.kind, node.name, loc(node));
@@ -2535,7 +2547,7 @@ fn main() -> Result<()> {
                 let mut current_repo = "";
                 for (repo, node) in br_results {
                     if repo.as_str() != current_repo {
-                        println!("\n  [repo: {repo}]");
+                        println!("\n  [repo: {}]", wicked_estate_store::display_spec(repo));
                         current_repo = repo.as_str();
                     }
                     println!("    {:?} {} ({})", node.kind, node.name, loc(node));
@@ -2545,7 +2557,11 @@ fn main() -> Result<()> {
             if !fed.confidence.is_empty() {
                 println!();
                 for (repo, c) in &fed.confidence {
-                    println!("evidence [{repo}]: {}", evidence_text(c));
+                    println!(
+                        "evidence [{}]: {}",
+                        wicked_estate_store::display_spec(repo),
+                        evidence_text(c)
+                    );
                 }
             }
 
@@ -2577,7 +2593,7 @@ fn main() -> Result<()> {
             // #405: a store written before secret redaction is cleaned before this write.
             wicked_estate::ensure_redacted(&mut store).map_err(to_any)?;
             let stats = store.compact().map_err(to_any)?;
-            println!("compact({db}):");
+            println!("compact({db_shown}):");
             println!("  dangling edges pruned:   {}", stats.dangling_edges);
             println!("  stale cache rows pruned: {}", stats.stale_cache_rows);
             println!("  orphan embeddings pruned:{}", stats.orphan_embeddings);
@@ -2683,7 +2699,7 @@ fn main() -> Result<()> {
             match wicked_estate::ensure_redacted(&mut *store).map_err(to_any)? {
                 O::Migrated(rep) if !code_graph => {
                     // A memory/knowledge store (#406): node text only, nothing to re-index.
-                    println!("redact-store({db}):");
+                    println!("redact-store({db_shown}):");
                     println!("  node rows rewritten:      {}", rep.nodes_rewritten);
                     println!("  other rows rewritten:     {}", rep.rows_scrubbed);
                     println!(
@@ -2696,7 +2712,7 @@ fn main() -> Result<()> {
                     );
                 }
                 O::Migrated(rep) => {
-                    println!("redact-store({db}):");
+                    println!("redact-store({db_shown}):");
                     println!("  file texts re-masked:     {}", rep.files_rewritten);
                     println!("  old content blobs dropped:{}", rep.blobs_dropped);
                     println!("  node rows rewritten:      {}", rep.nodes_rewritten);
@@ -2713,19 +2729,19 @@ fn main() -> Result<()> {
                     println!("Re-index each repo to re-derive signatures from the masked text.");
                 }
                 O::CleanupRetried(true) => println!(
-                    "redact-store({db}): finished the cleanup of an earlier migration (WAL truncated, VACUUM done)"
+                    "redact-store({db_shown}): finished the cleanup of an earlier migration (WAL truncated, VACUUM done)"
                 ),
                 O::CleanupRetried(false) => {
                     anyhow::bail!(
-                        "redact-store({db}): a reader is attached, so the WAL still holds pages written before \
+                        "redact-store({db_shown}): a reader is attached, so the WAL still holds pages written before \
                          redaction; re-run when no reader is attached"
                     )
                 }
                 O::Current => println!(
-                    "redact-store({db}): already at the current redaction policy (epoch {epoch})"
+                    "redact-store({db_shown}): already at the current redaction policy (epoch {epoch})"
                 ),
                 O::Fresh => println!(
-                    "redact-store({db}): no indexed code in this store; recorded redaction policy epoch {epoch}"
+                    "redact-store({db_shown}): no indexed code in this store; recorded redaction policy epoch {epoch}"
                 ),
             }
         }
@@ -2829,7 +2845,7 @@ fn main() -> Result<()> {
                                         "estate.index",
                                         serde_json::json!({
                                             "path": path_str,
-                                            "db": db,
+                                            "db": db_shown,
                                             // Same field the `index` command emits. Without it a
                                             // subscriber to a co-located graph cannot tell WHICH
                                             // repo a watch re-index touched.
@@ -3207,7 +3223,7 @@ fn main() -> Result<()> {
                     "wicked.estate.annotated",
                     "estate.write-batch",
                     serde_json::json!({
-                        "db": db,
+                        "db": db_shown,
                         "count": summary.rows,
                         "annotations": summary.annotations,
                         "semantics": summary.semantics,
@@ -3339,7 +3355,7 @@ fn main() -> Result<()> {
                 "wicked.estate.annotated",
                 "estate.annotate",
                 serde_json::json!({
-                    "db": db,
+                    "db": db_shown,
                     "ann_type": ty,
                     "key": key,
                     "count": count,
