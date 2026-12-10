@@ -94,6 +94,12 @@ impl MemoryEngine {
     /// idempotent; uses sensible default thresholds (tuned post-benchmark, L5). A background loop is
     /// a thin wrapper a host adds (requires a concurrency model — see BACKLOG).
     pub fn consolidate(&mut self, scope: &Scope, now: i64) -> Result<ConsolidationReport> {
+        // #737: one serialized memory write for the whole pass (see [`Self::serialized`]).
+        self.serialized(|eng, _| eng.consolidate_pass(scope, now))
+    }
+
+    /// [`Self::consolidate`] inside the serialized write.
+    fn consolidate_pass(&mut self, scope: &Scope, now: i64) -> Result<ConsolidationReport> {
         // Expired session scratch goes first, so nothing below can distil or summarize it.
         self.drop_expired_working(scope, now)?;
         let new_facts = self.reflect(scope, now)?;
@@ -284,6 +290,17 @@ impl MemoryEngine {
         distilled: Option<Extracted>,
         now: i64,
     ) -> Result<usize> {
+        // #737: one serialized memory write for the whole pass (see [`Self::serialized`]).
+        self.serialized(|eng, _| eng.capture_facts_pass(episode, distilled, now))
+    }
+
+    /// [`Self::capture_facts`] inside the serialized write.
+    fn capture_facts_pass(
+        &mut self,
+        episode: &Memory,
+        distilled: Option<Extracted>,
+        now: i64,
+    ) -> Result<usize> {
         // A locked memory is never consolidated, and nothing but a verified pack writes into a
         // one-segment org/team layer scope: an (unlocked, pre-lock) episode there is skipped, not
         // an error that would fail the whole reflect.
@@ -331,6 +348,12 @@ impl MemoryEngine {
     /// deterministic extractive floor → `capture_facts`. An agent that wants judgment-consolidation
     /// supplies its own `distilled[]` per episode via `capture_facts` directly. Returns new facts.
     pub fn reflect(&mut self, scope: &Scope, now: i64) -> Result<usize> {
+        // #737: one serialized memory write for the whole pass (see [`Self::serialized`]).
+        self.serialized(|eng, _| eng.reflect_pass(scope, now))
+    }
+
+    /// [`Self::reflect`] inside the serialized write.
+    fn reflect_pass(&mut self, scope: &Scope, now: i64) -> Result<usize> {
         let episodes = self.recall_episodic_batch(scope)?;
         let mut new_facts = 0usize;
         for ep in episodes {
@@ -369,6 +392,18 @@ impl MemoryEngine {
     /// Promote well-reinforced semantic facts to the procedural tier (T3) as skills.
     /// `min_total` = minimum reinforcement observations; `min_conf` = Wilson-confidence floor.
     pub fn promote_skills(
+        &mut self,
+        scope: &Scope,
+        min_total: u64,
+        min_conf: f64,
+        now: i64,
+    ) -> Result<usize> {
+        // #737: one serialized memory write for the whole pass (see [`Self::serialized`]).
+        self.serialized(|eng, _| eng.promote_skills_pass(scope, min_total, min_conf, now))
+    }
+
+    /// [`Self::promote_skills`] inside the serialized write.
+    fn promote_skills_pass(
         &mut self,
         scope: &Scope,
         min_total: u64,
@@ -425,6 +460,18 @@ impl MemoryEngine {
     /// is applied only when the WHOLE cluster is one such group with nothing filtered out. Scratch
     /// (Working kind or tier) is never archived.
     pub fn archive_cluster(
+        &mut self,
+        scope: &Scope,
+        cluster: &[Memory],
+        summary: Option<String>,
+        now: i64,
+    ) -> Result<usize> {
+        // #737: one serialized memory write for the whole pass (see [`Self::serialized`]).
+        self.serialized(|eng, _| eng.archive_cluster_pass(scope, cluster, summary, now))
+    }
+
+    /// [`Self::archive_cluster`] inside the serialized write.
+    fn archive_cluster_pass(
         &mut self,
         scope: &Scope,
         cluster: &[Memory],
@@ -565,6 +612,18 @@ impl MemoryEngine {
         salience_floor: f64,
         now: i64,
     ) -> Result<usize> {
+        // #737: one serialized memory write for the whole pass (see [`Self::serialized`]).
+        self.serialized(|eng, _| eng.archive_pass(scope, max_age_secs, salience_floor, now))
+    }
+
+    /// [`Self::archive`] inside the serialized write.
+    fn archive_pass(
+        &mut self,
+        scope: &Scope,
+        max_age_secs: i64,
+        salience_floor: f64,
+        now: i64,
+    ) -> Result<usize> {
         // Indexed candidates: aged episodic/semantic rows (idx_mem_ext on tier+created_at), then
         // compute time-dependent salience in Rust on the bounded set (no stale snapshot).
         let cand: Vec<Memory> = self
@@ -605,6 +664,12 @@ impl MemoryEngine {
         scope: &Scope,
         now: i64,
     ) -> Result<Vec<SymbolId>> {
+        // #737: one serialized memory write for the whole pass (see [`Self::serialized`]).
+        self.serialized(|eng, _| eng.drop_expired_working_pass(scope, now))
+    }
+
+    /// [`Self::drop_expired_working`] inside the serialized write.
+    fn drop_expired_working_pass(&mut self, scope: &Scope, now: i64) -> Result<Vec<SymbolId>> {
         let mut removed: Vec<SymbolId> = self
             .expired_working(scope, now)?
             .iter()

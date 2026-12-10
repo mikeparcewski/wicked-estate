@@ -104,6 +104,9 @@ pub struct MemoryEngine {
     pub(crate) shared_knowledge: bool,
     /// How the knowledge store is named in a C9 refusal.
     pub(crate) knowledge_store_shown: Option<String>,
+    /// Set while a serialized write runs (#737): a serialized write it calls (reflect's captures,
+    /// say) runs inside it instead of taking the writer lock again.
+    in_serialized_write: bool,
 }
 
 /// Sidecar index changes a serialized write queues, in order, for after its commit
@@ -301,6 +304,7 @@ impl MemoryEngine {
             xedge: None,
             shared_knowledge: false,
             knowledge_store_shown: None,
+            in_serialized_write: false,
         }
     }
 
@@ -355,6 +359,11 @@ impl MemoryEngine {
     /// [`DomainStore::begin_serialized_write`]). `f` queues its sidecar changes in the
     /// [`Sidecar`]; they apply only once the store write has committed, so a rolled-back write
     /// leaves the sidecar as it was.
+    ///
+    /// Called inside another serialized write (reflect and pack application wrap their whole
+    /// pass, #737), `f` runs as part of that write, under its lock and in its transaction. Its
+    /// sidecar changes apply at once: a sidecar exists only on a store with no shared writers
+    /// (B1), where the outer write opened no transaction for them to wait on.
     pub(crate) fn serialized<T, E>(
         &mut self,
         f: impl FnOnce(&mut Self, &mut Sidecar) -> Result<T, E>,
@@ -363,22 +372,23 @@ impl MemoryEngine {
         E: From<wicked_estate_core::Error> + std::fmt::Display,
     {
         let mut side = Sidecar::default();
+        if self.in_serialized_write {
+            let v = f(self, &mut side)?;
+            self.apply_sidecar(side).map_err(E::from)?;
+            return Ok(v);
+        }
+        self.in_serialized_write = true;
         let result = self
             .store
             .begin_serialized_write(MEMORY_WRITER)
             .map_err(E::from)
             .and_then(|()| f(self, &mut side));
+        self.in_serialized_write = false;
         // A failed commit leaves a SQLite transaction open: it is rolled back like any error.
         let result = result.and_then(|v| self.store.commit_batch().map(|()| v).map_err(E::from));
         match result {
             Ok(v) => {
-                for change in side.0 {
-                    match change {
-                        SidecarChange::Upsert(m) => self.ext.upsert(&m),
-                        SidecarChange::Remove(ids) => self.ext.remove(&ids),
-                    }
-                    .map_err(E::from)?;
-                }
+                self.apply_sidecar(side).map_err(E::from)?;
                 Ok(v)
             }
             Err(e) => match self.store.rollback_batch() {
@@ -388,6 +398,17 @@ impl MemoryEngine {
                 )))),
             },
         }
+    }
+
+    /// Apply a serialized write's queued sidecar changes, in order.
+    fn apply_sidecar(&self, side: Sidecar) -> wicked_estate_core::Result<()> {
+        for change in side.0 {
+            match change {
+                SidecarChange::Upsert(m) => self.ext.upsert(&m),
+                SidecarChange::Remove(ids) => self.ext.remove(&ids),
+            }?;
+        }
+        Ok(())
     }
 
     /// Hydrate memories from node-ids (used by consolidation candidate queries). Missing/undecodable

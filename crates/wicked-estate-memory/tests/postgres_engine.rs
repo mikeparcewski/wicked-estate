@@ -327,3 +327,122 @@ fn a_knowledge_approval_on_shared_memory_applies_to_a_shared_knowledge_store() {
     assert!(wrote && matches!(outcome, ApproveOutcome::Promoted { .. }));
     assert!(!pending(&eng, &pid));
 }
+
+/// An embedder that takes 20 ms a text, so a reflect pass is long enough for another host's
+/// write to land in the middle of it.
+struct SlowEmbedder(wicked_estate_retrieve::HashEmbedder);
+
+impl wicked_estate_retrieve::Embedder for SlowEmbedder {
+    fn id(&self) -> &str {
+        self.0.id()
+    }
+    fn embed(&self, text: &str) -> Vec<f32> {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        self.0.embed(text)
+    }
+    fn dim(&self) -> usize {
+        self.0.dim()
+    }
+}
+
+/// #737: `memory.reflect` on one host and an erase of the same scope on another must come out
+/// as if one ran after the other: either way the scope is empty afterwards. Unserialized, the
+/// reflect read the episodes, the erase removed them, and the reflect then wrote the facts and
+/// entities it derived back into the erased scope.
+#[test]
+fn a_reflect_racing_an_erase_on_another_host_leaves_the_scope_erased() {
+    use wicked_estate_memory_core::MemoryApi;
+    let Some((url, schema)) = team("r737") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut reflector = host(&url, &schema, &dir.path().join("a.db")).with_embedder(Box::new(
+        SlowEmbedder(wicked_estate_retrieve::HashEmbedder::new(256)),
+    ));
+    let mut eraser = host(&url, &schema, &dir.path().join("b.db"));
+    for round in 0..3 {
+        let scope = Scope::parse(&format!("project:r737-{round}"));
+        for i in 0..12 {
+            reflector
+                .capture(&Memory::new(
+                    MemKind::Episode,
+                    Tier::Episodic,
+                    scope.clone(),
+                    format!("Alice{i} prefers oat milk. She uses Stripe{i}."),
+                    1,
+                ))
+                .unwrap();
+        }
+        std::thread::scope(|s| {
+            let reflecting = s.spawn(|| MemoryApi::reflect(&mut reflector, &scope.as_path(), 2));
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            eraser.erase(&scope.as_path()).expect("erase");
+            reflecting.join().unwrap().expect("reflect");
+        });
+        let left: Vec<String> = eraser
+            .all_memories()
+            .unwrap()
+            .into_iter()
+            .filter(|m| scope.is_ancestor_of(&m.scope))
+            .map(|m| m.content)
+            .collect();
+        assert!(
+            left.is_empty(),
+            "round {round}: the reflect wrote {} memories into the erased scope: {left:?}",
+            left.len()
+        );
+    }
+}
+
+/// #737: two hosts applying different versions of one pack at once must leave exactly one
+/// version's memories. Unserialized, both read the old version's set, each wrote its own rows and
+/// removed only the old ones, and the store kept the union of both versions.
+#[test]
+fn two_hosts_applying_one_pack_leave_one_version() {
+    use wicked_estate_memory::{PackMemory, PackRef, apply_pack_memories, pack_memories};
+    let Some((url, schema)) = team("p737") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let slow = || Box::new(SlowEmbedder(wicked_estate_retrieve::HashEmbedder::new(256)));
+    let mut a = host(&url, &schema, &dir.path().join("a.db")).with_embedder(slow());
+    let mut b = host(&url, &schema, &dir.path().join("b.db")).with_embedder(slow());
+    let rows = |prefix: &str| -> Vec<PackMemory> {
+        (0..6)
+            .map(|i| {
+                PackMemory::new(
+                    format!("{prefix}{i}"),
+                    MemKind::Fact,
+                    Tier::Semantic,
+                    format!("rule {prefix}{i}: the cache warms at boot"),
+                )
+            })
+            .collect()
+    };
+    for round in 0..3 {
+        let pack = format!("p737r{round}");
+        apply_pack_memories(&mut a, &PackRef::new(&pack, "team", "1"), &rows("s")).unwrap();
+        std::thread::scope(|s| {
+            let (pa, pb) = (pack.clone(), pack.clone());
+            let ta =
+                s.spawn(|| apply_pack_memories(&mut a, &PackRef::new(pa, "team", "2"), &rows("a")));
+            let tb =
+                s.spawn(|| apply_pack_memories(&mut b, &PackRef::new(pb, "team", "3"), &rows("b")));
+            ta.join().unwrap().expect("host A applied");
+            tb.join().unwrap().expect("host B applied");
+        });
+        let ids: Vec<String> = pack_memories(&a, &pack)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        let one_version = ids.len() == 6
+            && (ids.iter().all(|id| id.starts_with('a'))
+                || ids.iter().all(|id| id.starts_with('b')));
+        assert!(
+            one_version,
+            "round {round}: the pack holds {} rows from more than one version: {ids:?}",
+            ids.len()
+        );
+    }
+}

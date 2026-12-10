@@ -145,7 +145,18 @@ pub fn pack_memories(engine: &MemoryEngine, pack: &str) -> Result<Vec<PackMemory
 /// Only this path may write locks or remove pack-owned memories. Invalid input and ownership
 /// collisions are refused before any writes. Equal projection, version and layer are a no-op.
 /// Changed rows receive the application time as their capture timestamp.
+/// One serialized memory write (#737): on a shared store, no other host's memory write
+/// interleaves with the application, and its nodes and vectors land together.
 pub fn apply_pack_memories(
+    engine: &mut MemoryEngine,
+    pack: &PackRef,
+    memories: &[PackMemory],
+) -> Result<PackApplyReport> {
+    engine.serialized(|eng, _| apply_pack_memories_in_write(eng, pack, memories))
+}
+
+/// [`apply_pack_memories`] inside the serialized write.
+fn apply_pack_memories_in_write(
     engine: &mut MemoryEngine,
     pack: &PackRef,
     memories: &[PackMemory],
