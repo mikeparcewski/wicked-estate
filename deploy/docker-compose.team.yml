@@ -7,7 +7,7 @@
 #
 # Then point the foundation at it:
 #   export WICKED_RUNTIME=team
-#   export WICKED_STORE_URL=postgres://wicked:$WICKED_PG_PASSWORD@<host>:5432/wicked_estate
+#   export WICKED_STORE_URL=postgres://wicked:$WICKED_PG_PASSWORD@<host>:5432/wicked_estate?schema=<name>
 #
 # See docs/team-runtime.md for the resolution rules and the per-package
 # coverage matrix (what team mode flips today vs the named follow-ups).

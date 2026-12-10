@@ -10,8 +10,8 @@ use wicked_estate_core::{
     GraphRead, GraphWrite, Language, Location, Node, NodeKind, Span, SymbolId, SymbolQuery,
 };
 use wicked_estate_store::GraphStoreMutExt;
-use wicked_estate_store::PostgresStore;
 use wicked_estate_store::postgres::{SearchMode, provision_extensions};
+use wicked_estate_store::{PgSchema, PostgresStore};
 
 /// `url` with its path (database) replaced by `db`, query string dropped.
 fn with_db(url: &str, db: &str) -> String {
@@ -40,8 +40,11 @@ fn random_hex() -> String {
     format!("{:016x}", h.finish())
 }
 
+/// The store's schema in every scratch database.
+const STORE_SCHEMA: &str = "estate_x1";
+
 /// A fresh database (and an app role that owns nothing and may not install extensions), dropped
-/// with the value.
+/// with the value. The app role may create schemas there; its store lives in [`STORE_SCHEMA`].
 struct Scratch {
     rt: tokio::runtime::Runtime,
     admin_root: String,
@@ -83,7 +86,7 @@ impl Scratch {
             format!("CREATE ROLE {role} LOGIN NOSUPERUSER PASSWORD '{password}'"),
         );
         let admin = with_db(&root, &db);
-        exec(&admin, format!("GRANT ALL ON SCHEMA public TO {role}"));
+        exec(&admin, format!("GRANT CREATE ON DATABASE {db} TO {role}"));
         let app = with_login(&admin, &role, &password);
         Some(Self {
             rt,
@@ -96,10 +99,24 @@ impl Scratch {
         })
     }
 
+    fn schema(&self) -> PgSchema {
+        PgSchema::parse(STORE_SCHEMA).expect("schema name")
+    }
+
+    /// A writable open of the scratch store as the app role.
+    fn open(&self) -> wicked_estate_core::Result<PostgresStore> {
+        PostgresStore::open(&self.app, &self.schema())
+    }
+
+    /// One statement on a fresh connection to `url`, with the store's schema first on its path.
     fn sql(&self, url: &str, sql: &str) -> Vec<String> {
         self.rt.block_on(async {
             use sqlx::Connection;
             let mut c = sqlx::PgConnection::connect(url).await.expect("connect");
+            sqlx::query(&format!("SET search_path TO {STORE_SCHEMA}, public"))
+                .execute(&mut c)
+                .await
+                .expect("search_path");
             let rows: Vec<Option<String>> = sqlx::query_scalar(sql)
                 .fetch_all(&mut c)
                 .await
@@ -193,7 +210,7 @@ fn text_search_never_matches_the_stored_json() {
     let Some(s) = Scratch::new("json") else {
         return;
     };
-    let mut store = PostgresStore::open(&s.app).expect("open");
+    let mut store = s.open().expect("open");
     seed(&mut store);
     for q in [
         "payments", "ledger", "hooks", "Function", "rust", "src", "symbol",
@@ -210,7 +227,7 @@ fn like_metacharacters_in_a_text_query_are_literal() {
     let Some(s) = Scratch::new("like") else {
         return;
     };
-    let mut store = PostgresStore::open(&s.app).expect("open");
+    let mut store = s.open().expect("open");
     seed(&mut store);
     assert!(ids(&store, text("%")).is_empty());
     assert!(ids(&store, text("_")).is_empty());
@@ -226,7 +243,7 @@ fn kinds_and_limit_apply_before_the_cut() {
     let Some(s) = Scratch::new("limit") else {
         return;
     };
-    let mut store = PostgresStore::open(&s.app).expect("open");
+    let mut store = s.open().expect("open");
     let mut nodes: Vec<Node> = (0..30)
         .map(|i| {
             node(
@@ -304,7 +321,7 @@ fn no_payload_fails_a_write_and_long_fields_keep_phrases() {
     let Some(s) = Scratch::new("big") else {
         return;
     };
-    let mut store = PostgresStore::open(&s.app).expect("open");
+    let mut store = s.open().expect("open");
     let mut long_sig = node(
         "x1::long_sig",
         NodeKind::Function,
@@ -354,7 +371,7 @@ fn baseline_is_tsvector_with_no_extension() {
     let Some(s) = Scratch::new("base") else {
         return;
     };
-    let store = PostgresStore::open(&s.app).expect("open");
+    let store = s.open().expect("open");
     assert_eq!(store.search_mode(), &SearchMode::Tsvector);
     assert_eq!(store.text_search_mode(), Some("tsvector"));
     assert!(
@@ -383,12 +400,22 @@ fn provision_installs_pg_trgm_and_only_a_new_open_uses_it() {
     let Some(s) = Scratch::new("prov") else {
         return;
     };
-    let mut before = PostgresStore::open(&s.app).expect("open before");
+    let mut before = s.open().expect("open before");
     seed(&mut before);
 
+    // pg_trgm is trusted (Postgres 13+): a role with CREATE on the database may install it. The
+    // store, once created, needs no CREATE there (its DDL is recorded as current), so this app
+    // role keeps only what it needs to run.
+    s.sql(
+        &s.admin,
+        &format!("REVOKE CREATE ON DATABASE {} FROM {}", s.db, s.role),
+    );
     let err = provision_extensions(&s.app, &["pg_trgm"]).expect_err("app role must be refused");
     let msg = err.to_string();
-    assert!(msg.contains("superuser or the database owner"), "{msg}");
+    assert!(
+        msg.contains("as a role with CREATE on this database"),
+        "{msg}"
+    );
     assert!(
         !msg.contains(&s.password),
         "the password must not reach the message"
@@ -413,7 +440,7 @@ fn provision_installs_pg_trgm_and_only_a_new_open_uses_it() {
     );
     assert!(ids(&before, text("submitt")).is_empty());
 
-    let after = PostgresStore::open(&s.app).expect("open after");
+    let after = s.open().expect("open after");
     assert_eq!(
         after.search_mode(),
         &SearchMode::TsvectorTrgm {
@@ -518,14 +545,15 @@ fn pg_trgm_in_its_own_schema_needs_usage_and_is_quoted() {
     let Some(s) = Scratch::new("schema") else {
         return;
     };
-    drop(PostgresStore::open(&s.app).expect("baseline open creates the tables"));
+    drop(s.open().expect("baseline open creates the tables"));
     for stmt in [
         "CREATE SCHEMA \"Trgm Ext\"",
         "CREATE EXTENSION pg_trgm SCHEMA \"Trgm Ext\"",
     ] {
         s.sql(&s.admin, stmt);
     }
-    let err = PostgresStore::open(&s.app)
+    let err = s
+        .open()
         .err()
         .expect("no USAGE: the open must fail")
         .to_string();
@@ -538,7 +566,7 @@ fn pg_trgm_in_its_own_schema_needs_usage_and_is_quoted() {
         &s.admin,
         &format!("GRANT USAGE ON SCHEMA \"Trgm Ext\" TO {}", s.role),
     );
-    let mut store = PostgresStore::open(&s.app).expect("open with USAGE");
+    let mut store = s.open().expect("open with USAGE");
     assert_eq!(
         store.search_mode(),
         &SearchMode::TsvectorTrgm {
@@ -549,16 +577,46 @@ fn pg_trgm_in_its_own_schema_needs_usage_and_is_quoted() {
     assert_eq!(ids(&store, text("submitt")), vec!["x1::b_prompt"]);
 }
 
-/// R-B r1 (W12): concurrent first opens of a store written before `search_tsv` existed all
-/// succeed, and the store answers text queries afterwards. The search DDL (the generated column,
-/// its GIN index and, with pg_trgm installed, the trigram index) runs once, under the store's DDL
-/// lock; `CREATE ... IF NOT EXISTS` alone races. `with_trgm` also installs pg_trgm first.
-fn concurrent_upgrade_opens(tag: &str, with_trgm: bool) {
+/// A read-only open only detects (D-5): with pg_trgm installed and no fuzzy name index yet, it
+/// runs, and reports, the baseline and builds nothing. Once a writable open has built the index,
+/// a read-only open runs the fuzzy leg.
+#[test]
+fn readonly_open_detects_pg_trgm_and_never_builds_its_index() {
+    let Some(s) = Scratch::new("ro") else {
+        return;
+    };
+    let mut store = s.open().expect("create");
+    seed(&mut store);
+    drop(store);
+    provision_extensions(&s.admin, &["pg_trgm"]).expect("provision");
+    let trgm_index =
+        "SELECT indexname::text FROM pg_indexes WHERE indexname = 'idx_nodes_name_trgm'";
+    let ro = PostgresStore::open_readonly(&s.app, &s.schema()).expect("read-only open");
+    assert_eq!(ro.search_mode(), &SearchMode::Tsvector);
+    assert!(ids(&ro, text("submitt")).is_empty());
+    assert!(s.sql(&s.admin, trgm_index).is_empty(), "read-only built it");
+    drop(s.open().expect("a writable open builds the index"));
+    let ro = PostgresStore::open_readonly(&s.app, &s.schema()).expect("read-only open");
+    assert_eq!(
+        ro.search_mode(),
+        &SearchMode::TsvectorTrgm {
+            schema: "public".into()
+        }
+    );
+    assert_eq!(ids(&ro, text("submitt")), vec!["x1::b_prompt"]);
+}
+
+/// R-B r1 (W12): concurrent opens that each find DDL to run all succeed, and the store answers
+/// text queries afterwards. The search DDL (the generated column, its GIN index and, with pg_trgm
+/// installed, the trigram index) runs once, under the store's DDL lock; `CREATE ... IF NOT
+/// EXISTS` alone races. `pre_x1` turns the store back into one written before `search_tsv`
+/// existed; `with_trgm` installs pg_trgm before the opens.
+fn concurrent_upgrade_opens(tag: &str, pre_x1: bool, with_trgm: bool) {
     let Some(s) = Scratch::new(tag) else {
         return;
     };
     {
-        let mut store = PostgresStore::open(&s.app).expect("first open");
+        let mut store = s.open().expect("first open");
         let nodes: Vec<Node> = (0..2_000)
             .map(|i| {
                 node(
@@ -574,20 +632,26 @@ fn concurrent_upgrade_opens(tag: &str, with_trgm: bool) {
         store.upsert_nodes(&nodes).expect("rows");
         store.commit_batch().expect("commit");
     }
-    // The store as the build before X1 left it: no search column, no search indexes.
-    s.sql(&s.admin, "ALTER TABLE nodes DROP COLUMN search_tsv");
-    s.sql(&s.admin, "DROP INDEX IF EXISTS idx_nodes_name_trgm");
-    s.sql(&s.admin, "UPDATE meta SET v = 'pre-x1' WHERE k = 'schema_ddl_sha1'");
+    if pre_x1 {
+        // The store as the build before X1 left it: no search column, no search indexes.
+        s.sql(&s.admin, "ALTER TABLE nodes DROP COLUMN search_tsv");
+        s.sql(
+            &s.admin,
+            "UPDATE meta SET v = 'pre-x1' WHERE k = 'schema_ddl_sha1'",
+        );
+    }
     if with_trgm {
         provision_extensions(&s.admin, &["pg_trgm"]).expect("provision");
     }
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
     let handles: Vec<_> = (0..6)
         .map(|_| {
-            let (url, barrier) = (s.app.clone(), barrier.clone());
+            let (url, schema, barrier) = (s.app.clone(), s.schema(), barrier.clone());
             std::thread::spawn(move || {
                 barrier.wait();
-                PostgresStore::open(&url).map(drop).map_err(|e| e.to_string())
+                PostgresStore::open(&url, &schema)
+                    .map(drop)
+                    .map_err(|e| e.to_string())
             })
         })
         .collect();
@@ -596,11 +660,18 @@ fn concurrent_upgrade_opens(tag: &str, with_trgm: bool) {
         .map(|h| h.join().expect("open thread"))
         .collect();
     let failed: Vec<&String> = results.iter().filter_map(|r| r.as_ref().err()).collect();
-    assert!(failed.is_empty(), "concurrent upgrade opens failed: {failed:?}");
-    let store = PostgresStore::open(&s.app).expect("open after");
+    assert!(
+        failed.is_empty(),
+        "concurrent upgrade opens failed: {failed:?}"
+    );
+    let store = s.open().expect("open after");
     // The exact name ranks first; with pg_trgm the fuzzy leg also returns near names after it.
     let hits = ids(&store, text("upgrade_target_17"));
-    assert_eq!(hits.first().map(|h| h.as_str()), Some("x1::up00017"), "{hits:?}");
+    assert_eq!(
+        hits.first().map(|h| h.as_str()),
+        Some("x1::up00017"),
+        "{hits:?}"
+    );
     if !with_trgm {
         assert_eq!(hits, vec!["x1::up00017"]);
     }
@@ -618,10 +689,15 @@ fn concurrent_upgrade_opens(tag: &str, with_trgm: bool) {
 
 #[test]
 fn concurrent_upgrade_opens_all_succeed() {
-    concurrent_upgrade_opens("race", false);
+    concurrent_upgrade_opens("race", true, false);
 }
 
 #[test]
 fn concurrent_upgrade_opens_with_pg_trgm_all_succeed() {
-    concurrent_upgrade_opens("racet", true);
+    concurrent_upgrade_opens("racet", true, true);
+}
+
+#[test]
+fn concurrent_opens_after_provision_build_the_trgm_index_once() {
+    concurrent_upgrade_opens("raceprov", false, true);
 }

@@ -57,26 +57,26 @@ impl Drop for PgTestLease {
     }
 }
 
-/// Drop every table the store creates so each test starts with a fresh schema.
-/// `symbol_gen` matters: its `had_node` marker is sticky by design, so a leftover row from a
-/// prior run would flip first-insert epochs from 0 to 1 and fail the epoch conformance block.
-fn drop_all_tables(url: &str) {
+/// A fresh schema for one test: dropped with everything in it, then handed to the open, which
+/// creates it again. The name is per test (the caller's tag), so a leftover from another run or
+/// test is never reused. `symbol_gen` is why a fresh one matters: its `had_node` marker is sticky
+/// by design, so a leftover row would flip first-insert epochs from 0 to 1.
+fn fresh_schema(url: &str, tag: &str) -> wicked_estate_store::PgSchema {
     use sqlx::postgres::PgPoolOptions;
+    let schema = wicked_estate_store::PgSchema::parse(&format!("conf_{tag}")).expect("schema name");
     let rt = tokio::runtime::Runtime::new().expect("tokio");
     let pool = rt
         .block_on(PgPoolOptions::new().max_connections(1).connect(url))
         .expect("connect for cleanup");
-    rt.block_on(async {
-        sqlx::query(
-            "DROP TABLE IF EXISTS \
-             annotations, edge_history, changes, meta, cache, content, \
-             unresolved_refs, edges, nodes, node_files, files, symbol_gen, \
-             support_owners, edge_supports, edge_base, edge_files CASCADE",
-        )
-        .execute(&pool)
-        .await
-    })
-    .expect("drop tables for fresh conformance run");
+    rt.block_on(
+        sqlx::query(&format!(
+            "DROP SCHEMA IF EXISTS {} CASCADE",
+            schema.quoted()
+        ))
+        .execute(&pool),
+    )
+    .expect("drop the test schema");
+    schema
 }
 
 #[test]
@@ -93,9 +93,10 @@ fn postgres_store_satisfies_graph_store_contract() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _lease = PgTestLease::acquire(&url);
 
-    drop_all_tables(&url);
+    let schema = fresh_schema(&url, "postgres_store_satisfies_graph_store_con");
 
-    let mut store = wicked_estate_store::PostgresStore::open(&url).expect("open postgres store");
+    let mut store =
+        wicked_estate_store::PostgresStore::open(&url, &schema).expect("open postgres store");
     store.set_history_enabled(true).expect("enable history");
     wicked_estate_core::conformance::graph_store_suite(&mut store);
 }
@@ -116,8 +117,9 @@ fn postgres_store_satisfies_text_search_contract() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _lease = PgTestLease::acquire(&url);
-    drop_all_tables(&url);
-    let mut store = wicked_estate_store::PostgresStore::open(&url).expect("open postgres store");
+    let schema = fresh_schema(&url, "text_search");
+    let mut store =
+        wicked_estate_store::PostgresStore::open(&url, &schema).expect("open postgres store");
     assert_eq!(
         store.search_mode().as_str(),
         "tsvector",
@@ -144,9 +146,10 @@ fn postgres_store_satisfies_multi_file_contribution_contract() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _lease = PgTestLease::acquire(&url);
 
-    drop_all_tables(&url);
+    let schema = fresh_schema(&url, "postgres_store_satisfies_multi_file_cont");
 
-    let mut store = wicked_estate_store::PostgresStore::open(&url).expect("open postgres store");
+    let mut store =
+        wicked_estate_store::PostgresStore::open(&url, &schema).expect("open postgres store");
     wicked_estate_core::conformance::multi_file_contribution_suite(&mut store);
 }
 
@@ -166,9 +169,10 @@ fn postgres_store_satisfies_edge_contribution_contract() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _lease = PgTestLease::acquire(&url);
 
-    drop_all_tables(&url);
+    let schema = fresh_schema(&url, "postgres_store_satisfies_edge_contributi");
 
-    let mut store = wicked_estate_store::PostgresStore::open(&url).expect("open postgres store");
+    let mut store =
+        wicked_estate_store::PostgresStore::open(&url, &schema).expect("open postgres store");
     wicked_estate_core::conformance::edge_contribution_suite(&mut store);
 }
 
@@ -189,9 +193,10 @@ fn postgres_store_satisfies_support_replacement_contract() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _lease = PgTestLease::acquire(&url);
 
-    drop_all_tables(&url);
+    let schema = fresh_schema(&url, "postgres_store_satisfies_support_replace");
 
-    let mut store = wicked_estate_store::PostgresStore::open(&url).expect("open postgres store");
+    let mut store =
+        wicked_estate_store::PostgresStore::open(&url, &schema).expect("open postgres store");
     wicked_estate_core::conformance::support_replacement_suite(&mut store);
 }
 
@@ -210,9 +215,10 @@ fn postgres_store_satisfies_semantic_evidence_contract() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _lease = PgTestLease::acquire(&url);
 
-    drop_all_tables(&url);
+    let schema = fresh_schema(&url, "postgres_store_satisfies_semantic_eviden");
 
-    let mut store = wicked_estate_store::PostgresStore::open(&url).expect("open postgres store");
+    let mut store =
+        wicked_estate_store::PostgresStore::open(&url, &schema).expect("open postgres store");
     wicked_estate_core::conformance::semantic_evidence_suite(&mut store);
 }
 
@@ -233,9 +239,10 @@ fn postgres_store_satisfies_backfill_support_contract() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _lease = PgTestLease::acquire(&url);
 
-    drop_all_tables(&url);
+    let schema = fresh_schema(&url, "postgres_store_satisfies_backfill_suppor");
 
-    let mut store = wicked_estate_store::PostgresStore::open(&url).expect("open postgres store");
+    let mut store =
+        wicked_estate_store::PostgresStore::open(&url, &schema).expect("open postgres store");
     wicked_estate_store::backfill_conformance::backfill_support_suite(&mut store);
 }
 
@@ -286,7 +293,7 @@ fn postgres_batch_commits_atomically_no_torn_reads() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _lease = PgTestLease::acquire(&url);
 
-    drop_all_tables(&url);
+    let schema = fresh_schema(&url, "postgres_batch_commits_atomically_no_tor");
 
     const HALF: usize = 50;
     const FULL: u64 = (HALF as u64) * 2;
@@ -298,8 +305,10 @@ fn postgres_batch_commits_atomically_no_torn_reads() {
 
     // Open BOTH stores before the batch starts: `open` runs `ALTER TABLE … IF NOT EXISTS`
     // migrations that need locks an open batch transaction would block on.
-    let reader = wicked_estate_store::PostgresStore::open(&url).expect("open reader store");
-    let mut writer = wicked_estate_store::PostgresStore::open(&url).expect("open writer store");
+    let reader =
+        wicked_estate_store::PostgresStore::open(&url, &schema).expect("open reader store");
+    let mut writer =
+        wicked_estate_store::PostgresStore::open(&url, &schema).expect("open writer store");
 
     let (tx_a, rx_a) = std::sync::mpsc::channel::<()>();
     let (tx_b, rx_b) = std::sync::mpsc::channel::<()>();
@@ -379,7 +388,7 @@ fn postgres_concurrent_support_replacements_serialize() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _lease = PgTestLease::acquire(&url);
-    drop_all_tables(&url);
+    let schema = fresh_schema(&url, "postgres_concurrent_support_replacements");
 
     let fact = |target: &str| {
         Edge::new(
@@ -399,7 +408,7 @@ fn postgres_concurrent_support_replacements_serialize() {
         // Postgres race, and a panic before the barrier would strand the other thread.
         let spawn = |generation: u64, facts: Vec<Edge>| {
             let (owner, barrier) = (owner.clone(), barrier.clone());
-            let mut store = wicked_estate_store::PostgresStore::open(&url).expect("open");
+            let mut store = wicked_estate_store::PostgresStore::open(&url, &schema).expect("open");
             let facts: Vec<wicked_estate_core::SupportFact> = facts
                 .into_iter()
                 .map(|e| wicked_estate_core::SupportFact::from_edge(e).expect("valid fact"))
@@ -418,7 +427,7 @@ fn postgres_concurrent_support_replacements_serialize() {
         if let Err(e) = ra {
             assert!(e.to_string().contains("stale generation"), "{e}");
         }
-        let store = wicked_estate_store::PostgresStore::open(&url).expect("open");
+        let store = wicked_estate_store::PostgresStore::open(&url, &schema).expect("open");
         assert_eq!(
             store.support_generation(&owner).unwrap(),
             Some(3),
@@ -467,16 +476,19 @@ fn postgres_replacement_rolls_back_a_failure_inside_the_transaction() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _lease = PgTestLease::acquire(&url);
-    drop_all_tables(&url);
+    let schema = fresh_schema(&url, "postgres_replacement_rolls_back_a_failur");
 
-    let mut store = wicked_estate_store::PostgresStore::open(&url).expect("open postgres store");
+    let mut store =
+        wicked_estate_store::PostgresStore::open(&url, &schema).expect("open postgres store");
     let raw = |sql: &str| {
         use sqlx::postgres::PgPoolOptions;
         let rt = tokio::runtime::Runtime::new().expect("tokio");
         let pool = rt
             .block_on(PgPoolOptions::new().max_connections(1).connect(&url))
             .expect("connect");
-        rt.block_on(sqlx::raw_sql(sql).execute(&pool))
+        // On this test's schema, where the store's tables are.
+        let sql = format!("SET search_path TO {}; {sql}", schema.quoted());
+        rt.block_on(sqlx::raw_sql(&sql).execute(&pool))
             .expect("raw sql");
     };
     let fact = |t: &str, by: &str| {
@@ -586,11 +598,11 @@ fn postgres_semantic_write_waits_for_reindex_restore() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _lease = PgTestLease::acquire(&url);
-    drop_all_tables(&url);
+    let schema = fresh_schema(&url, "postgres_semantic_write_waits_for_reinde");
 
     // Open both stores before A's transaction so schema setup cannot block the writer thread.
-    let mut a = wicked_estate_store::PostgresStore::open(&url).expect("open store A");
-    let mut b = wicked_estate_store::PostgresStore::open(&url).expect("open store B");
+    let mut a = wicked_estate_store::PostgresStore::open(&url, &schema).expect("open store A");
+    let mut b = wicked_estate_store::PostgresStore::open(&url, &schema).expect("open store B");
     let node = Node::new(
         SymbolId("pg:semantic_claim".into()),
         NodeKind::Function,
@@ -686,17 +698,20 @@ fn postgres_failed_reextract_batch_rolls_back_semantics_and_retries() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _lease = PgTestLease::acquire(&url);
-    drop_all_tables(&url);
+    let schema = fresh_schema(&url, "postgres_failed_reextract_batch_rolls_ba");
 
     let rt = tokio::runtime::Runtime::new().expect("tokio");
     let pool = rt
         .block_on(PgPoolOptions::new().max_connections(1).connect(&url))
         .expect("connect for poison trigger");
     let raw = |sql: &str| {
-        rt.block_on(sqlx::raw_sql(sql).execute(&pool))
+        // On this test's schema, where the store's tables are.
+        let sql = format!("SET search_path TO {}; {sql}", schema.quoted());
+        rt.block_on(sqlx::raw_sql(&sql).execute(&pool))
             .expect("poison trigger SQL");
     };
-    let mut store = wicked_estate_store::PostgresStore::open(&url).expect("open postgres store");
+    let mut store =
+        wicked_estate_store::PostgresStore::open(&url, &schema).expect("open postgres store");
     let node = node("pay", "a.rs");
     store
         .upsert_nodes(std::slice::from_ref(&node))
@@ -802,8 +817,9 @@ fn postgres_store_satisfies_secret_backstop_contract() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _lease = PgTestLease::acquire(&url);
 
-    drop_all_tables(&url);
+    let schema = fresh_schema(&url, "postgres_store_satisfies_secret_backstop");
 
-    let mut store = wicked_estate_store::PostgresStore::open(&url).expect("open postgres store");
+    let mut store =
+        wicked_estate_store::PostgresStore::open(&url, &schema).expect("open postgres store");
     wicked_estate_core::conformance::secret_backstop_suite(&mut store);
 }

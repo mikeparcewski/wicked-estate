@@ -891,12 +891,15 @@ fn matches_ignore_pattern(file: &str, pattern: &str) -> bool {
     file_l.contains(&pat_l)
 }
 
-/// `team provision` (D-5): install `extensions` at the Postgres store `db`, as its role. One row
-/// per extension: its name, schema, and whether it was already installed.
+/// `team provision` (D-5): install `extensions` in the database of the Postgres store spec `db`,
+/// as its role. An extension is per database, so the spec's schema only names the store as every
+/// other command does. One row per extension: its name, schema, and whether it was already
+/// installed.
 #[cfg(feature = "postgres")]
 fn provision(db: &str, extensions: &[String]) -> Result<serde_json::Value> {
+    let (url, _store_schema) = wicked_estate_store::split_pg_spec(db).map_err(to_any)?;
     let names: Vec<&str> = extensions.iter().map(String::as_str).collect();
-    let done = wicked_estate_store::postgres::provision_extensions(db, &names).map_err(to_any)?;
+    let done = wicked_estate_store::postgres::provision_extensions(&url, &names).map_err(to_any)?;
     Ok(done
         .iter()
         .map(|o| {

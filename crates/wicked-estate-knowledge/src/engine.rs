@@ -11,13 +11,13 @@
 
 use uuid::Uuid;
 use wicked_estate_core::{
-    Confidence, Direction, Edge, EdgeKind, GraphRead, GraphWrite, Language, Location, Node,
-    NodeKind, ResolutionTier, Result, Scope, Span, Symbol, SymbolId, SymbolQuery,
+    Confidence, Direction, Edge, EdgeKind, Language, Location, Node, NodeKind, ResolutionTier,
+    Result, Scope, Span, Symbol, SymbolId, SymbolQuery,
 };
 use wicked_estate_memory_core::{Candidate, Tier, budget_pack, rrf_fuse};
 use wicked_estate_overlay::XedgeStore;
-use wicked_estate_retrieve::{Embedder, HashEmbedder, VectorStore};
-use wicked_estate_store::SqliteStore;
+use wicked_estate_retrieve::{Embedder, HashEmbedder};
+use wicked_estate_store::{DomainStore, SqliteStore};
 
 use crate::plane::{Visible, effective_deps, is_untrusted, scope_deps};
 
@@ -270,9 +270,10 @@ fn scope_in_prefix(scope: &str, prefix: &str) -> bool {
 #[cfg(test)]
 pub(crate) type WalkHook = Box<dyn FnMut(&str)>;
 
-/// The knowledge engine: its OWN single-writer SqliteStore (own file → own FTS, DEC-1).
+/// The knowledge engine: its OWN single-writer store (own file → own FTS, DEC-1), on any
+/// [`DomainStore`] backend.
 pub struct KnowledgeEngine {
-    pub(crate) store: SqliteStore,
+    pub(crate) store: Box<dyn DomainStore>,
     embedder: Box<dyn Embedder>,
     /// RRF over-fetch per retriever.
     k: usize,
@@ -330,19 +331,24 @@ fn default_embedder() -> Box<dyn Embedder> {
 impl KnowledgeEngine {
     /// Open an in-memory engine (tests / ephemeral).
     pub fn in_memory() -> Result<Self> {
-        Ok(Self::with_store(SqliteStore::in_memory()?))
+        Ok(Self::with_store(Box::new(SqliteStore::in_memory()?)))
     }
 
     /// Open a durable engine at `path` — knowledge's OWN file (NOT the code/memory db).
     pub fn open(path: &str) -> Result<Self> {
-        let store = SqliteStore::open(path)?;
+        Self::with_backend(Box::new(SqliteStore::open(path)?), path)
+    }
+
+    /// Open on any [`DomainStore`] backend; `spec` is the store's path or URL, shown (credentials
+    /// redacted) when the store holds text written before redaction.
+    pub fn with_backend(store: Box<dyn DomainStore>, spec: &str) -> Result<Self> {
         use wicked_estate_core::redact::{TEXT_REDACTION_EPOCH, TEXT_REDACTION_EPOCH_KEY};
         let epoch = store
             .meta_get(TEXT_REDACTION_EPOCH_KEY)?
             .and_then(|v| v.parse::<u32>().ok());
         if !epoch.is_some_and(|e| e >= TEXT_REDACTION_EPOCH) && store.stats()?.node_count > 0 {
             use std::io::Write as _;
-            let shown = wicked_estate_store::display_spec(path);
+            let shown = wicked_estate_store::display_spec(spec);
             let _ = writeln!(
                 std::io::stderr(),
                 "REDACTION-PENDING: {shown} holds text written before redaction; run \
@@ -352,7 +358,7 @@ impl KnowledgeEngine {
         Ok(Self::with_store(store))
     }
 
-    fn with_store(store: SqliteStore) -> Self {
+    fn with_store(store: Box<dyn DomainStore>) -> Self {
         Self {
             store,
             embedder: default_embedder(),
@@ -399,8 +405,8 @@ impl KnowledgeEngine {
         self
     }
 
-    /// TRUNCATE-checkpoint the knowledge store's WAL — a one-line forwarder to
-    /// `SqliteStore::checkpoint_truncate` (busy-tolerant, never blocking; a `busy` result just
+    /// TRUNCATE-checkpoint the knowledge store's WAL — a one-line forwarder to the backend
+    /// (`SqliteStore::checkpoint_truncate`: busy-tolerant, never blocking; a `busy` result just
     /// defers to a later call).
     pub fn checkpoint_truncate(&mut self) -> Result<wicked_estate_store::WalCheckpointStats> {
         self.store.checkpoint_truncate()
@@ -867,7 +873,7 @@ impl KnowledgeEngine {
         let mut sem = Vec::new();
         if self.embedder.is_semantic() {
             let qvec = self.embedder.embed(query);
-            for (id, _) in <SqliteStore as VectorStore>::nearest(&self.store, &qvec, usize::MAX)? {
+            for (id, _) in self.store.nearest(&qvec, usize::MAX)? {
                 if sem.len() >= self.k {
                     break;
                 }

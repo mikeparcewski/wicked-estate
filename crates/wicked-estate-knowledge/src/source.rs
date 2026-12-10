@@ -29,8 +29,7 @@ use crate::links::{DocLink, LinkedReplaceReport, canonical_links, source_owner_p
 use crate::plane::{SOURCE_KIND, Visible, shown, valid_source_id};
 use serde_json::{Value, json};
 use wicked_estate_core::{
-    GraphRead, GraphWrite, Language, Location, Node, NodeKind, Scope, Span, Symbol, SymbolId,
-    SymbolQuery,
+    Language, Location, Node, NodeKind, Scope, Span, Symbol, SymbolId, SymbolQuery,
 };
 
 /// The manifest node's kind: one per source, never a recall candidate.

@@ -19,8 +19,12 @@ macro_rules! eprintln {
     }};
 }
 
+pub mod domain;
+mod pg_spec;
 pub mod sqlite;
 pub mod writer_lock;
+pub use domain::DomainStore;
+pub use pg_spec::{PgSchema, PgStoreKind, split_pg_spec, store_key};
 pub use sqlite::{
     AccessRecord, CompactStats, RedactionReport, SearchMissRecord, SqliteStore, TelemetryImport,
     WalCheckpointStats,
@@ -1445,7 +1449,9 @@ impl SymbolIndex for MemStore {
 pub enum StoreBackend {
     /// `sqlite://<path>`, a bare path, or `:memory:`.
     Sqlite { path: String },
-    /// `postgres://…` — external relational backend, built behind `--features postgres` (ADR-003).
+    /// `postgres://…?schema=<name>` — external relational backend, built behind
+    /// `--features postgres` (ADR-003). `url` is the whole spec; [`split_pg_spec`] takes the
+    /// schema off it at open, and refuses a spec without one.
     Postgres { url: String },
     /// `surrealdb://…` — server graph backend (W1.5 bake-off challenger).
     SurrealDb { url: String },
@@ -1765,7 +1771,10 @@ pub fn open_store(spec: &str) -> Result<Box<dyn GraphStore>> {
         }
         StoreBackend::Sqlite { path } => Ok(Box::new(SqliteStore::open(path)?)),
         #[cfg(feature = "postgres")]
-        StoreBackend::Postgres { url } => Ok(Box::new(PostgresStore::open(&url)?)),
+        StoreBackend::Postgres { url } => {
+            let (url, schema) = split_pg_spec(&url)?;
+            Ok(Box::new(PostgresStore::open(&url, &schema)?))
+        }
         #[cfg(not(feature = "postgres"))]
         StoreBackend::Postgres { .. } => Err(Error::Invalid(
             "postgres backend requires the 'postgres' feature (ADR-003)".into(),
@@ -2124,7 +2133,10 @@ pub fn open_store_ext(spec: &str) -> wicked_estate_core::Result<Box<dyn GraphSto
         }
         StoreBackend::Sqlite { path } => Ok(Box::new(SqliteStore::open(path)?)),
         #[cfg(feature = "postgres")]
-        StoreBackend::Postgres { url } => Ok(Box::new(PostgresStore::open(&url)?)),
+        StoreBackend::Postgres { url } => {
+            let (url, schema) = split_pg_spec(&url)?;
+            Ok(Box::new(PostgresStore::open(&url, &schema)?))
+        }
         #[cfg(not(feature = "postgres"))]
         StoreBackend::Postgres { .. } => Err(Error::Invalid(
             "postgres backend requires the 'postgres' feature (ADR-003)".into(),
@@ -2178,6 +2190,9 @@ impl GraphStoreMutExt for PostgresStore {
     }
     fn cache_get_key(&self, key: &str) -> Option<String> {
         self.cache_get(key).ok().flatten()
+    }
+    fn redaction_pending(&self) -> bool {
+        PostgresStore::redaction_pending(self)
     }
 
     /// PostgresStore's text search reads `nodes.search_tsv`, a generated column Postgres keeps

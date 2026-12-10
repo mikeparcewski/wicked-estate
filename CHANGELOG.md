@@ -2,6 +2,36 @@
 
 ## [Unreleased]
 
+### Changed
+
+| Item | Change |
+|---|---|
+| Team Postgres, one schema per store (X2, D-2/D-3) | One team database now holds one schema per store kind (graph, memory, knowledge, xedge) and per repo. `PostgresStore::open(url, &PgSchema)` and every factory spec name the schema (`postgres://…/db?schema=<name>`); a spec without one is refused before any connection, and its error never repeats the URL. The naming rule is `PgSchema::for_store`: `estate_<kind>`, or `estate_<kind>__<slug>_<hash>` for a repo (a graph is always per repo). Names are validated and quoted. Statements see their schema only (`search_path` is the schema, then `pg_temp`, without `public`). The support and semantics advisory locks are per schema, so stores in one database never wait on each other. **Breaking for team users:** a `WICKED_STORE_URL` must now carry `?schema=` until the CLI and the MCP server derive it. The MCP server's store-collision guard compares Postgres stores by host, port, database and schema, with the URL overrides the driver reads and some of its defaults (`store_key`; see Known limits). |
+| Read-only Postgres open (A5) | `PostgresStore::open_readonly` runs no DDL and no meta write, refuses a schema that is missing a store table, and makes every session and batch read-only. It checks that the tables exist, not the DDL version or the columns (see Known limits). |
+| One pool per process (A6) | Every Postgres store a process opens on one URL shares one pool: at most 8 connections, idle ones closed after 60 s, a 30 s acquire timeout. Before, each open made its own pool at the driver defaults (10 connections each). |
+| Redaction epochs on Postgres (B4) | A writable open of an empty Postgres store records `redaction_epoch` and `text_redaction_epoch`, as SQLite does, and `PostgresStore` answers `redaction_pending` (a code graph with no current epoch) instead of always false. |
+| Postgres DDL once per change | A writable open of a store already at this build's DDL runs no DDL and takes no lock: it reads the DDL version (`schema_ddl_sha1` in `meta`, the SHA-1 of the DDL text). Before, every open ran `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`, which takes ACCESS EXCLUSIVE, so each process start briefly blocked the store. When the version differs, the DDL runs under a per-schema advisory lock and the version is re-checked inside it. |
+
+### Fixed
+
+| Issue | Correction | Fix |
+|---|---|---|
+| [#703](https://github.com/mikeparcewski/wicked-estate/issues/703), W6 | The release binaries include the Postgres backend, so `wicked-estate --db postgres://…` works without a source build. `wicked-estate-mcp` gains a `postgres` feature that forwards to the store; the release builds enable it in both binaries. sqlx uses rustls with ring and webpki-roots, so the glibc 2.28 floor, the macOS 11.0 minimum and the static Windows CRT hold, and their release checks are unchanged. The smoke test checks that every archive has the backend, and on Linux it indexes and reads a live Postgres that accepts only TLS, from rockylinux:8, rockylinux:9 and debian:12. It fails if a store password reaches any output, on the failed connect and on the live run. The MCP server still refuses a Postgres store at startup. CI adds a clippy step for the MCP with the feature and a `postgres-mcp` job that runs the MCP tests with the feature against a live Postgres. | this PR |
+
+### Changed
+
+| Area | Change | Fix |
+|---|---|---|
+| Store seam for memory and knowledge (Postgres team mode, C1) | The memory crate's `MemStore` trait moved to the store crate as `wicked_estate_store::DomainStore`, and gained `rollback_batch`, `meta_get` and `data_version`. This breaks library callers that named `wicked_estate_memory::MemStore`. No checked production consumer names it (wicked-core 0.36.2 deps and imports, crew, garden). wicked-core calls `MemoryEngine::with_backend(Box::new(store), …)` without naming the trait. `KnowledgeEngine` now holds a `Box<dyn DomainStore>` and has `KnowledgeEngine::with_backend(store, spec)`; `open` goes through it, so SQLite behaves as before. The knowledge crate has a `postgres` feature. On Postgres, `data_version` returns an error (no exact equivalent yet), so the knowledge `neighbors` walk refuses there instead of returning a mixed read. Nothing in the MCP server or CLI opens memory or knowledge on Postgres yet. | this PR |
+
+### Known limits
+
+| Area | W | Behavior |
+|---|---|---|
+| Read-only Postgres open of an older store (A5) | W6 | `open_readonly` checks that the store's tables exist, not its DDL version or columns. A store an older build wrote opens read-only, and a query that needs a column the store lacks fails when it runs. Opening the store writable once brings it up to date. |
+| Postgres store identity in the MCP collision guard (X2) | W4 | `store_key` applies only the defaults `PGHOST` or `localhost`, `PGPORT` or 5432, `PGUSER`, and `PGDATABASE` or the user. It does not apply the driver's `PGHOSTADDR`, OS user name or Unix-socket host defaults. So a spec that spells one of those values out and a spec that leaves it to the driver get different keys, and the guard does not report them as one store. |
+| `MemStore` removed (C1) | W4 | Out-of-tree code that imports `wicked_estate_memory::MemStore` no longer compiles. It must import `wicked_estate_store::DomainStore` instead, and implement `rollback_batch`, `meta_get` and `data_version` if it implements the trait. |
+
 ## [0.40.0] — 2026-12-10
 
 Minor release containing #726 (Refs #725). It is a minor bump because `wicked_estate_store::resolve_store_spec` and `resolve_store_spec_from` now return `ResolvedStore { spec, warning }` instead of `String`, which breaks library callers. No consumer repo calls them (wicked-core pins the estate crates at 0.36.2 and does not use this function).

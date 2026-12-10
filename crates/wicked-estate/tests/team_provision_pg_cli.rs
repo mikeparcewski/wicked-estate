@@ -48,10 +48,13 @@ fn stats_mode(dir: &Path, url: &str) -> (String, serde_json::Value) {
 
 #[test]
 fn provision_installs_pg_trgm_and_stats_reports_the_mode() {
-    let Ok(url) = std::env::var("TEST_POSTGRES_PROVISION_URL") else {
+    let Ok(bare) = std::env::var("TEST_POSTGRES_PROVISION_URL") else {
         eprintln!("team_provision_pg_cli: TEST_POSTGRES_PROVISION_URL not set — skipping");
         return;
     };
+    // A store spec names its schema; the extension itself is per database.
+    let sep = if bare.contains('?') { '&' } else { '?' };
+    let url = format!("{bare}{sep}schema=estate_provision_cli");
     let scratch = tempfile::tempdir().unwrap();
     let dir = scratch.path();
     std::fs::write(
