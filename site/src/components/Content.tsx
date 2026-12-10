@@ -1148,7 +1148,7 @@ function Storage() {
             <p className="sd-label">Your machine</p>
             <div className="sd-procs">
               <span className="sd-proc"><code>wicked-estate</code><small>CLI</small></span>
-              <span className="sd-proc sd-proc--mcp"><code>wicked-estate-mcp</code><small>MCP server</small><em className="sd-team">serves the team graph</em></span>
+              <span className="sd-proc sd-proc--mcp"><code>wicked-estate-mcp</code><small>MCP server</small><em className="sd-team">serves team mode</em></span>
             </div>
             <div className="sd-dbs">
               <span className="cyl cyl--graph sd-local-graph"><i />graph.db</span>
