@@ -44,11 +44,14 @@ Under `local`, a set-but-unused `WICKED_STORE_URL` is inert (shared shell
 profiles may export it permanently).
 
 Wherever either binary prints a store spec (stdout, stderr, an error, a bus
-event, an MCP response), a plain path is shown as it is and a URL only by its
-scheme (`postgres://…`), so a store password never reaches output. A spec that
-could carry a credential without a `://` (a `key=value` string, `user@host`, a
-`?query`) is not shown at all, and neither is a `WICKED_RUNTIME` value that is
-not a plain name.
+event, an MCP response), a plain path is shown as it is, even with `@`, `=` or
+`?` in it, and so is a `sqlite://<path>` that carries no credential. Any other
+URL is shown only by its scheme (`postgres://…`), so a store password never
+reaches output. A `scheme:` URI is not shown at all, and neither is a spec that
+carries a `user:password@` or a `password=` (`passwd=`, `pwd=`, `key=`,
+`secret=`, `token=`) value, or a `WICKED_RUNTIME` value that is not a plain
+name. An error a library prints around a spec that is not shown has its copy of
+the spec replaced; if it still repeats a credential, its detail is withheld.
 
 ### Reaching the shared store: name the local graph in the environment, not `--db`
 
