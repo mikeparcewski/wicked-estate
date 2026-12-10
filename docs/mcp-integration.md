@@ -95,11 +95,11 @@ claude mcp add wicked-estate -s project -- wicked-estate-mcp --db "$PWD/.wicked-
 claude mcp list          # verify
 ```
 
-**Team runtime:** `--db` outranks `WICKED_RUNTIME=team`. Under team, every recipe on this page
-serves the local graph it names and warns (on stderr, in the `initialize` instructions and in the
-`tools/list` `_meta`). To have the team profile win, name the graph with
-`WICKED_ESTATE_DB` instead of `--db`, for example
-`claude mcp add wicked-estate -s project -e WICKED_ESTATE_DB="$PWD/.wicked-estate/graph.db" -- wicked-estate-mcp`.
+**Team store:** `--db` outranks the team store (`WICKED_STORE_URL` naming Postgres). With a team
+store set, every recipe on this page serves the local graph it names and warns (on stderr, in the
+`initialize` instructions and in the `tools/list` `_meta`). `WICKED_ESTATE_DB` is a local pin too.
+To have the team store win, launch the server with no local graph, for example
+`claude mcp add wicked-estate -s project -- wicked-estate-mcp` with `WICKED_STORE_URL` set.
 The server cannot serve the shared Postgres store yet, so that launch then refuses to start with a
 clear message ([team-runtime.md](team-runtime.md)).
 

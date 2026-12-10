@@ -1,15 +1,14 @@
-# Self-hosted shared Postgres for the wicked foundation team profile
-# (WICKED_RUNTIME=team, decision #3: team infra = self-hosted shared Postgres;
-# local zero-infra SQLite stays the default).
+# Self-hosted shared Postgres for the wicked team store
+# (decision #3: team infra = self-hosted shared Postgres; local zero-infra
+# SQLite stays the default).
 #
 # Bring-up:
 #   WICKED_PG_PASSWORD=change-me docker compose -f deploy/docker-compose.team.yml up -d
 #
-# Then point the foundation at it:
-#   export WICKED_RUNTIME=team
+# Then point estate at it (WICKED_STORE_URL alone selects the team store):
 #   export WICKED_STORE_URL=postgres://wicked:$WICKED_PG_PASSWORD@<host>:5432/wicked_estate?schema=<name>
 #
-# See docs/team-runtime.md for the resolution rules and the per-package
+# See docs/team-runtime.md for the selection rules and the per-package
 # coverage matrix (what team mode flips today vs the named follow-ups).
 services:
   wicked-foundation-pg:

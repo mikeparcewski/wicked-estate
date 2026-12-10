@@ -45,8 +45,9 @@ import type { CSSProperties, ReactNode, KeyboardEvent as ReactKeyboardEvent } fr
      .github/workflows/binaries.yml. Never "one binary".
    - Storage: the MCP server, memory and knowledge use local SQLite; a shared
      PostgreSQL code graph is an optional CLI build (--features postgres), and
-     the MCP server refuses team mode, except that an explicit --db outranks it:
-     the server then warns and serves the local store (docs/team-runtime.md).
+     the MCP server refuses the team store (WICKED_STORE_URL), except that a
+     local --db or WICKED_ESTATE_DB outranks it: the server then warns and serves
+     the local store (docs/team-runtime.md). Estate reads no WICKED_RUNTIME.
    - The playground is scripted: it shows the shape of real answers, it never
      runs a query. Every datum below (BLAST, WHY, STACK, the order.paid edges,
      TIERS, TOOLSETS) is that scripted data; the scenes only re-show it.
@@ -1123,7 +1124,7 @@ function Storage() {
   const rows: [string, string, string][] = [
     ['Store', 'a local graph.db (one repo, or several with --repo)', 'a Postgres you host'],
     ['Writers', 'one writer, no daemon', 'the whole team, concurrently'],
-    ['Setup', 'nothing to run', 'WICKED_RUNTIME=team and WICKED_STORE_URL, on a --features postgres build'],
+    ['Setup', 'nothing to run', 'WICKED_STORE_URL=postgres://…?schema=…, on a --features postgres build'],
     ['MCP server', 'serves it', 'not yet: it refuses team mode; with --db it warns and serves the local store'],
     ['Memory and knowledge', 'local SQLite', 'still local SQLite; not shared yet'],
   ]
@@ -1173,7 +1174,7 @@ function Storage() {
             { id: 'solo', name: 'SQLite · solo' }, { id: 'team', name: 'PostgreSQL · team' },
           ]} />
           <div className="store-cmd" data-storage-cmd>
-            <span className="stk"><span data-off={shared ? 'true' : undefined}>wicked-estate index . --db graph.db</span><span data-off={!shared ? 'true' : undefined}>WICKED_RUNTIME=team wicked-estate index .</span></span>
+            <span className="stk"><span data-off={shared ? 'true' : undefined}>wicked-estate index . --db graph.db</span><span data-off={!shared ? 'true' : undefined}>WICKED_STORE_URL=… wicked-estate index .</span></span>
           </div>
           <table className="store-t">
             <tbody>

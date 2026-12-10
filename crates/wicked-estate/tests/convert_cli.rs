@@ -185,22 +185,21 @@ fn the_isolated_child_masks_before_it_replies() {
     assert!(!reply.contains("hunter2-example"), "{reply}");
 }
 
-/// No store configuration reaches `convert`, valid or broken: a team runtime with no URL, an
-/// unknown runtime, or a store path. The command and its help still work, and nothing appears
-/// where that store would be.
+/// No store configuration reaches `convert`, valid or broken: a team store URL without a schema,
+/// one that cannot connect, or a store path. The command and its help still work, and nothing
+/// appears where that store would be.
 #[test]
 fn store_configuration_never_reaches_convert_or_its_help() {
     let elsewhere = tempfile::tempdir().unwrap();
     let db = elsewhere.path().join("graph.db");
     let db = db.to_str().unwrap();
     for store_env in [
-        &[("WICKED_RUNTIME", "team")][..],
-        &[("WICKED_RUNTIME", "no-such-runtime")],
+        &[("WICKED_STORE_URL", "postgres://127.0.0.1:1/none")][..],
         &[("WICKED_ESTATE_DB", db)],
-        &[
-            ("WICKED_RUNTIME", "team"),
-            ("WICKED_STORE_URL", "postgres://127.0.0.1:1/none"),
-        ],
+        &[(
+            "WICKED_STORE_URL",
+            "postgres://127.0.0.1:1/none?schema=estate_graph",
+        )],
     ] {
         let (out, _) = convert_with(&fixture("deck.pptx"), &[], store_env);
         assert!(

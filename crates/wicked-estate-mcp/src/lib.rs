@@ -831,11 +831,11 @@ pub struct ServerStatus {
     /// The tools stay advertised; every call is refused with this reason, and the `initialize`
     /// `instructions` and the `tools/list` `_meta` carry it. `None` = the graph is served.
     pub graph_unavailable: Option<String>,
-    /// Set when an explicit `--db` outranks `WICKED_RUNTIME=team`, or an unrecognized
-    /// `WICKED_RUNTIME` value (wicked-estate#725): the server serves that store, not a shared team
-    /// store. Never silent: it rides the `initialize` `instructions` and the `tools/list` `_meta`.
-    /// Carries no URL or credential.
-    pub store_profile_warning: Option<String>,
+    /// Set when a local `--db` or `WICKED_ESTATE_DB` outranks the team store `WICKED_STORE_URL`
+    /// (wicked-estate#725): the server serves that local store, not the shared team store. Never
+    /// silent: it rides the `initialize` `instructions` and the `tools/list` `_meta`. Carries no
+    /// URL or credential.
+    pub store_warning: Option<String>,
     /// The text search the served graph store runs (operator ruling D-5), from
     /// `GraphStoreMutExt::text_search_mode`: `fts5` (SQLite), `tsvector` or `tsvector+pg_trgm`
     /// (Postgres). Detected when the store opened; it rides the `tools/list` `_meta` as
@@ -858,9 +858,9 @@ impl ServerStatus {
         self
     }
 
-    /// This status with the team-profile override `warning` reported (wicked-estate#725).
-    pub fn with_store_profile_warning(mut self, warning: impl Into<String>) -> Self {
-        self.store_profile_warning = Some(warning.into());
+    /// This status with the team-store override `warning` reported (wicked-estate#725).
+    pub fn with_store_warning(mut self, warning: impl Into<String>) -> Self {
+        self.store_warning = Some(warning.into());
         self
     }
 
@@ -877,8 +877,8 @@ impl ServerStatus {
     }
 }
 
-/// The store-profile notice an agent reads in `initialize` and `tools/list` (wicked-estate#725).
-fn store_profile_notice(warning: &str) -> String {
+/// The store notice an agent reads in `initialize` and `tools/list` (wicked-estate#725).
+fn store_notice(warning: &str) -> String {
     format!("wicked-estate: WARNING: {warning}")
 }
 
@@ -1467,10 +1467,7 @@ fn handle_initialize_unified(id: &Value, status: &ServerStatus) -> Value {
         }
     });
     let notices: Vec<String> = [
-        status
-            .store_profile_warning
-            .as_deref()
-            .map(store_profile_notice),
+        status.store_warning.as_deref().map(store_notice),
         status
             .graph_unavailable
             .as_deref()
@@ -1540,11 +1537,11 @@ fn tools_list_unified(
     if let Some(mode) = &status.search_mode {
         result["_meta"]["wicked-estate/search"] = json!({ "mode": mode });
     }
-    if let Some(warning) = &status.store_profile_warning {
+    if let Some(warning) = &status.store_warning {
         result["_meta"]["wicked-estate/store"] = json!({
-            "profile_overridden": true,
+            "team_store_overridden": true,
             "warning": warning,
-            "notice": store_profile_notice(warning),
+            "notice": store_notice(warning),
         });
     }
     if let Some(reason) = &status.graph_unavailable {

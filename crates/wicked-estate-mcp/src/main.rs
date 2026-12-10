@@ -34,11 +34,11 @@ static ALLOC: BudgetAlloc = BudgetAlloc::new();
 
 const DEFAULT_DB: &str = ".wicked-estate/graph.db";
 
-/// The graph spec, plus the warning to report when an explicit `--db` outranks
-/// `WICKED_RUNTIME=team` (wicked-estate#725).
+/// The graph spec, plus the warning to report when a local `--db` or `WICKED_ESTATE_DB` outranks
+/// the team store `WICKED_STORE_URL` (wicked-estate#725).
 fn resolve_db_path() -> Result<(String, Option<String>)> {
-    // Priority: --db <path> > WICKED_RUNTIME=team profile (WICKED_STORE_URL)
-    // > WICKED_ESTATE_DB env > default — the shared resolution seam the CLI uses too
+    // Priority: --db <path> > WICKED_ESTATE_DB > the team store (WICKED_STORE_URL naming
+    // Postgres) > default — the shared selection seam the CLI uses too
     // (wicked_estate_store::resolve_store_spec, see docs/team-runtime.md).
     let mut explicit: Option<String> = None;
     let mut args = std::env::args().skip(1);
@@ -52,7 +52,7 @@ fn resolve_db_path() -> Result<(String, Option<String>)> {
     let wicked_estate_store::ResolvedStore { spec, warning } =
         wicked_estate_store::resolve_store_spec(explicit.as_deref(), DEFAULT_DB)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-    // HONEST GAP (team profile): the MCP server cannot serve a Postgres graph store yet —
+    // HONEST GAP (team store): the MCP server cannot serve a Postgres graph store yet —
     // its async read path is the SqlitePool (open_async_store) and the memory / knowledge /
     // embedding stores open SqliteStore directly. Failing loudly here beats a confusing
     // "unable to open database file" from five init sites below. Team mode today covers the
@@ -60,11 +60,11 @@ fn resolve_db_path() -> Result<(String, Option<String>)> {
     // memory/knowledge) is the named follow-up in docs/team-runtime.md.
     if spec.starts_with("postgres://") || spec.starts_with("postgresql://") {
         anyhow::bail!(
-            "WICKED_RUNTIME=team: wicked-estate-mcp cannot serve a Postgres store yet — the \
-             MCP async graph path and the memory/knowledge stores are SQLite-only today. Team \
-             mode currently covers the `wicked-estate` CLI and the store layer (see \
-             docs/team-runtime.md, 'MCP on Postgres' follow-up). Unset WICKED_RUNTIME (or set \
-             WICKED_RUNTIME=local) to serve the local store."
+            "wicked-estate-mcp cannot serve a Postgres store yet — the MCP async graph path \
+             and the memory/knowledge stores are SQLite-only today. Team mode currently covers \
+             the `wicked-estate` CLI and the store layer (see docs/team-runtime.md, 'MCP on \
+             Postgres' follow-up). Name a local graph with --db or WICKED_ESTATE_DB to serve \
+             it."
         );
     }
     if let Some(w) = &warning {
@@ -327,7 +327,7 @@ fn main() -> Result<()> {
 async fn serve() -> Result<()> {
     // DES-GROUNDING-001 §3.0: read-only mode — advertise + dispatch only read/query tools.
     let read_only = resolve_read_only();
-    let (db_path, store_profile_warning) = resolve_db_path()?;
+    let (db_path, store_warning) = resolve_db_path()?;
     let db_path = read_only_store(db_path, read_only, "graph");
     // wicked-crew#1497: a refused graph is never opened; the server serves an empty stand-in that
     // every graph tool refuses to answer from (`ServerStatus::graph_unavailable`).
@@ -430,8 +430,8 @@ async fn serve() -> Result<()> {
     };
     // What the dispatch reports about this server's own health (estate#375).
     let mut status = ServerStatus::default();
-    if let Some(warning) = store_profile_warning {
-        status = status.with_store_profile_warning(warning);
+    if let Some(warning) = store_warning {
+        status = status.with_store_warning(warning);
     }
     if let Some(reason) = &graph_refused {
         status = status.with_graph_unavailable(reason.clone());

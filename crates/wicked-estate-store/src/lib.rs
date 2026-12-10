@@ -1484,54 +1484,50 @@ impl StoreBackend {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// WICKED_RUNTIME profile resolution — the foundation team-profile seam.
+// Store selection — one rule for the CLI and the MCP server (docs/team-runtime.md).
 //
-// The wicked foundation packages (wicked-estate, wicked-vault, wicked-ledger,
-// wicked-bus) flip together on one environment switch:
+// The team store is WICKED_STORE_URL when it names Postgres (postgres:// or postgresql://,
+// operator ruling D-6, 2026-12-10). Estate reads no runtime profile: WICKED_RUNTIME is
+// wicked-crew's auth setting and selects nothing here.
 //
-//   WICKED_RUNTIME=local   (default) — zero-infra local SQLite
-//   WICKED_RUNTIME=team    — self-hosted shared Postgres (decision #3),
-//                            named by WICKED_STORE_URL=postgres://…
+// Priority (narrow-explicit beats broad-shared beats the default):
+//   1. an explicit spec (a CLI `--db` flag): the operator said exactly where;
+//   2. WICKED_ESTATE_DB: estate's own graph pin;
+//   3. the team store, WICKED_STORE_URL naming Postgres;
+//   4. the caller's default spec.
+// A non-Postgres store chosen by 1 or 2 while a team store is set is served with a loud
+// warning (wicked-estate#725): the process serves that local store, not the shared one, and
+// must say so.
 //
-// Resolution priority (narrow-explicit beats broad-profile beats ambient):
-//   1. an explicit spec (a CLI `--db` flag) — the operator said exactly where.
-//      Honored under any profile; under `team` (or an unrecognized profile) a
-//      non-Postgres explicit spec carries a loud warning (wicked-estate#725): the
-//      process serves that local store, not a shared one, and must say so
-//   2. WICKED_RUNTIME=team → WICKED_STORE_URL (the profile IS the point:
-//      one switch retargets the foundation coherently, including over an
-//      ambient WICKED_ESTATE_DB from a shell profile)
-//   3. WICKED_ESTATE_DB — the ambient local override
-//   4. the caller's default spec
-//
-// Fail-loud rules: `team` without a postgres:// WICKED_STORE_URL is an error,
-// and an unrecognized WICKED_RUNTIME value is an error — a typo must never
-// silently fall back to a local store in a deployment that believes it is
-// shared. See docs/team-runtime.md for the per-package coverage matrix.
+// Fail-loud rules: a team store URL that is selected must name its schema (`?schema=<name>`,
+// once, no `#` fragment) and use a lowercase scheme, else it is an error before any connection.
+// A WICKED_STORE_URL that does not name Postgres is not a team store and is ignored, as
+// wicked-crew and wicked-garden classify it.
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// A resolved store spec, plus the warning the caller must print when an explicit spec outranks
-/// the runtime profile. The CLI and the MCP both resolve through this one rule (wicked-estate#725).
+/// The environment variable that names the team store.
+const STORE_URL_ENV: &str = "WICKED_STORE_URL";
+
+/// A resolved store spec, plus the warning the caller must print when a local store outranks
+/// the team store. The CLI and the MCP both resolve through this one rule (wicked-estate#725).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedStore {
     /// The store spec to open.
     pub spec: String,
-    /// Set when an explicit spec outranks `WICKED_RUNTIME=team` (or an unrecognized profile):
-    /// the process serves that store, not a shared team store. It never contains a URL, so no
-    /// credential reaches stderr or an agent.
+    /// Set when an explicit `--db` or `WICKED_ESTATE_DB` names a local store while
+    /// `WICKED_STORE_URL` names a team store: the process serves that local store, not the shared
+    /// one. It never contains a URL, so no credential reaches stderr or an agent.
     pub warning: Option<String>,
 }
 
-/// Resolve the effective store spec from an explicit override plus the
-/// `WICKED_RUNTIME` profile in the process environment. Thin env wrapper over
+/// Resolve the effective store spec from an explicit override plus `WICKED_ESTATE_DB` and
+/// `WICKED_STORE_URL` in the process environment. Thin env wrapper over
 /// [`resolve_store_spec_from`] (the unit-tested pure logic).
 pub fn resolve_store_spec(explicit: Option<&str>, default_spec: &str) -> Result<ResolvedStore> {
-    let runtime = std::env::var("WICKED_RUNTIME").ok();
-    let store_url = std::env::var("WICKED_STORE_URL").ok();
+    let store_url = std::env::var(STORE_URL_ENV).ok();
     let estate_db = std::env::var("WICKED_ESTATE_DB").ok();
     resolve_store_spec_from(
         explicit,
-        runtime.as_deref(),
         store_url.as_deref(),
         estate_db.as_deref(),
         default_spec,
@@ -1643,119 +1639,75 @@ pub fn scrub_spec(message: &str, spec: &str) -> String {
     }
 }
 
-/// How an error or warning names a `WICKED_RUNTIME` value: a plain profile-like name is quoted,
-/// anything else (a pasted URL, say) is not shown.
-fn display_profile(value: &str) -> String {
-    let plain = !value.is_empty()
-        && value.len() <= 32
-        && value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
-    if plain {
-        format!("WICKED_RUNTIME='{value}'")
-    } else {
-        "WICKED_RUNTIME (its value is not shown: it is not a plain profile name)".to_string()
-    }
+/// The team store: `WICKED_STORE_URL`, trimmed, when its scheme names Postgres in any letter
+/// case (an uppercase scheme is still a team store, refused by [`team_store_spec`], never a
+/// local path). `None` when it is unset, blank or names anything else.
+fn team_store_url(store_url: Option<&str>) -> Option<&str> {
+    let url = store_url.map(str::trim).filter(|u| !u.is_empty())?;
+    let scheme = url.split_once("://")?.0.to_ascii_lowercase();
+    matches!(scheme.as_str(), "postgres" | "postgresql").then_some(url)
 }
 
-/// The warning for an explicit spec under `profile` (trimmed, lowercased), or `None` when the
-/// profile asks for nothing the explicit spec contradicts.
-fn explicit_spec_warning(
-    spec: &str,
-    profile: Option<&str>,
-    store_url: Option<&str>,
-) -> Option<String> {
-    let named = format!("the explicit store '{}'", display_spec(spec));
-    match profile {
-        None | Some("local") => None,
-        Some("team") if is_postgres_spec(spec) => None,
-        Some("team") => {
-            let url_state = match store_url.map(str::trim).filter(|u| !u.is_empty()) {
-                None => " (WICKED_STORE_URL is not set, so there is no team store to serve)",
-                Some(u) if !is_postgres_spec(u) => {
-                    " (WICKED_STORE_URL is not a postgres:// URL, so there is no team store to serve)"
-                }
-                Some(_) => "",
-            };
-            Some(format!(
-                "WICKED_RUNTIME=team is set, but {named} outranks it: this process serves that \
-                 LOCAL store, NOT the shared team store{url_state}. Without the explicit store \
-                 (--db), the team profile applies (the MCP server cannot serve a Postgres store \
-                 yet, so it then refuses to start). To keep this store and silence this warning, \
-                 set WICKED_RUNTIME=local."
-            ))
-        }
-        Some(other) => Some(format!(
-            "{} is not a recognized runtime profile (expected 'local' or 'team'); it is ignored \
-             because {named} outranks it. Without an explicit store this is an error.",
-            display_profile(other)
-        )),
+/// The selected team store URL, checked before any connection: a lowercase scheme and exactly
+/// one `?schema=<name>` (no schema is assumed). The error names the variable, never its value.
+fn team_store_spec(url: &str) -> Result<String> {
+    if !is_postgres_spec(url) {
+        return Err(Error::Invalid(format!(
+            "{STORE_URL_ENV} names a Postgres store with an uppercase scheme: use lowercase \
+             postgres:// or postgresql://"
+        )));
     }
+    split_pg_spec(url)
+        .map_err(|e| Error::Invalid(format!("{STORE_URL_ENV} (the team store): {e}")))?;
+    Ok(url.to_string())
 }
 
-/// Pure profile-resolution logic — see the module-section comment above for
-/// the priority order and fail-loud rules. `runtime`/`store_url`/`estate_db`
-/// mirror `WICKED_RUNTIME`/`WICKED_STORE_URL`/`WICKED_ESTATE_DB`.
+/// The warning for a local store `spec`, named by `source`, served while a team store is set.
+fn local_over_team_warning(spec: &str, source: &str) -> String {
+    format!(
+        "{STORE_URL_ENV} names a team Postgres store, but {source} names the local store '{}': \
+         this process serves that LOCAL store, NOT the shared team store. Without {source}, \
+         the team store applies. To keep this store and silence this warning, unset \
+         {STORE_URL_ENV} for this process.",
+        display_spec(spec)
+    )
+}
+
+/// Pure store-selection logic — see the section comment above for the priority order and the
+/// fail-loud rules. `store_url`/`estate_db` mirror `WICKED_STORE_URL`/`WICKED_ESTATE_DB`.
 pub fn resolve_store_spec_from(
     explicit: Option<&str>,
-    runtime: Option<&str>,
     store_url: Option<&str>,
     estate_db: Option<&str>,
     default_spec: &str,
 ) -> Result<ResolvedStore> {
-    let profile = runtime
-        .map(|r| r.trim().to_ascii_lowercase())
-        .filter(|r| !r.is_empty());
-    // 1. Explicit spec: the operator named the exact store — profiles don't override it
-    //    (crew-style repo-scoped stores stay repo-scoped under any profile), but a team or
-    //    unrecognized profile it contradicts is reported, never silently dropped (#725).
-    if let Some(spec) = explicit.filter(|s| !s.is_empty()) {
-        return Ok(ResolvedStore {
-            spec: spec.to_string(),
-            warning: explicit_spec_warning(spec, profile.as_deref(), store_url),
-        });
-    }
-    let spec = match profile.as_deref() {
-        // 3./4. Local profile (default): ambient WICKED_ESTATE_DB, else the caller default.
-        // A set-but-unused WICKED_STORE_URL is ignored under local (documented). Trimmed:
-        // templated shell profiles leak whitespace, which would otherwise become part of
-        // the path and fail later with a confusing open error.
-        None | Some("local") => Ok(estate_db
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| default_spec.to_string())),
-        // 2. Team profile: the shared Postgres, and nothing else — refusing to fall back
-        //    keeps "the deployment believes state is shared" and reality in agreement.
-        Some("team") => {
-            // Trimmed BEFORE the scheme check: a trailing newline in the env var must not
-            // turn a valid postgres:// URL into a false "non-postgres" error.
-            let url = store_url
+    let team = team_store_url(store_url);
+    // 1./2. A store the caller or WICKED_ESTATE_DB names is honored (crew-style repo-scoped
+    // stores stay repo-scoped), but a team store it outranks is reported, never silently
+    // dropped (#725). WICKED_ESTATE_DB is trimmed: templated shell profiles leak whitespace,
+    // which would otherwise become part of the path and fail later with a confusing open error.
+    let pinned = explicit
+        .filter(|s| !s.is_empty())
+        .map(|s| (s, "--db"))
+        .or_else(|| {
+            estate_db
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    Error::Invalid(
-                        "WICKED_RUNTIME=team requires WICKED_STORE_URL=postgres://… (the \
-                     self-hosted shared Postgres); refusing to silently fall back to a \
-                     local store under a team profile"
-                            .into(),
-                    )
-                })?;
-            if !(url.starts_with("postgres://") || url.starts_with("postgresql://")) {
-                return Err(Error::Invalid(format!(
-                    "WICKED_RUNTIME=team requires a postgres:// (or postgresql://) \
-                     WICKED_STORE_URL — got '{}'. The team profile is a self-hosted \
-                     shared Postgres, not a local file",
-                    display_spec(url)
-                )));
-            }
-            Ok(url.to_string())
-        }
-        Some(other) => Err(Error::Invalid(format!(
-            "{} is not a recognized runtime profile (expected 'local' or 'team')",
-            display_profile(other)
-        ))),
-    }?;
+                .map(|s| (s, "WICKED_ESTATE_DB"))
+        });
+    if let Some((spec, source)) = pinned {
+        let warning = (team.is_some() && !is_postgres_spec(spec))
+            .then(|| local_over_team_warning(spec, source));
+        return Ok(ResolvedStore {
+            spec: spec.to_string(),
+            warning,
+        });
+    }
+    // 3./4. The team store, else the caller's default.
+    let spec = match team {
+        Some(url) => team_store_spec(url)?,
+        None => default_spec.to_string(),
+    };
     Ok(ResolvedStore {
         spec,
         warning: None,
@@ -2839,243 +2791,178 @@ mod tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Tests — WICKED_RUNTIME profile resolution (pure logic, no env mutation)
+// Tests — store selection (pure logic, no env mutation)
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod runtime_profile_tests {
+mod store_selection_tests {
     use super::resolve_store_spec_from;
 
     const DEFAULT: &str = ".wicked-estate/graph.db";
-    const PG: &str = "postgres://wicked@pg.internal:5432/estate";
+    const PG: &str = "postgres://wicked@pg.internal:5432/estate?schema=estate_graph__r_1a2b3c4d";
+    const BARE_PG: &str = "postgres://wicked@pg.internal:5432/estate";
+
+    fn spec(store_url: Option<&str>, estate_db: Option<&str>) -> String {
+        resolve_store_spec_from(None, store_url, estate_db, DEFAULT)
+            .unwrap()
+            .spec
+    }
 
     #[test]
     fn default_is_local_default_spec() {
+        assert_eq!(spec(None, None), DEFAULT);
+    }
+
+    #[test]
+    fn a_team_store_url_is_the_store() {
+        assert_eq!(spec(Some(PG), None), PG);
+        let url = "postgresql://u@h/d?schema=estate_memory";
+        assert_eq!(spec(Some(url), None), url);
         assert_eq!(
-            resolve_store_spec_from(None, None, None, None, DEFAULT)
+            resolve_store_spec_from(None, Some(PG), None, DEFAULT)
                 .unwrap()
-                .spec,
-            DEFAULT
-        );
-    }
-
-    #[test]
-    fn local_profile_honors_ambient_estate_db() {
-        for runtime in [None, Some("local"), Some("LOCAL"), Some("  local ")] {
-            assert_eq!(
-                resolve_store_spec_from(None, runtime, None, Some("/x/e.db"), DEFAULT)
-                    .unwrap()
-                    .spec,
-                "/x/e.db"
-            );
-        }
-    }
-
-    #[test]
-    fn local_profile_ignores_store_url() {
-        // A shared shell profile may export WICKED_STORE_URL permanently; under
-        // local it is inert, not an error.
-        assert_eq!(
-            resolve_store_spec_from(None, Some("local"), Some(PG), None, DEFAULT)
-                .unwrap()
-                .spec,
-            DEFAULT
-        );
-    }
-
-    #[test]
-    fn explicit_spec_beats_everything_including_team() {
-        // A crew-style repo-scoped store stays repo-scoped under any profile.
-        assert_eq!(
-            resolve_store_spec_from(
-                Some("/repo/g.db"),
-                Some("team"),
-                Some(PG),
-                Some("/x/e.db"),
-                DEFAULT
-            )
-            .unwrap()
-            .spec,
-            "/repo/g.db"
-        );
-    }
-
-    #[test]
-    fn team_profile_resolves_store_url_over_ambient_estate_db() {
-        // The profile IS the point: one switch retargets the foundation coherently.
-        assert_eq!(
-            resolve_store_spec_from(None, Some("team"), Some(PG), Some("/x/e.db"), DEFAULT)
-                .unwrap()
-                .spec,
-            PG
-        );
-    }
-
-    #[test]
-    fn team_without_store_url_fails_loud() {
-        let err = resolve_store_spec_from(None, Some("team"), None, Some("/x/e.db"), DEFAULT)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("WICKED_STORE_URL"),
-            "names the missing env: {err}"
-        );
-        // Empty counts as missing.
-        assert!(resolve_store_spec_from(None, Some("team"), Some(""), None, DEFAULT).is_err());
-    }
-
-    #[test]
-    fn team_with_non_postgres_url_fails_loud() {
-        let err = resolve_store_spec_from(
-            None,
-            Some("team"),
-            Some("sqlite:///tmp/x.db"),
-            None,
-            DEFAULT,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            err.contains("postgres://"),
-            "names the required scheme: {err}"
-        );
-    }
-
-    #[test]
-    fn postgresql_scheme_accepted() {
-        let url = "postgresql://u@h/d";
-        assert_eq!(
-            resolve_store_spec_from(None, Some("team"), Some(url), None, DEFAULT)
-                .unwrap()
-                .spec,
-            url
-        );
-    }
-
-    #[test]
-    fn unrecognized_profile_fails_loud_never_silent_local() {
-        let err = resolve_store_spec_from(None, Some("prod"), Some(PG), None, DEFAULT)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("'prod'"), "echoes the bad value: {err}");
-    }
-
-    #[test]
-    fn empty_runtime_is_local() {
-        assert_eq!(
-            resolve_store_spec_from(None, Some(""), Some(PG), None, DEFAULT)
-                .unwrap()
-                .spec,
-            DEFAULT
-        );
-    }
-
-    #[test]
-    fn env_whitespace_is_trimmed() {
-        // Templated shell profiles leak whitespace/newlines around values.
-        assert_eq!(
-            resolve_store_spec_from(None, None, None, Some("  /x/e.db\n"), DEFAULT)
-                .unwrap()
-                .spec,
-            "/x/e.db"
-        );
-        // Whitespace-only counts as unset.
-        assert_eq!(
-            resolve_store_spec_from(None, None, None, Some("   "), DEFAULT)
-                .unwrap()
-                .spec,
-            DEFAULT
-        );
-        // A trailing newline must not turn a valid postgres:// URL into a
-        // false "non-postgres" scheme error under team.
-        let padded = format!(" {PG}\n");
-        assert_eq!(
-            resolve_store_spec_from(None, Some("team"), Some(&padded), None, DEFAULT)
-                .unwrap()
-                .spec,
-            PG
-        );
-    }
-
-    // ── wicked-estate#725: an explicit spec under team is honored, and says so ──
-
-    fn resolved(
-        explicit: &str,
-        runtime: Option<&str>,
-        store_url: Option<&str>,
-    ) -> super::ResolvedStore {
-        resolve_store_spec_from(Some(explicit), runtime, store_url, Some("/x/e.db"), DEFAULT)
-            .unwrap()
-    }
-
-    #[test]
-    fn explicit_local_spec_under_team_is_honored_with_a_warning() {
-        let r = resolved("/repo/g.db", Some("team"), Some(PG));
-        assert_eq!(r.spec, "/repo/g.db");
-        let w = r
-            .warning
-            .expect("an explicit local store under team must warn");
-        assert!(w.contains("WICKED_RUNTIME=team"), "{w}");
-        assert!(w.contains("'/repo/g.db'"), "names the store it serves: {w}");
-        assert!(w.contains("NOT the shared team store"), "{w}");
-    }
-
-    #[test]
-    fn explicit_spec_under_team_without_a_usable_url_is_honored_with_a_warning() {
-        // Not an error: crew sets WICKED_RUNTIME=team for its auth mode and spawns estate with
-        // --db. The warning says there is no team store, instead of pretending one is used.
-        for url in [None, Some(""), Some("sqlite:///tmp/x.db")] {
-            let r = resolved("/repo/g.db", Some("team"), url);
-            assert_eq!(r.spec, "/repo/g.db");
-            let w = r.warning.expect("warns");
-            assert!(w.contains("no team store to serve"), "{url:?}: {w}");
-        }
-    }
-
-    #[test]
-    fn explicit_postgres_spec_under_team_does_not_warn() {
-        assert_eq!(resolved(PG, Some("team"), Some(PG)).warning, None);
-        assert_eq!(
-            resolved("postgresql://u@h/d", Some("TEAM"), None).warning,
+                .warning,
             None
         );
     }
 
     #[test]
-    fn explicit_spec_under_local_does_not_warn() {
-        for runtime in [None, Some("local"), Some(" Local "), Some("")] {
-            assert_eq!(resolved("/repo/g.db", runtime, Some(PG)).warning, None);
+    fn a_store_url_that_does_not_name_postgres_is_not_a_team_store() {
+        // Inert, as wicked-crew and wicked-garden classify it: no team store, no error.
+        for url in [
+            "",
+            "   ",
+            "sqlite:///tmp/x.db",
+            "mysql://u@h/d",
+            "/tmp/x.db",
+        ] {
+            assert_eq!(spec(Some(url), None), DEFAULT, "{url:?}");
+            assert_eq!(spec(Some(url), Some("/x/e.db")), "/x/e.db", "{url:?}");
+            let r = resolve_store_spec_from(Some("/repo/g.db"), Some(url), None, DEFAULT).unwrap();
+            assert_eq!(r.warning, None, "{url:?}");
         }
     }
 
     #[test]
-    fn explicit_spec_under_an_unrecognized_profile_is_honored_with_a_warning() {
-        // main's MCP honored --db under any WICKED_RUNTIME value; this keeps that (no new hard
-        // failure) and reports the bad value. Without an explicit spec it stays an error.
-        let r = resolved("/repo/g.db", Some("prod"), Some(PG));
+    fn wicked_estate_db_outranks_the_team_store() {
+        assert_eq!(spec(None, Some("/x/e.db")), "/x/e.db");
+        assert_eq!(spec(Some(PG), Some("/x/e.db")), "/x/e.db");
+        // crew's legacy pin: both name the same Postgres store, no warning.
+        let r = resolve_store_spec_from(None, Some(PG), Some(PG), DEFAULT).unwrap();
+        assert_eq!((r.spec.as_str(), r.warning), (PG, None));
+    }
+
+    #[test]
+    fn a_team_store_url_without_a_schema_fails_before_connecting() {
+        for url in [
+            BARE_PG,
+            "postgres://u@h/d?sslmode=require",
+            "postgres://u@h/d?schema=a&schema=b",
+            "postgres://u@h/d?schema=estate_graph#frag",
+            "postgres://u@h/d?schema=Not-Valid",
+        ] {
+            let err = resolve_store_spec_from(None, Some(url), None, DEFAULT)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("WICKED_STORE_URL"), "{url}: {err}");
+            assert!(
+                !err.contains("pg.internal") && !err.contains("u@h"),
+                "{err}"
+            );
+        }
+        let err = resolve_store_spec_from(None, Some(BARE_PG), None, DEFAULT)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("?schema=<name>"), "{err}");
+    }
+
+    #[test]
+    fn an_uppercase_scheme_is_a_team_store_and_is_refused() {
+        // Never read as a local path: refused with the fix, and a local pin over it still warns.
+        for url in ["POSTGRES://u@h/d?schema=s", "PostgreSQL://u@h/d?schema=s"] {
+            let err = resolve_store_spec_from(None, Some(url), None, DEFAULT)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("WICKED_STORE_URL") && err.contains("lowercase"),
+                "{err}"
+            );
+            let r = resolve_store_spec_from(Some("/repo/g.db"), Some(url), None, DEFAULT).unwrap();
+            assert!(r.warning.is_some(), "{url}");
+        }
+    }
+
+    #[test]
+    fn env_whitespace_is_trimmed() {
+        // Templated shell profiles leak whitespace/newlines around values.
+        assert_eq!(spec(None, Some("  /x/e.db\n")), "/x/e.db");
+        // Whitespace-only counts as unset.
+        assert_eq!(spec(None, Some("   ")), DEFAULT);
+        // A padded team URL is still the team store.
+        assert_eq!(spec(Some(&format!(" {PG}\n")), None), PG);
+    }
+
+    // ── wicked-estate#725: a local store over a team store is honored, and says so ──
+
+    #[test]
+    fn an_explicit_spec_beats_everything() {
+        // A crew-style repo-scoped store stays repo-scoped.
+        let r = resolve_store_spec_from(Some("/repo/g.db"), Some(PG), Some("/x/e.db"), DEFAULT)
+            .unwrap();
         assert_eq!(r.spec, "/repo/g.db");
-        let w = r.warning.expect("warns");
-        assert!(w.contains("'prod'"), "{w}");
+    }
+
+    #[test]
+    fn a_local_store_over_a_team_store_is_honored_with_a_warning() {
+        for (explicit, estate_db, source) in [
+            (Some("/repo/g.db"), None, "--db"),
+            (Some("/repo/g.db"), Some(PG), "--db"),
+            (None, Some("/repo/g.db"), "WICKED_ESTATE_DB"),
+        ] {
+            let r = resolve_store_spec_from(explicit, Some(PG), estate_db, DEFAULT).unwrap();
+            assert_eq!(r.spec, "/repo/g.db");
+            let w = r
+                .warning
+                .expect("a local store over a team store must warn");
+            assert!(w.contains(source), "names where the store came from: {w}");
+            assert!(w.contains("'/repo/g.db'"), "names the store it serves: {w}");
+            assert!(w.contains("NOT the shared team store"), "{w}");
+            assert!(!w.contains("WICKED_RUNTIME"), "{w}");
+        }
+        // A bare team URL is not opened under a local pin, so it is not an error there.
+        let r = resolve_store_spec_from(Some("/repo/g.db"), Some(BARE_PG), None, DEFAULT).unwrap();
+        assert!(r.warning.is_some());
+    }
+
+    #[test]
+    fn a_postgres_pin_or_no_team_store_does_not_warn() {
+        for (explicit, store_url) in [
+            (PG, Some(PG)),
+            ("postgresql://u@h/d?schema=s", Some(PG)),
+            ("/repo/g.db", None),
+            ("/repo/g.db", Some("")),
+        ] {
+            let r = resolve_store_spec_from(Some(explicit), store_url, None, DEFAULT).unwrap();
+            assert_eq!(r.warning, None, "{explicit} {store_url:?}");
+        }
     }
 
     #[test]
     fn the_warning_never_carries_a_url_or_its_credentials() {
-        let secret_url = "postgres://wicked:s3cr3t-pw@pg.internal:5432/estate"; // ggignore: made-up test value
-        let cases = [
-            // A team URL with a password, and an explicit local store.
-            resolved("/repo/g.db", Some("team"), Some(secret_url)),
-            // A non-postgres team URL carrying credentials.
-            resolved("/repo/g.db", Some("team"), Some("mysql://u:s3cr3t-pw@h/d")),
-            // An explicit non-postgres URL carrying credentials.
-            resolved(
-                "surrealdb://u:s3cr3t-pw@h/d",
-                Some("team"),
-                Some(secret_url),
-            ),
-            resolved("surrealdb://u:s3cr3t-pw@h/d", Some("prod"), None),
-        ];
-        for r in cases {
-            let w = r.warning.expect("each case warns");
+        let secret_url = "postgres://wicked:s3cr3t-pw@pg.internal:5432/estate?schema=s"; // ggignore: made-up test value
+        for spec in [
+            "/repo/g.db",
+            "surrealdb://u:s3cr3t-pw@h/d",
+            // Specs with no `://` that can still carry a credential: a libpq keyword string,
+            // user@host, a `scheme:` URI with a query.
+            "host=pg.internal user=wicked password=s3cr3t-pw dbname=estate", // ggignore: made-up test value
+            "wicked:s3cr3t-pw@pg.internal/estate",
+            "file:graph.db?key=s3cr3t-pw",
+        ] {
+            let w = resolve_store_spec_from(Some(spec), Some(secret_url), None, DEFAULT)
+                .unwrap()
+                .warning
+                .expect("warns");
             assert!(
                 !w.contains("s3cr3t-pw"),
                 "a credential reached the warning: {w}"
@@ -3086,51 +2973,21 @@ mod runtime_profile_tests {
             );
             assert!(!w.contains("@h/d"), "a URL reached the warning: {w}");
         }
-        // Specs with no `://` that can still carry a credential: a libpq keyword string,
-        // user@host, a `scheme:` URI with a query.
-        for spec in [
-            "host=pg.internal user=wicked password=s3cr3t-pw dbname=estate", // ggignore: made-up test value
-            "wicked:s3cr3t-pw@pg.internal/estate",
-            "file:graph.db?key=s3cr3t-pw",
-        ] {
-            let w = resolved(spec, Some("team"), Some(PG))
-                .warning
-                .expect("warns");
-            assert!(
-                !w.contains("s3cr3t-pw"),
-                "a credential reached the warning: {w}"
-            );
-        }
-        // A credential-bearing value pasted into WICKED_RUNTIME itself.
-        let w = resolved("/repo/g.db", Some(secret_url), None)
-            .warning
-            .expect("an unrecognized profile warns");
-        assert!(
-            !w.contains("s3cr3t-pw"),
-            "WICKED_RUNTIME's value reached the warning: {w}"
-        );
     }
 
     #[test]
-    fn profile_errors_never_carry_a_url_or_its_credentials() {
-        let secret_url = "postgres://wicked:s3cr3t-pw@pg.internal:5432/estate"; // ggignore: made-up test value
-        let errors = [
-            // A non-postgres team URL with credentials.
-            resolve_store_spec_from(
-                None,
-                Some("team"),
-                Some("mysql://u:s3cr3t-pw@h/d"),
-                None,
-                DEFAULT,
-            ),
-            // A URL pasted into WICKED_RUNTIME.
-            resolve_store_spec_from(None, Some(secret_url), None, None, DEFAULT),
-        ];
-        for e in errors {
-            let e = e.unwrap_err().to_string();
+    fn team_store_errors_never_carry_a_url_or_its_credentials() {
+        for url in [
+            "postgres://wicked:s3cr3t-pw@pg.internal:5432/estate", // ggignore: made-up test value
+            "POSTGRES://wicked:s3cr3t-pw@pg.internal:5432/estate?schema=s", // ggignore: made-up test value
+            "postgres://wicked:s3cr3t-pw@pg.internal/estate?schema=s#x", // ggignore: made-up test value
+        ] {
+            let e = resolve_store_spec_from(None, Some(url), None, DEFAULT)
+                .unwrap_err()
+                .to_string();
             assert!(
-                !e.contains("s3cr3t-pw"),
-                "a credential reached the error: {e}"
+                !e.contains("s3cr3t-pw") && !e.contains("pg.internal"),
+                "the store URL reached the error: {e}"
             );
         }
     }

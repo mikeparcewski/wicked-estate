@@ -273,8 +273,8 @@ Authoring, seeding, retiring, and monitoring live in wicked-core's operator guid
 wicked-estate index ./my-project --db .wicked-estate/graph.db
 # Claude Code (or install the plugin: /plugin marketplace add mikeparcewski/wicked-estate):
 claude mcp add wicked-estate -s project -- wicked-estate-mcp --db "$PWD/.wicked-estate/graph.db"
-# Under WICKED_RUNTIME=team, --db outranks the team store: the server warns and serves this local
-# graph (docs/team-runtime.md)
+# With a team store (WICKED_STORE_URL=postgres://…?schema=…), --db outranks it: the server warns
+# and serves this local graph (docs/team-runtime.md)
 # Cursor / Antigravity: mcpServers in ~/.cursor/mcp.json or ~/.gemini/config/mcp_config.json
 # Codex: a [mcp_servers.wicked-estate] table in ~/.codex/config.toml
 ```

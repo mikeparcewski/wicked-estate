@@ -16,7 +16,7 @@ test('storage toggle switches SQLite and PostgreSQL views, at one size', async (
   await expect(cmd).toHaveText(/graph\.db/, { useInnerText: true });
 
   const pgBtn = section.locator('button.seg').filter({ hasText: 'PostgreSQL' });
-  await clickUntil(pgBtn, async () => /WICKED_RUNTIME=team/.test(await cmd.innerText()));
+  await clickUntil(pgBtn, async () => /WICKED_STORE_URL=/.test(await cmd.innerText()));
   await expect(pgBtn).toHaveAttribute('data-on', 'true');
   await expect(pgBtn).toHaveAttribute('aria-pressed', 'true');
   const table = section.locator('.store-t');

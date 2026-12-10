@@ -84,10 +84,10 @@ fn to_any(e: wicked_estate_core::Error) -> anyhow::Error {
 /// The local default graph, relative to the working directory.
 const DEFAULT_GRAPH: &str = ".wicked-estate/graph.db";
 
-/// The store this run opens, from its explicit `--db` (if any) and the `WICKED_RUNTIME` profile:
-/// the one precedence rule the MCP server applies too (docs/team-runtime.md, wicked-estate#725).
-/// An explicit store that outranks `WICKED_RUNTIME=team` is honored and its warning goes to
-/// stderr, never silently.
+/// The store this run opens, from its explicit `--db` (if any), `WICKED_ESTATE_DB` and the team
+/// store `WICKED_STORE_URL`: the one precedence rule the MCP server applies too
+/// (docs/team-runtime.md, wicked-estate#725). A local store that outranks the team store is
+/// honored and its warning goes to stderr, never silently.
 fn resolve_cli_store(explicit: Option<&str>) -> Result<String> {
     let resolved =
         wicked_estate_store::resolve_store_spec(explicit, DEFAULT_GRAPH).map_err(to_any)?;
@@ -136,8 +136,8 @@ fn codegraph_config(
 }
 
 fn ensure_db_dir(db: &str) -> Result<()> {
-    // :memory: and URL-shaped specs (a `postgres://…` resolved by the WICKED_RUNTIME
-    // profile seam, or an explicit `sqlite://` spec) are not filesystem paths — treating
+    // :memory: and URL-shaped specs (a `postgres://…` team store from WICKED_STORE_URL,
+    // or an explicit `sqlite://` spec) are not filesystem paths — treating
     // them as one would create junk directories like `postgres:` in the CWD. The store
     // factory owns opening those; only a bare file path needs its parent created here.
     if db == ":memory:" || db.contains("://") {
@@ -964,12 +964,12 @@ fn main() -> Result<()> {
         }
     }
 
-    // The store resolves through the WICKED_RUNTIME profile seam (docs/team-runtime.md) once
-    // this command's explicit `--db` is known (`resolve_cli_store`): --db > team →
-    // WICKED_STORE_URL (shared Postgres, needs a `--features postgres` build) >
-    // WICKED_ESTATE_DB > the local graph.db. The flag parser's store rules see the store the
-    // profile alone would name; a broken profile is reported by `resolve_cli_store`.
-    let profile_db = wicked_estate_store::resolve_store_spec(None, DEFAULT_GRAPH)
+    // The store resolves through the one selection rule (docs/team-runtime.md) once this
+    // command's explicit `--db` is known (`resolve_cli_store`): --db > WICKED_ESTATE_DB > the
+    // team store WICKED_STORE_URL (shared Postgres) > the local graph.db. The flag parser's
+    // store rules see the store the environment alone would name; a team store URL that cannot
+    // be used is reported by `resolve_cli_store`.
+    let env_db = wicked_estate_store::resolve_store_spec(None, DEFAULT_GRAPH)
         .map(|r| r.spec)
         .unwrap_or_else(|_| DEFAULT_GRAPH.to_string());
     let otel_sink = wicked_estate_observe::init_sink_from_env();
@@ -1000,8 +1000,8 @@ fn main() -> Result<()> {
     // `cli_flags::COMMANDS` row before any I/O, and the arm reads the coerced result (#197,
     // #206, W8.6). There is no second, permissive parse: a default applies only when its flag
     // is absent. A help request, or a command no row names, goes to the usage arm.
-    // A store rule sees the store this run would open: the explicit --db, else `profile_db`.
-    let parsed = cli_flags::parse(cmd, rest, &profile_db).map_err(anyhow::Error::msg)?;
+    // A store rule sees the store this run would open: the explicit --db, else `env_db`.
+    let parsed = cli_flags::parse(cmd, rest, &env_db).map_err(anyhow::Error::msg)?;
     let (cmd, args, opens_store) = match parsed {
         cli_flags::Parsed::Unlisted | cli_flags::Parsed::Help => {
             ("help", cli_flags::Args::none(), false)
@@ -1014,9 +1014,9 @@ fn main() -> Result<()> {
     } else {
         None
     };
-    // Help and usage open no store, so a broken profile never stands between a caller and its
-    // help. `supports` reads `--db` itself, strictly, and resolves its store in its own arm. The
-    // empty spec they get fails closed: it never stands in for a store.
+    // Help and usage open no store, so a team store URL that cannot be used never stands between
+    // a caller and its help. `supports` reads `--db` itself, strictly, and resolves its store in
+    // its own arm. The empty spec they get fails closed: it never stands in for a store.
     let mut db = if opens_store {
         resolve_cli_store(explicit_db.as_deref())?
     } else {
@@ -5174,7 +5174,7 @@ mod ensure_db_dir_tests {
         let tmp = tempfile::tempdir().unwrap();
         let cwd = std::env::current_dir().unwrap();
         std::env::set_current_dir(tmp.path()).unwrap();
-        // A team-profile-resolved postgres:// spec (and an explicit sqlite:// spec) must
+        // A postgres:// team store spec (and an explicit sqlite:// spec) must
         // not create junk directories like `postgres:` in the CWD.
         ensure_db_dir("postgres://wicked@pg.internal:5432/estate").unwrap();
         ensure_db_dir("postgresql://wicked@pg.internal/estate").unwrap();
