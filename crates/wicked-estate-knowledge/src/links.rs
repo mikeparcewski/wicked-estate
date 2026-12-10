@@ -38,7 +38,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
-use wicked_estate_core::{GraphRead, SymbolId};
+use wicked_estate_core::SymbolId;
 use wicked_estate_overlay::{Endpoint, TYPED_RELS, TypedXEdge, is_typed_rel};
 
 use crate::engine::KnowledgeEngine;
@@ -439,7 +439,6 @@ mod pm_tests {
     use crate::shape::{Neighbors, NeighborsQuery};
     use crate::source::{SourceDoc, SourceSection};
     use std::sync::Arc;
-    use wicked_estate_core::GraphWrite;
     use wicked_estate_overlay::XedgeStore;
     use wicked_estate_store::SqliteStore;
 

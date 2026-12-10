@@ -8,6 +8,18 @@
 |---|---|---|
 | [#703](https://github.com/mikeparcewski/wicked-estate/issues/703), W6 | The release binaries include the Postgres backend, so `wicked-estate --db postgres://…` works without a source build. `wicked-estate-mcp` gains a `postgres` feature that forwards to the store; the release builds enable it in both binaries. sqlx uses rustls with ring and webpki-roots, so the glibc 2.28 floor, the macOS 11.0 minimum and the static Windows CRT hold, and their release checks are unchanged. The smoke test checks that every archive has the backend, and on Linux it indexes and reads a live Postgres that accepts only TLS, from rockylinux:8, rockylinux:9 and debian:12. It fails if a store password reaches any output, on the failed connect and on the live run. The MCP server still refuses a Postgres store at startup. CI adds a clippy step for the MCP with the feature and a `postgres-mcp` job that runs the MCP tests with the feature against a live Postgres. | this PR |
 
+### Changed
+
+| Area | Change | Fix |
+|---|---|---|
+| Store seam for memory and knowledge (Postgres team mode, C1) | The memory crate's `MemStore` trait moved to the store crate as `wicked_estate_store::DomainStore`, and gained `rollback_batch`, `meta_get` and `data_version`. This breaks library callers that named `wicked_estate_memory::MemStore`. No checked production consumer names it (wicked-core 0.36.2 deps and imports, crew, garden). wicked-core calls `MemoryEngine::with_backend(Box::new(store), …)` without naming the trait. `KnowledgeEngine` now holds a `Box<dyn DomainStore>` and has `KnowledgeEngine::with_backend(store, spec)`; `open` goes through it, so SQLite behaves as before. The knowledge crate has a `postgres` feature. On Postgres, `data_version` returns an error (no exact equivalent yet), so the knowledge `neighbors` walk refuses there instead of returning a mixed read. Nothing in the MCP server or CLI opens memory or knowledge on Postgres yet. | this PR |
+
+### Known limits
+
+| Area | W | Behavior |
+|---|---|---|
+| `MemStore` removed (C1) | W4 | Out-of-tree code that imports `wicked_estate_memory::MemStore` no longer compiles. It must import `wicked_estate_store::DomainStore` instead, and implement `rollback_batch`, `meta_get` and `data_version` if it implements the trait. |
+
 ## [0.40.0] — 2026-12-10
 
 Minor release containing #726 (Refs #725). It is a minor bump because `wicked_estate_store::resolve_store_spec` and `resolve_store_spec_from` now return `ResolvedStore { spec, warning }` instead of `String`, which breaks library callers. No consumer repo calls them (wicked-core pins the estate crates at 0.36.2 and does not use this function).

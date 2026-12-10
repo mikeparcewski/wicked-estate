@@ -36,7 +36,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde_json::{Value, json};
 use wicked_estate_core::{
-    GraphRead, GraphWrite, Language, Location, Node, NodeKind, Span, Symbol, SymbolId, SymbolQuery,
+    GraphRead, Language, Location, Node, NodeKind, Span, Symbol, SymbolId, SymbolQuery,
 };
 use wicked_estate_memory_core::Proposal;
 use wicked_estate_overlay::{Endpoint, TYPED_RELS, TypedXEdge, is_typed_rel};
