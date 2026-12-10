@@ -513,3 +513,45 @@ fn two_hosts_applying_one_pack_leave_one_version() {
         );
     }
 }
+
+/// A memory longer than a Postgres B-tree entry (2704 bytes) is captured and recalled, at two
+/// sizes: over the B-tree limit, and over the 8191-byte index-row limit. Memory content is the
+/// node name, so a plain B-tree index on `nodes.name` refused both (the store DDL fix, a hash
+/// index plus a short folded prefix, ships with pg-k's knowledge change).
+#[test]
+fn a_memory_longer_than_a_btree_entry_is_captured_and_recalled() {
+    let Some((url, schema)) = team("long") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = host(&url, &schema, &dir.path().join("a.db"));
+    let b = host(&url, &schema, &dir.path().join("b.db"));
+    // Incompressible text: Postgres compresses an index entry before the size check, so a
+    // repetitive one passes the limit by shrinking.
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut words = |n: usize| -> String {
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                format!("{x:016x}")
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    for (label, n) in [("zanzibar", 240), ("quixote", 720)] {
+        let scope = Scope::parse(&format!("project:long-{label}"));
+        let content = format!("{label} runbook: {}", words(n));
+        assert!(content.len() > 2704, "{} bytes", content.len());
+        let m = Memory::new(MemKind::Fact, Tier::Semantic, scope.clone(), &content, 1);
+        a.capture(&m)
+            .unwrap_or_else(|e| panic!("a {}-byte memory is captured: {e}", content.len()));
+        assert_eq!(
+            contents(&b, &format!("{label} runbook"), &scope),
+            vec![content.clone()],
+            "another host recalls the {}-byte memory whole",
+            content.len()
+        );
+    }
+}
