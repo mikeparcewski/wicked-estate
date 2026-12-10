@@ -800,8 +800,10 @@ impl PostgresStore {
 
     /// Open the existing store in `schema` read-only (A5): no DDL, no schema creation, no meta
     /// write, and every session and batch is a read-only transaction, so a write fails at the
-    /// server. A schema that lacks any store table is refused; it is never created here.
-    /// The session flag is the app's own guard; a read-only database role is the deployment's.
+    /// server. A schema that lacks any store table is refused; it is never created here. Only
+    /// the tables' presence is checked, not the DDL version or the columns: a store an older
+    /// build wrote opens, and a column it lacks fails the query that reads it. A writable open
+    /// brings it up to date. The session flag is the app's own guard; a read-only database role is the deployment's.
     pub fn open_readonly(url: &str, schema: &crate::PgSchema) -> Result<Self> {
         let pool = shared_pool(&checked_url(url)?)?;
         let mut store = Self::with_pool(pool, store_search_path(schema), true);

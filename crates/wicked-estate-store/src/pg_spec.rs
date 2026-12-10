@@ -235,10 +235,13 @@ pub(crate) fn url_names_schema(url: &str) -> bool {
 /// What makes two store specs the same store, for the MCP server's startup collision guard.
 /// A Postgres spec is the same store as another on the same host, port, database AND schema,
 /// whoever connects (user and password are dropped); two schemas in one database are two
-/// stores. The connection settings are read as the driver reads them: the `host`, `hostaddr`,
-/// `port`, `dbname` and `user` query parameters override the URL's own parts, parts are
-/// percent-decoded, and an omitted part takes the driver's default (`PGHOST` or `localhost`,
-/// `PGPORT` or 5432, `PGDATABASE` or the user name). Any other spec is a file, named as the store
+/// stores. The `host`, `hostaddr`, `port`, `dbname` and `user` query parameters override the
+/// URL's own parts, as in the driver, and parts are percent-decoded. An omitted part takes only
+/// these defaults: host `PGHOST` or `localhost`, port `PGPORT` or 5432, user `PGUSER` or empty,
+/// database `PGDATABASE` or that user. The driver has more defaults that this key does not apply:
+/// `PGHOSTADDR`, the OS user name when `PGUSER` is unset, and a Unix-socket host. So a spec that
+/// spells one of those values out and a spec that leaves it to the driver get different keys,
+/// and the guard does not see them as one store. Any other spec is a file, named as the store
 /// factory reads it (`sqlite://<path>` or a bare path): its canonical path, or the path as given
 /// when it has none. The key is an identity, not display text: print it through
 /// [`crate::display_spec`] (a spec the parser cannot read can keep a credential in its key).
