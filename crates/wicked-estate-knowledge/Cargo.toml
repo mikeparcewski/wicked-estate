@@ -27,5 +27,7 @@ tempfile = "3"
 
 [features]
 default = []
+# The Postgres store backend for `KnowledgeEngine::with_backend` (team mode).
+postgres = ["wicked-estate-store/postgres"]
 semantic = ["wicked-estate-retrieve/model2vec"]
 semantic-bge = ["wicked-estate-retrieve/fastembed"]

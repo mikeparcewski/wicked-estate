@@ -1,6 +1,6 @@
 //! Cross-store recall — the differentiator, as a production capability (feature `cross`).
 //!
-//! [`OverlayMemStore`] is a [`MemStore`] whose graph reads route through a `wicked-overlay`
+//! [`OverlayMemStore`] is a [`DomainStore`] whose graph reads route through a `wicked-overlay`
 //! [`OverlayReader`]: **HOME** = a code-graph engine (a Sync estate `MemStore`), **FOREIGN** = one or
 //! more knowledge-engine pools, bridged by `about` rows in an [`XedgeStore`]. A [`MemoryEngine`] runs
 //! over it unchanged (`MemoryEngine::with_backend`), so recall from a code seed folds the `about`
@@ -37,9 +37,9 @@ pub use wicked_estate_overlay::{
 };
 pub use wicked_estate_store::{SqlitePool, open_sqlite_pool};
 
-use crate::MemStore;
+use wicked_estate_store::DomainStore;
 
-/// A [`MemStore`] backend that unions a code-graph HOME with foreign knowledge pool(s) at read time
+/// A [`DomainStore`] backend that unions a code-graph HOME with foreign knowledge pool(s) at read time
 /// via `about` cross-edges. See the module docs for the wiring.
 pub struct OverlayMemStore {
     home: EstateMemStore,
@@ -267,9 +267,9 @@ impl GraphWrite for OverlayMemStore {
     }
 }
 
-// MemStore — the vector arm stays HOME-ONLY (the gold lives in the foreign store, reachable only via
+// DomainStore — the vector arm stays HOME-ONLY (the gold lives in the foreign store, reachable only via
 // the `about` fold — never the vector index, so a vector hit can't masquerade as the cross lift).
-impl MemStore for OverlayMemStore {
+impl DomainStore for OverlayMemStore {
     fn set_embedding(&mut self, symbol: &SymbolId, vec: &[f32]) -> Result<()> {
         self.home.set_embedding(symbol, vec)
     }
@@ -281,6 +281,26 @@ impl MemStore for OverlayMemStore {
         // silent (0-rows) success so a caller can't mistake an unsupported delete for a no-op.
         Err(wicked_estate_core::Error::Invalid(
             "OverlayMemStore::remove_nodes is unsupported — erase on the home/foreign engine"
+                .into(),
+        ))
+    }
+    fn rollback_batch(&mut self) -> Result<()> {
+        // The in-memory home has no batch rollback; say so rather than keep half a batch.
+        Err(wicked_estate_core::Error::Invalid(
+            "OverlayMemStore::rollback_batch is unsupported — the home store cannot roll back"
+                .into(),
+        ))
+    }
+    fn meta_get(&self, key: &str) -> Result<Option<String>> {
+        Ok(wicked_estate_store::GraphStoreMutExt::meta_get_key(
+            &self.home, key,
+        ))
+    }
+    fn data_version(&self) -> Result<u64> {
+        // The foreign pools are other files another process may commit to; no single version
+        // covers the union, so a reader that needs one is refused.
+        Err(wicked_estate_core::Error::Invalid(
+            "OverlayMemStore::data_version is unsupported — the overlay spans several stores"
                 .into(),
         ))
     }

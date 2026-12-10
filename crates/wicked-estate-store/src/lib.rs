@@ -19,8 +19,10 @@ macro_rules! eprintln {
     }};
 }
 
+pub mod domain;
 pub mod sqlite;
 pub mod writer_lock;
+pub use domain::DomainStore;
 pub use sqlite::{
     AccessRecord, CompactStats, RedactionReport, SearchMissRecord, SqliteStore, TelemetryImport,
     WalCheckpointStats,

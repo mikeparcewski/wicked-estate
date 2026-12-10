@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Changed
+
+| Area | Change | Fix |
+|---|---|---|
+| Store seam for memory and knowledge (Postgres team mode, C1) | The memory crate's `MemStore` trait moved to the store crate as `wicked_estate_store::DomainStore`, and gained `rollback_batch`, `meta_get` and `data_version`. This breaks library callers that named `wicked_estate_memory::MemStore`; no consumer repo does. `KnowledgeEngine` now holds a `Box<dyn DomainStore>` and has `KnowledgeEngine::with_backend(store, spec)`; `open` goes through it, so SQLite behaves as before. The knowledge crate has a `postgres` feature. On Postgres, `data_version` returns an error (no exact equivalent yet), so the knowledge `neighbors` walk refuses there instead of returning a mixed read. Nothing in the MCP server or CLI opens memory or knowledge on Postgres yet. | this PR |
+
 ## [0.40.0] — 2026-12-10
 
 Minor release containing #726 (Refs #725). It is a minor bump because `wicked_estate_store::resolve_store_spec` and `resolve_store_spec_from` now return `ResolvedStore { spec, warning }` instead of `String`, which breaks library callers. No consumer repo calls them (wicked-core pins the estate crates at 0.36.2 and does not use this function).

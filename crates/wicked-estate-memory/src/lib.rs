@@ -37,7 +37,7 @@ use wicked_estate_memory_core::{
 };
 use wicked_estate_overlay::XedgeStore;
 use wicked_estate_retrieve::{Embedder, HashEmbedder, hybrid_search};
-use wicked_estate_store::SqliteStore;
+use wicked_estate_store::{DomainStore, SqliteStore};
 
 mod api;
 mod consolidate;
@@ -48,11 +48,9 @@ mod memext;
 mod packs;
 /// Proposal-queue operations on the engine (DES-MEM-FACETED-001 §5.0).
 mod proposal;
-mod store;
 pub use consolidate::ConsolidationReport;
 use memext::MemExt;
 pub use packs::{PackApplyReport, PackMemory, PackRef, apply_pack_memories, pack_memories};
-pub use store::MemStore;
 
 /// The `codebase-expedition` skill (SKILL.md), owned by this crate and embedded at compile time so
 /// it travels with the binary. `CARGO_MANIFEST_DIR` resolves both in-workspace and from this
@@ -83,7 +81,7 @@ pub struct Recalled {
 
 /// The memory engine (L0b: single-store, single-writer).
 pub struct MemoryEngine {
-    store: Box<dyn MemStore>,
+    store: Box<dyn DomainStore>,
     ext: MemExt,
     embedder: Box<dyn Embedder>,
     sal: Salience,
@@ -236,10 +234,10 @@ impl MemoryEngine {
         Ok(eng)
     }
 
-    /// Open on any [`MemStore`] backend (the backend-agnostic constructor; a `PostgresStore` impl
+    /// Open on any [`DomainStore`] backend (the backend-agnostic constructor; a `PostgresStore` impl
     /// plugs in here for durable-enterprise memory). `ext` is memory's local sidecar index.
     pub fn with_backend(
-        store: Box<dyn MemStore>,
+        store: Box<dyn DomainStore>,
         ext_path: &str,
     ) -> wicked_estate_core::Result<Self> {
         let eng = Self::build(store, MemExt::open(ext_path)?);
@@ -248,7 +246,7 @@ impl MemoryEngine {
         Ok(eng)
     }
 
-    fn build(store: Box<dyn MemStore>, ext: MemExt) -> Self {
+    fn build(store: Box<dyn DomainStore>, ext: MemExt) -> Self {
         Self {
             store,
             ext,
@@ -843,7 +841,7 @@ impl MemoryEngine {
             Vec::new()
         };
 
-        // 2. semantic (vector ANN) candidates — via the MemStore trait, filtered to live nodes
+        // 2. semantic (vector ANN) candidates — via the DomainStore trait, filtered to live nodes
         //    (embeddings may outlive their node). (Was estate's `semantic_search`, which required a
         //    concrete `VectorStore`; the trait keeps recall backend-agnostic.)
         //    Gated on the embedder carrying real semantic signal: the HashEmbedder fallback is a
@@ -1392,10 +1390,10 @@ mod tests {
 
     #[test]
     fn with_backend_constructor_is_backend_agnostic() {
-        // The M-PG path: construct the engine over an explicit `Box<dyn MemStore>` (a PostgresStore
+        // The M-PG path: construct the engine over an explicit `Box<dyn DomainStore>` (a PostgresStore
         // impl plugs in here identically). Verified on the SQLite backend.
         use wicked_estate_store::SqliteStore;
-        let store: Box<dyn MemStore> = Box::new(SqliteStore::in_memory().unwrap());
+        let store: Box<dyn DomainStore> = Box::new(SqliteStore::in_memory().unwrap());
         let mut eng = MemoryEngine::with_backend(store, ":memory:").unwrap();
         let scope = Scope::root();
         eng.capture(&Memory::new(
