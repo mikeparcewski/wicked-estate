@@ -283,6 +283,10 @@ jobs:
       # is what a WICKED_RUNTIME=team CLI build uses (docs/team-runtime.md).
       - name: clippy the CLI with the postgres feature (team-profile build)
         run: cargo clippy -p wicked-estate --features postgres --all-targets -- -D warnings
+      # The memory and knowledge engines run on `DomainStore`; their `postgres` features forward to
+      # the store's, so each forward is compiled here (same rot class as above).
+      - name: clippy memory and knowledge with the postgres feature
+        run: cargo clippy -p wicked-estate-memory -p wicked-estate-knowledge --features wicked-estate-memory/postgres,wicked-estate-knowledge/postgres --all-targets -- -D warnings
       # The MCP's forward (estate#703: the release binaries build it).
       - name: clippy the MCP server with the postgres feature (release build)
         run: cargo clippy -p wicked-estate-mcp --features postgres --all-targets -- -D warnings
@@ -334,6 +338,14 @@ jobs:
         run: |
           docker exec ${{ job.services.postgres.id }} createdb -U wicked estate_team_cli
           cargo test -p wicked-estate --features postgres --test team_runtime_pg_cli
+      # C1: the knowledge engine's write/ingest/recall/relate/forget round trip on a live Postgres
+      # through `KnowledgeEngine::with_backend`. A database of its own, for the same reason.
+      - name: cargo test wicked-estate-knowledge --features postgres --test knowledge_backend (live Postgres)
+        env:
+          TEST_POSTGRES_URL: postgres://wicked:wicked@localhost:5432/estate_knowledge
+        run: |
+          docker exec ${{ job.services.postgres.id }} createdb -U wicked estate_knowledge
+          cargo test -p wicked-estate-knowledge --features postgres --test knowledge_backend
 
   # ── The MCP server's tests with the postgres feature, against a live Postgres. The release
   #    binaries build the server with it (estate#703), so its suite must pass with sqlx in the

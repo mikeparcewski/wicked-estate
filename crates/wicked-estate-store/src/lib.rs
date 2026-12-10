@@ -19,9 +19,11 @@ macro_rules! eprintln {
     }};
 }
 
+pub mod domain;
 mod pg_spec;
 pub mod sqlite;
 pub mod writer_lock;
+pub use domain::DomainStore;
 pub use pg_spec::{PgSchema, PgStoreKind, split_pg_spec, store_key};
 pub use sqlite::{
     AccessRecord, CompactStats, RedactionReport, SearchMissRecord, SqliteStore, TelemetryImport,
