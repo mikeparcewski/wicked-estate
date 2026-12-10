@@ -349,13 +349,14 @@ jobs:
           docker exec ${{ job.services.postgres.id }} createdb -U wicked estate_knowledge
           cargo test -p wicked-estate-knowledge --features postgres --test knowledge_backend --test multi_writer_pg
       # B2: multi_writer_pg races memory writers (reinforce, approve, reject, erase) on one
-      # Postgres store: no lost update, one decision and one hand-off per proposal.
+      # Postgres store: no lost update, one decision and one hand-off per proposal. --show-output
+      # prints whether the capture/erase race's orphan-vector check ran on this store.
       - name: cargo test wicked-estate-memory --features postgres --test multi_writer_pg (live Postgres)
         env:
           TEST_POSTGRES_URL: postgres://wicked:wicked@localhost:5432/estate_memory
         run: |
           docker exec ${{ job.services.postgres.id }} createdb -U wicked estate_memory
-          cargo test -p wicked-estate-memory --features postgres --test multi_writer_pg
+          cargo test -p wicked-estate-memory --features postgres --test multi_writer_pg -- --show-output
 
   # ── The MCP server's tests with the postgres feature, against a live Postgres. The release
   #    binaries build the server with it (estate#703), so its suite must pass with sqlx in the

@@ -348,21 +348,37 @@ fn a_capture_racing_an_erase_leaves_no_orphan_vector() {
             "a capture made after the erase is kept: {sym:?}"
         );
     }
-    // Every stored vector belongs to a live node. Only a store that keeps vectors can hold an
-    // orphan; until Postgres stores them (scope item C2) this half has nothing to check.
-    let store = PostgresStore::open(&pg.url, &pg.schema).expect("open postgres");
-    if wicked_estate_core::GraphRead::capabilities(&store).vector_search {
-        let all = DomainStore::nearest(&store, &[1.0; 256], 100_000).unwrap();
+    // Every stored vector belongs to a live node. Whether this store keeps vectors at all is
+    // asked of the store itself, by writing one and reading it back (not from a capability flag
+    // that describes another path): a store that keeps them is checked, one that drops them
+    // (Postgres before scope item C2) cannot hold an orphan, and the run says which.
+    let mut store = PostgresStore::open(&pg.url, &pg.schema).expect("open postgres");
+    let probe = memory("project:probe", "vector probe");
+    let probe_node = probe.to_node();
+    wicked_estate_core::GraphWrite::upsert_nodes(&mut store, std::slice::from_ref(&probe_node))
+        .unwrap();
+    DomainStore::set_embedding(&mut store, &probe_node.symbol, &[1.0; 256]).unwrap();
+    let keeps_vectors = DomainStore::nearest(&store, &[1.0; 256], 1_000_000)
+        .unwrap()
+        .iter()
+        .any(|(sym, _)| *sym == probe_node.symbol);
+    DomainStore::remove_nodes(&mut store, std::slice::from_ref(&probe_node.symbol)).unwrap();
+    if keeps_vectors {
+        let all = DomainStore::nearest(&store, &[1.0; 256], 1_000_000).unwrap();
         assert!(!all.is_empty(), "the captures stored vectors");
-        for (sym, _) in all {
+        for (sym, _) in &all {
             assert!(
-                wicked_estate_core::GraphRead::get_node(&store, &sym)
+                wicked_estate_core::GraphRead::get_node(&store, sym)
                     .unwrap()
                     .is_some(),
                 "orphan vector without its node: {sym:?}"
             );
         }
+        println!(
+            "orphan-vector check ran: {} stored vectors, every one with its node",
+            all.len()
+        );
     } else {
-        eprintln!("vector half skipped: this Postgres store keeps no vectors (C2)");
+        println!("orphan-vector check skipped: this Postgres store keeps no vectors (before C2)");
     }
 }
