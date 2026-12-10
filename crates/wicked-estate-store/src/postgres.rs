@@ -198,6 +198,7 @@ const STORE_TABLES: &[&str] = &[
     "changes",
     "edge_history",
     "annotations",
+    "embeddings",
 ];
 
 /// How often [`PostgresStore::redaction_pending`] re-reads the epoch (as `SqliteStore` does), so a
@@ -1075,6 +1076,15 @@ CREATE INDEX IF NOT EXISTS idx_annotations_node ON annotations(node_sym);
 CREATE INDEX IF NOT EXISTS idx_annotations_key  ON annotations(key);
 CREATE INDEX IF NOT EXISTS idx_annotations_type ON annotations("type");
 CREATE INDEX IF NOT EXISTS idx_annotations_last_verified ON annotations(last_verified);
+
+-- Embeddings (C2 phase 1, no extension): one vector per symbol, packed exactly as SQLite's
+-- `embeddings` table packs it (`vec` = `dim` little-endian f32s), so a local store's rows copy
+-- across unchanged. `nearest` scores them in Rust, as SQLite does; there is no vector index.
+CREATE TABLE IF NOT EXISTS embeddings (
+  symbol TEXT   PRIMARY KEY,
+  dim    BIGINT NOT NULL,
+  vec    BYTEA  NOT NULL
+);
 "#;
 
 // ── PostgresStore ─────────────────────────────────────────────────────────────
@@ -1654,9 +1664,10 @@ impl PostgresStore {
         Ok((out, depth_horizon_reached))
     }
 
-    /// Hard-delete nodes by symbol id, plus every edge incident on them. Atomic (transaction): all
-    /// deletes commit together or none. (On PG `edges.source/target` are the symbol strings directly,
-    /// so no sid indirection is needed.) Returns the number of node rows removed.
+    /// Hard-delete nodes by symbol id, plus their embeddings and every edge incident on them.
+    /// Atomic (transaction): all deletes commit together or none. (On PG `edges.source/target` are
+    /// the symbol strings directly, so no sid indirection is needed.) Returns the number of node
+    /// rows removed.
     pub fn remove_nodes(&mut self, ids: &[SymbolId]) -> Result<usize> {
         if ids.is_empty() {
             return Ok(0);
@@ -1692,6 +1703,10 @@ impl PostgresStore {
                 .bind(&syms)
                 .execute(&mut *tx)
                 .await?;
+            sqlx::query("DELETE FROM embeddings WHERE symbol = ANY($1)")
+                .bind(&syms)
+                .execute(&mut *tx)
+                .await?;
             let res = sqlx::query("DELETE FROM nodes WHERE symbol = ANY($1)")
                 .bind(&syms)
                 .execute(&mut *tx)
@@ -1702,6 +1717,123 @@ impl PostgresStore {
         .map_err(st)?;
         Ok(n as usize)
     }
+
+    // ── Embeddings (C2 phase 1: no extension, same rows and scoring as SqliteStore) ──────────
+    //
+    // `nearest` is a brute-force scan: it pulls every stored vector of the query's dimension
+    // over the network and scores it in Rust with SqliteStore's cosine, so both backends rank
+    // identically. Shipped recall does not reach it: knowledge and memory call `nearest` only
+    // with a semantic embedder (or an explicit VectorOnly memory recall), and no release build
+    // enables one. A pgvector index is the optional phase 2 (scope item C3).
+
+    /// Store (or replace) the embedding vector for `symbol`, as [`SqliteStore::set_embedding`]
+    /// does: `vec` must be non-empty, and it is stored as `dim` little-endian f32s. Rides the open
+    /// batch, so a rolled-back batch discards it.
+    ///
+    /// [`SqliteStore::set_embedding`]: crate::SqliteStore::set_embedding
+    pub fn set_embedding(&mut self, symbol: &SymbolId, vec: &[f32]) -> Result<()> {
+        if vec.is_empty() {
+            return Err(Error::Invalid("embedding vector must be non-empty".into()));
+        }
+        let blob: Vec<u8> = vec.iter().flat_map(|f| f.to_le_bytes()).collect();
+        let mut h = self.conn()?;
+        rt_block(
+            sqlx::query(
+                "INSERT INTO embeddings(symbol, dim, vec) VALUES($1, $2, $3) \
+                 ON CONFLICT (symbol) DO UPDATE SET dim = EXCLUDED.dim, vec = EXCLUDED.vec",
+            )
+            .bind(&symbol.0)
+            .bind(vec.len() as i64)
+            .bind(blob)
+            .execute(h.as_conn()),
+        )
+        .map_err(st)?;
+        Ok(())
+    }
+
+    /// The `k` nearest symbols to `query` by cosine similarity, highest first, ties by symbol:
+    /// the same answer as [`SqliteStore::nearest`] on the same rows. A vector of another
+    /// dimension is skipped, as SQLite skips it (the `WHERE dim` filter keeps it off the wire),
+    /// and so is a row whose byte length disagrees with its `dim`.
+    ///
+    /// [`SqliteStore::nearest`]: crate::SqliteStore::nearest
+    pub fn nearest(&self, query: &[f32], k: usize) -> Result<Vec<(SymbolId, f32)>> {
+        use crate::sqlite::{cosine_similarity, l2_norm};
+        if query.is_empty() || k == 0 {
+            return Ok(vec![]);
+        }
+        let q_norm = l2_norm(query);
+        if q_norm == 0.0 {
+            return Ok(vec![]);
+        }
+        let dim = query.len();
+        let rows = {
+            let mut h = self.conn()?;
+            rt_block(
+                sqlx::query("SELECT symbol, vec FROM embeddings WHERE dim = $1")
+                    .bind(dim as i64)
+                    .fetch_all(h.as_conn()),
+            )
+            .map_err(st)?
+        };
+        let mut scored: Vec<(SymbolId, f32)> = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let blob: Vec<u8> = row.try_get("vec").map_err(st)?;
+            let Some(stored) = decode_embedding(dim, &blob) else {
+                continue; // corrupt blob: skipped, as SQLite skips it
+            };
+            let sym: String = row.try_get("symbol").map_err(st)?;
+            let sim = cosine_similarity(query, &stored, q_norm);
+            scored.push((SymbolId(sym), sim));
+        }
+        scored.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.0.cmp(&b.0.0))
+        });
+        scored.truncate(k);
+        Ok(scored)
+    }
+
+    /// Every stored `(symbol, embedding)` pair, order unspecified, as
+    /// [`SqliteStore::all_embeddings`] returns them: a row whose byte length disagrees with its
+    /// `dim` is skipped. Pulls every vector over the network.
+    ///
+    /// [`SqliteStore::all_embeddings`]: crate::SqliteStore::all_embeddings
+    pub fn all_embeddings(&self) -> Result<Vec<(SymbolId, Vec<f32>)>> {
+        let rows = {
+            let mut h = self.conn()?;
+            rt_block(sqlx::query("SELECT symbol, dim, vec FROM embeddings").fetch_all(h.as_conn()))
+                .map_err(st)?
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let dim: i64 = row.try_get("dim").map_err(st)?;
+            let blob: Vec<u8> = row.try_get("vec").map_err(st)?;
+            let Some(stored) = usize::try_from(dim)
+                .ok()
+                .and_then(|d| decode_embedding(d, &blob))
+            else {
+                continue; // corrupt blob: skipped, as SQLite skips it
+            };
+            let sym: String = row.try_get("symbol").map_err(st)?;
+            out.push((SymbolId(sym), stored));
+        }
+        Ok(out)
+    }
+}
+
+/// `blob` as `dim` little-endian f32s, or `None` when its length is not `dim * 4` (a corrupt
+/// row, which SqliteStore's readers skip too).
+fn decode_embedding(dim: usize, blob: &[u8]) -> Option<Vec<f32>> {
+    if dim.checked_mul(4) != Some(blob.len()) {
+        return None;
+    }
+    Some(
+        blob.chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect(),
+    )
 }
 
 impl Drop for PostgresStore {
@@ -2703,10 +2835,17 @@ impl GraphWrite for PostgresStore {
             )
             .map_err(st)?;
         }
+        // The nodes and their embeddings, as SQLite's Step 3 drops them. Kept nodes (the Import
+        // nodes re-homed just above, and the multi-file survivors re-homed in Step 1a) no longer
+        // match `file = $1`, so their vectors stay. One statement: the vectors deleted are exactly
+        // those of the node rows deleted, even if another writer re-homes a node meanwhile.
         rt_block(
-            sqlx::query("DELETE FROM nodes WHERE file = $1")
-                .bind(file)
-                .execute(h.as_conn()),
+            sqlx::query(
+                "WITH removed AS (DELETE FROM nodes WHERE file = $1 RETURNING symbol) \
+                 DELETE FROM embeddings WHERE symbol IN (SELECT symbol FROM removed)",
+            )
+            .bind(file)
+            .execute(h.as_conn()),
         )
         .map_err(st)?;
 
@@ -3082,6 +3221,8 @@ impl GraphRead for PostgresStore {
     fn capabilities(&self) -> StoreCapabilities {
         StoreCapabilities {
             full_text_search: true,
+            // The graph/MCP vector path (`SemanticSearch`) has no Postgres vector store yet. The
+            // engines' `DomainStore` embeddings (C2) work regardless and never read this flag.
             vector_search: false,
             server_side_traversal: true,
             // begin/commit map to ONE real READ COMMITTED transaction (locked decision #8) —
