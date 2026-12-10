@@ -235,11 +235,20 @@ impl MemoryEngine {
     }
 
     /// Open on any [`DomainStore`] backend (the backend-agnostic constructor; a `PostgresStore` impl
-    /// plugs in here for durable-enterprise memory). `ext` is memory's local sidecar index.
+    /// plugs in here for durable-enterprise memory). `ext_path` names memory's local sidecar index
+    /// (`<ext_path>.memext`, or `:memory:`), reconciled at open.
+    ///
+    /// A store many hosts write (`capabilities().shared_writers`: Postgres team mode) gets NO
+    /// sidecar and `ext_path` is not used (scope item B1, option A): a per-host index sees only
+    /// this host's writes, so consolidation on one host would miss what another captured. Its
+    /// candidates come from a kind-indexed scan of the store, and the open reads nothing.
     pub fn with_backend(
         store: Box<dyn DomainStore>,
         ext_path: &str,
     ) -> wicked_estate_core::Result<Self> {
+        if store.capabilities().shared_writers {
+            return Ok(Self::build(store, MemExt::none()));
+        }
         let eng = Self::build(store, MemExt::open(ext_path)?);
         let all = eng.all_memories()?;
         eng.ext.reconcile(&all)?;

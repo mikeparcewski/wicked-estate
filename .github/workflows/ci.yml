@@ -355,6 +355,16 @@ jobs:
         run: |
           docker exec ${{ job.services.postgres.id }} createdb -U wicked estate_knowledge
           cargo test -p wicked-estate-knowledge --features postgres --test knowledge_backend
+      # B1/B5/B6: the memory engine on a live Postgres: the round trip (capture, recall,
+      # reinforce, consolidate, approve, erase), consolidation seeing another host's captures (no
+      # .memext sidecar on a shared store), and a read-only open that writes nothing. A database
+      # of its own; --show-output prints that each test ran on the live Postgres.
+      - name: cargo test wicked-estate-memory --features postgres --test postgres_engine (live Postgres)
+        env:
+          TEST_POSTGRES_URL: postgres://wicked:wicked@localhost:5432/estate_memory_engine
+        run: |
+          docker exec ${{ job.services.postgres.id }} createdb -U wicked estate_memory_engine
+          cargo test -p wicked-estate-memory --features postgres --test postgres_engine -- --show-output
 
   # ── The MCP server's tests with the postgres feature, against a live Postgres. The release
   #    binaries build the server with it (estate#703), so its suite must pass with sqlx in the
@@ -384,6 +394,14 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           key: postgres-mcp
+      # B3/B5: the server's memory domain on a team Postgres store (served with no local file;
+      # a store that does not open refuses memory and keeps knowledge; --readonly writes
+      # nothing). Run alone first so --show-output prints that each test ran live; the full
+      # suite below runs it again.
+      - name: cargo test wicked-estate-mcp --features postgres --test postgres_memory_mcp (live Postgres)
+        env:
+          TEST_POSTGRES_URL: postgres://wicked:wicked@localhost:5432/estate_mcp
+        run: cargo test -p wicked-estate-mcp --features postgres --test postgres_memory_mcp -- --show-output
       - name: cargo test wicked-estate-mcp --features postgres (live Postgres)
         env:
           TEST_POSTGRES_URL: postgres://wicked:wicked@localhost:5432/estate_mcp

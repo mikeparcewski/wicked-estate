@@ -36,7 +36,59 @@ pub struct ConsolidationReport {
     pub archived: usize,
 }
 
+/// A consolidation candidate query: the predicates the sidecar index answers by index
+/// (`memext.rs`). A store with no sidecar (B1) answers the same predicate from a scan.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Candidates<'a> {
+    /// Memories in this tier (`ids_in_tier`).
+    InTier(Tier),
+    /// Facts with at least this many reinforcement observations (`fact_ids_reinforced`).
+    FactsReinforced(u64),
+    /// Memories in these tiers created at or before this time (`aged_ids`).
+    Aged(&'a [Tier], i64),
+}
+
+impl Candidates<'_> {
+    /// The sidecar query's predicate, for the scan path.
+    fn admits(&self, m: &Memory) -> bool {
+        match *self {
+            Candidates::InTier(tier) => m.tier == tier,
+            Candidates::FactsReinforced(min_total) => {
+                m.kind == MemKind::Fact && m.reinforce_total >= min_total
+            }
+            Candidates::Aged(tiers, created_at_or_before) => {
+                tiers.contains(&m.tier) && m.created_at <= created_at_or_before
+            }
+        }
+    }
+}
+
 impl MemoryEngine {
+    /// The active, unlocked memories `q` selects. With a sidecar index: its ids, hydrated from the
+    /// store. With none (a store many hosts write, B1 option A): one kind-indexed scan of the
+    /// store's active memory nodes, filtered by the same predicate, so every host sees every
+    /// host's memories. Locked and undecodable nodes are skipped either way, as [`Self::hydrate`]
+    /// skips them.
+    pub(crate) fn candidates(&self, q: Candidates<'_>) -> Result<Vec<Memory>> {
+        if self.ext.is_indexed() {
+            let ids = match q {
+                Candidates::InTier(tier) => self.ext.ids_in_tier(tier)?,
+                Candidates::FactsReinforced(min_total) => {
+                    self.ext.fact_ids_reinforced(min_total)?
+                }
+                Candidates::Aged(tiers, cutoff) => self.ext.aged_ids(tiers, cutoff)?,
+            };
+            return self.hydrate(&ids);
+        }
+        Ok(self
+            .memory_nodes(wicked_estate_memory_core::MEMORY_NODE_KIND)?
+            .iter()
+            .filter(|node| memory_lock(node).is_none())
+            .filter_map(Memory::from_node)
+            .filter(|m| q.admits(m))
+            .collect())
+    }
+
     /// Run one full consolidation pass over `scope`: reflect (T1→T2) → promote (T2→T3) → archive
     /// (→T4). The single "run maintenance" entry point a scheduler/host calls periodically. Sync +
     /// idempotent; uses sensible default thresholds (tuned post-benchmark, L5). A background loop is
@@ -213,9 +265,8 @@ impl MemoryEngine {
     /// or descendants). Pure read — the agent (or `reflect`'s deterministic floor) distills it.
     pub fn recall_episodic_batch(&self, scope: &Scope) -> Result<Vec<Memory>> {
         // Candidates from the sidecar index (indexed by tier) — not a full node scan (PR-1).
-        let ids = self.ext.ids_in_tier(Tier::Episodic)?;
         Ok(self
-            .hydrate(&ids)?
+            .candidates(Candidates::InTier(Tier::Episodic))?
             .into_iter()
             .filter(|m| !is_scratch(m)) // scratch is never distilled
             .filter(|m| scope.is_ancestor_of(&m.scope))
@@ -322,9 +373,8 @@ impl MemoryEngine {
         now: i64,
     ) -> Result<usize> {
         // Indexed candidates: facts with enough reinforcement (idx_mem_ext_kind), then refine in Rust.
-        let ids = self.ext.fact_ids_reinforced(min_total)?;
         let facts: Vec<Memory> = self
-            .hydrate(&ids)?
+            .candidates(Candidates::FactsReinforced(min_total))?
             .into_iter()
             .filter(|m| {
                 m.kind == MemKind::Fact
@@ -484,18 +534,17 @@ impl MemoryEngine {
     /// Working memories in `scope` (+ descendants) past [`WORKING_TTL_SECS`] at `now`, by KIND in
     /// every tier (a `kind: working` capture without a tier lands Episodic) or by the Working tier.
     pub(crate) fn expired_working(&self, scope: &Scope, now: i64) -> Result<Vec<Memory>> {
-        let ids = self.ext.aged_ids(
-            &[
-                Tier::Working,
-                Tier::Episodic,
-                Tier::Semantic,
-                Tier::Procedural,
-                Tier::Archival,
-            ],
-            now - WORKING_TTL_SECS,
-        )?;
         Ok(self
-            .hydrate(&ids)?
+            .candidates(Candidates::Aged(
+                &[
+                    Tier::Working,
+                    Tier::Episodic,
+                    Tier::Semantic,
+                    Tier::Procedural,
+                    Tier::Archival,
+                ],
+                now - WORKING_TTL_SECS,
+            ))?
             .into_iter()
             .filter(|m| m.kind == MemKind::Working || m.tier == Tier::Working)
             .filter(|m| scope.is_ancestor_of(&m.scope))
@@ -515,11 +564,11 @@ impl MemoryEngine {
     ) -> Result<usize> {
         // Indexed candidates: aged episodic/semantic rows (idx_mem_ext on tier+created_at), then
         // compute time-dependent salience in Rust on the bounded set (no stale snapshot).
-        let ids = self
-            .ext
-            .aged_ids(&[Tier::Episodic, Tier::Semantic], now - max_age_secs)?;
         let cand: Vec<Memory> = self
-            .hydrate(&ids)?
+            .candidates(Candidates::Aged(
+                &[Tier::Episodic, Tier::Semantic],
+                now - max_age_secs,
+            ))?
             .into_iter()
             .filter(|m| {
                 !is_scratch(m) // scratch is dropped by its TTL, never archived
@@ -772,6 +821,74 @@ mod tests {
             after > before,
             "confidence should rise: {before} -> {after}"
         );
+    }
+
+    /// B1 option A: a store with no sidecar answers every consolidation candidate query from a
+    /// store scan with exactly the set the sidecar index answers, locked memories excluded.
+    #[test]
+    fn a_store_without_a_sidecar_gets_the_sidecars_candidates() {
+        let indexed = MemoryEngine::in_memory().unwrap();
+        let scanned = MemoryEngine::build(
+            Box::new(wicked_estate_store::SqliteStore::in_memory().unwrap()),
+            crate::memext::MemExt::none(),
+        );
+        assert!(indexed.ext.is_indexed() && !scanned.ext.is_indexed());
+        let root = Scope::root();
+        let mut fact = Memory::new(MemKind::Fact, Tier::Semantic, root.clone(), "f", 10);
+        fact.reinforce_total = 6;
+        let mut weak = Memory::new(MemKind::Fact, Tier::Semantic, root.clone(), "w", 10);
+        weak.reinforce_total = 2;
+        let memories = [
+            Memory::new(MemKind::Episode, Tier::Episodic, root.clone(), "e-old", 5),
+            Memory::new(MemKind::Episode, Tier::Episodic, root.clone(), "e-new", 500),
+            Memory::new(MemKind::Working, Tier::Working, root.clone(), "scratch", 7),
+            Memory::new(MemKind::Skill, Tier::Procedural, root.clone(), "s", 8),
+            fact,
+            weak,
+        ];
+        let ids = |eng: MemoryEngine| -> (MemoryEngine, Vec<Vec<String>>) {
+            let mut eng = eng;
+            for m in &memories {
+                eng.capture(m).unwrap();
+            }
+            // A locked (pack-owned) episode is never a maintenance candidate.
+            let locked = Memory::new(MemKind::Episode, Tier::Episodic, root.clone(), "lk", 5);
+            let mut node = locked.to_node();
+            node.metadata.insert("lock".into(), "pack".into());
+            eng.store.upsert_nodes(&[node]).unwrap();
+            eng.ext.upsert(&locked).unwrap();
+            let queries = [
+                Candidates::InTier(Tier::Episodic),
+                Candidates::InTier(Tier::Semantic),
+                Candidates::FactsReinforced(5),
+                Candidates::FactsReinforced(0),
+                Candidates::Aged(&[Tier::Episodic, Tier::Semantic], 10),
+                Candidates::Aged(&[Tier::Episodic, Tier::Semantic], 4),
+                Candidates::Aged(&[Tier::Working, Tier::Procedural], 1000),
+                Candidates::Aged(&[], 1000),
+            ];
+            let sets = queries
+                .iter()
+                .map(|q| {
+                    let mut v: Vec<String> = eng
+                        .candidates(*q)
+                        .unwrap()
+                        .iter()
+                        .map(|m| m.content.clone())
+                        .collect();
+                    v.sort();
+                    v
+                })
+                .collect();
+            (eng, sets)
+        };
+        let (_, from_index) = ids(indexed);
+        let (_, from_scan) = ids(scanned);
+        assert_eq!(from_scan, from_index);
+        assert_eq!(from_index[0], ["e-new", "e-old"]);
+        assert_eq!(from_index[2], ["f"]);
+        assert_eq!(from_index[4], ["e-old", "f", "w"]);
+        assert!(from_index[7].is_empty());
     }
 
     #[test]

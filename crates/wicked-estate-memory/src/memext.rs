@@ -10,6 +10,11 @@
 //! Consistency: estate-node and ext-row writes aren't atomic across files; [`MemExt::reconcile`] runs
 //! at open and rebuilds the index from the authoritative nodes if the row counts diverge (crash-safe
 //! by rebuild, not 2PC).
+//!
+//! A store many hosts write (Postgres team mode, `shared_writers`) keeps NO sidecar ([`MemExt::none`],
+//! scope item B1 option A): a per-host index only sees its own host's writes and goes stale between
+//! restarts. Its consolidation candidates come from a kind-indexed scan of the store instead
+//! (`MemoryEngine::candidates`), and every write here is a no-op.
 
 use rusqlite::{Connection, params};
 use wicked_estate_core::Result as EResult;
@@ -20,9 +25,9 @@ fn map_err<E: std::fmt::Display>(e: E) -> EError {
     EError::Storage(format!("memext: {e}"))
 }
 
-/// The sidecar index connection + schema.
+/// The sidecar index connection + schema. `None` = no sidecar ([`MemExt::none`]).
 pub(crate) struct MemExt {
-    conn: Connection,
+    conn: Option<Connection>,
 }
 
 const SCHEMA: &str = "
@@ -147,19 +152,43 @@ impl MemExt {
         };
         conn.execute_batch(SCHEMA).map_err(map_err)?;
         migrate(&conn)?; // NFR-8/AC-11: forward-migrate + stamp the schema version
-        Ok(Self { conn })
+        Ok(Self { conn: Some(conn) })
     }
 
-    /// The sidecar's persisted schema version (NFR-8).
-    pub fn schema_version(&self) -> EResult<i64> {
+    /// No sidecar: for a store many hosts write (B1 option A). Opens nothing and writes nothing.
+    pub fn none() -> Self {
+        Self { conn: None }
+    }
+
+    /// Does this engine keep a sidecar index? `false` = candidates come from a store scan.
+    pub fn is_indexed(&self) -> bool {
+        self.conn.is_some()
+    }
+
+    /// The index connection. Only the candidate queries and their tests read it, and the engine
+    /// asks them only when [`Self::is_indexed`].
+    fn conn(&self) -> EResult<&Connection> {
         self.conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .as_ref()
+            .ok_or_else(|| map_err("no sidecar index on this store (shared store, B1)"))
+    }
+
+    /// The sidecar's persisted schema version (NFR-8). With no sidecar there is nothing to
+    /// migrate, so it is the current version.
+    pub fn schema_version(&self) -> EResult<i64> {
+        let Some(conn) = &self.conn else {
+            return Ok(CURRENT_SCHEMA_VERSION);
+        };
+        conn.query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(map_err)
     }
 
     /// Upsert the index row for a memory (called on capture/reinforce/consolidation writes).
     pub fn upsert(&self, m: &Memory) -> EResult<()> {
-        self.conn
+        let Some(conn) = &self.conn else {
+            return Ok(());
+        };
+        conn
             .execute(
                 "INSERT INTO memory_node_ext
                    (node_id, mem_kind, tier, scope, created_at, last_access, access_count, reinforce_pos, reinforce_total)
@@ -188,7 +217,7 @@ impl MemExt {
     /// Node-ids of memories in `tier` (indexed). For `reflect` over episodic memories.
     pub fn ids_in_tier(&self, tier: Tier) -> EResult<Vec<String>> {
         let mut stmt = self
-            .conn
+            .conn()?
             .prepare("SELECT node_id FROM memory_node_ext WHERE tier = ?1")
             .map_err(map_err)?;
         let rows = stmt
@@ -200,7 +229,7 @@ impl MemExt {
     /// Node-ids of facts with `reinforce_total >= min_total` (indexed by `idx_mem_ext_kind`).
     pub fn fact_ids_reinforced(&self, min_total: u64) -> EResult<Vec<String>> {
         let mut stmt = self
-            .conn
+            .conn()?
             .prepare(
                 "SELECT node_id FROM memory_node_ext WHERE mem_kind = 'fact' AND reinforce_total >= ?1",
             )
@@ -224,7 +253,7 @@ impl MemExt {
             "SELECT node_id FROM memory_node_ext WHERE tier IN ({}) AND created_at <= ?1",
             codes.join(",")
         );
-        let mut stmt = self.conn.prepare(&sql).map_err(map_err)?;
+        let mut stmt = self.conn()?.prepare(&sql).map_err(map_err)?;
         let rows = stmt
             .query_map(params![created_at_or_before], |r| r.get::<_, String>(0))
             .map_err(map_err)?;
@@ -233,7 +262,7 @@ impl MemExt {
 
     pub fn count(&self) -> EResult<usize> {
         let n: i64 = self
-            .conn
+            .conn()?
             .query_row("SELECT COUNT(*) FROM memory_node_ext", [], |r| r.get(0))
             .map_err(map_err)?;
         Ok(n as usize)
@@ -242,21 +271,25 @@ impl MemExt {
     /// Remove rows for the given node-ids (erasure/purge). Used by PR-12 erasure + tests.
     #[allow(dead_code)]
     pub fn remove(&self, ids: &[String]) -> EResult<()> {
+        let Some(conn) = &self.conn else {
+            return Ok(());
+        };
         for id in ids {
-            self.conn
-                .execute(
-                    "DELETE FROM memory_node_ext WHERE node_id = ?1",
-                    params![id],
-                )
-                .map_err(map_err)?;
+            conn.execute(
+                "DELETE FROM memory_node_ext WHERE node_id = ?1",
+                params![id],
+            )
+            .map_err(map_err)?;
         }
         Ok(())
     }
 
     /// Rebuild the index from the authoritative memories (crash-recovery / first build).
     pub fn rebuild(&self, all: &[Memory]) -> EResult<()> {
-        self.conn
-            .execute("DELETE FROM memory_node_ext", [])
+        let Some(conn) = &self.conn else {
+            return Ok(());
+        };
+        conn.execute("DELETE FROM memory_node_ext", [])
             .map_err(map_err)?;
         for m in all {
             self.upsert(m)?;
@@ -269,7 +302,7 @@ impl MemExt {
     /// estate write committed but whose ext write failed) — count-equality alone cannot.
     pub fn fingerprint(&self) -> EResult<u64> {
         let mut stmt = self
-            .conn
+            .conn()?
             .prepare("SELECT node_id, tier, reinforce_total, last_access, access_count FROM memory_node_ext")
             .map_err(map_err)?;
         let rows = stmt
@@ -294,6 +327,9 @@ impl MemExt {
     /// Reconcile against the authoritative memories; rebuild on count OR content divergence (called
     /// at open — crash-recovery for cross-file non-atomic writes).
     pub fn reconcile(&self, authoritative: &[Memory]) -> EResult<()> {
+        if !self.is_indexed() {
+            return Ok(());
+        }
         if self.count()? != authoritative.len()
             || self.fingerprint()? != memory_fingerprint(authoritative)
         {
@@ -306,7 +342,7 @@ impl MemExt {
     #[allow(dead_code)]
     pub fn explain_aged(&self) -> EResult<String> {
         let mut stmt = self
-            .conn
+            .conn()?
             .prepare("EXPLAIN QUERY PLAN SELECT node_id FROM memory_node_ext WHERE tier IN (1,2) AND created_at < 0")
             .map_err(map_err)?;
         let rows = stmt
@@ -402,7 +438,10 @@ mod tests {
             assert_eq!(ext.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
             ext.upsert(&mem(MemKind::Fact, Tier::Semantic, "persist me", 0))
                 .unwrap();
-            ext.conn.execute_batch("PRAGMA user_version = 0;").unwrap(); // simulate a pre-versioned DB
+            ext.conn()
+                .unwrap()
+                .execute_batch("PRAGMA user_version = 0;")
+                .unwrap(); // simulate a pre-versioned DB
         }
         let ext2 = MemExt::open(&path).unwrap(); // reopen → migrate() runs
         assert_eq!(
