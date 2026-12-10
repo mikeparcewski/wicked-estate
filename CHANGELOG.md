@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Changed
+
+| Item | Change |
+|---|---|
+| Team Postgres, one schema per store (X2, D-2/D-3) | One team database now holds one schema per store kind (graph, memory, knowledge, xedge) and per repo. `PostgresStore::open(url, &PgSchema)` and every factory spec name the schema (`postgres://…/db?schema=<name>`); a spec without one is refused before any connection, and its error never repeats the URL. The naming rule is `PgSchema::for_store`: `estate_<kind>`, or `estate_<kind>__<slug>_<hash>` for a repo (a graph is always per repo). Names are validated and quoted. Statements see their schema only (`search_path` without `public`). **Breaking for team users:** a `WICKED_STORE_URL` must now carry `?schema=` until the CLI and the MCP server derive it. The MCP server's store-collision guard compares Postgres stores by host, port, database and schema (`store_key`). |
+| Read-only Postgres open (A5) | `PostgresStore::open_readonly` runs no DDL and no meta write, refuses a schema that holds no store, and makes every session and batch read-only. |
+| One pool per process (A6) | Every Postgres store a process opens on one URL shares one pool: at most 8 connections, idle ones closed after 60 s, a 30 s acquire timeout. Before, each open made its own pool at the driver defaults (10 connections each). |
+| Redaction epochs on Postgres (B4) | A writable open of an empty Postgres store records `redaction_epoch` and `text_redaction_epoch`, as SQLite does, and `PostgresStore` answers `redaction_pending` (a code graph with no current epoch) instead of always false. |
+
 ## [0.40.0] — 2026-12-10
 
 Minor release containing #726 (Refs #725). It is a minor bump because `wicked_estate_store::resolve_store_spec` and `resolve_store_spec_from` now return `ResolvedStore { spec, warning }` instead of `String`, which breaks library callers. No consumer repo calls them (wicked-core pins the estate crates at 0.36.2 and does not use this function).

@@ -64,13 +64,16 @@ fn global_rt() -> &'static tokio::runtime::Runtime {
     })
 }
 
-/// Run an async future synchronously.
+/// Run an async future synchronously, always on the process-wide runtime.
 ///
-/// - Inside a multi-thread Tokio runtime: uses `block_in_place` to avoid blocking the executor
-///   thread.
-/// - Inside a `current_thread` runtime (e.g. `#[tokio::test]`): `block_in_place` panics on
-///   single-threaded runtimes, so we fall back to the process-wide global runtime instead.
-/// - Outside any Tokio runtime: uses the process-wide global runtime directly.
+/// The pool is shared by every store in the process ([`shared_pool`]), and its connections
+/// belong to the runtime that drives them. A caller's own runtime can end before the process
+/// does (each `#[tokio::test]` has one), which would strand every connection it drove, so all
+/// pool I/O runs on [`global_rt`].
+/// - Inside a multi-thread Tokio runtime: `block_in_place` leaves the caller's runtime context
+///   for the duration, so the executor thread is not blocked and the nested `block_on` is
+///   allowed.
+/// - Anywhere else: blocks on the process-wide runtime directly.
 fn rt_block<F, T>(f: F) -> T
 where
     F: std::future::Future<Output = T>,
@@ -78,11 +81,95 @@ where
     use tokio::runtime::RuntimeFlavor;
     match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(|| handle.block_on(f))
+            tokio::task::block_in_place(|| global_rt().block_on(f))
         }
         _ => global_rt().block_on(f),
     }
 }
+
+// ── One pool per process (A6) ─────────────────────────────────────────────────
+
+/// The most server connections one process holds on one team database. An MCP server runs per
+/// agent session against a server whose default `max_connections` is 100, and a store uses one
+/// connection at a time (two while a batch is open and another store reads), so 8 covers the four
+/// store kinds a process opens, and twelve busy sessions still fit under that default.
+const POOL_MAX_CONNECTIONS: u32 = 8;
+/// An idle connection is closed after this, so an idle agent session gives its connections back.
+const POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// A store that cannot get a connection in this time fails loud rather than waiting forever.
+const POOL_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The process's pool for `url`: every store opened on one URL shares it, whatever its schema.
+/// The schema and the read-only mode are set on each checkout ([`session_setup`]), never baked
+/// into a connection. The first open on a URL connects; a failed connect is not cached.
+fn shared_pool(url: &str) -> Result<sqlx::PgPool> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static POOLS: OnceLock<Mutex<HashMap<String, sqlx::PgPool>>> = OnceLock::new();
+    let mut pools = POOLS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(pool) = pools.get(url) {
+        return Ok(pool.clone());
+    }
+    let options: sqlx::postgres::PgConnectOptions = url.parse().map_err(st)?;
+    let pool = rt_block(
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(POOL_MAX_CONNECTIONS)
+            .idle_timeout(POOL_IDLE_TIMEOUT)
+            .acquire_timeout(POOL_ACQUIRE_TIMEOUT)
+            .connect_with(options),
+    )
+    .map_err(st)?;
+    pools.insert(url.to_string(), pool.clone());
+    Ok(pool)
+}
+
+/// Point a pooled connection at this store: its schema ONLY (no `public`, so a table missing from
+/// the schema is an error, never another store's table) and its session mode. One round trip.
+/// Postgres re-plans a cached statement when `search_path` changes, so the shared statement cache
+/// never runs a plan made for another schema.
+async fn session_setup(
+    conn: &mut sqlx::PgConnection,
+    search_path: &str,
+    read_only: bool,
+) -> std::result::Result<(), sqlx::Error> {
+    sqlx::query(
+        "SELECT set_config('search_path', $1, false), \
+                set_config('default_transaction_read_only', $2, false)",
+    )
+    .bind(search_path)
+    .bind(if read_only { "on" } else { "off" })
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Every table a store has. A read-only open refuses a schema that lacks one: it never creates
+/// them, and a missing table must not be found elsewhere.
+const STORE_TABLES: &[&str] = &[
+    "files",
+    "nodes",
+    "node_files",
+    "symbol_gen",
+    "edges",
+    "edge_files",
+    "support_owners",
+    "edge_supports",
+    "edge_base",
+    "unresolved_refs",
+    "content",
+    "cache",
+    "meta",
+    "changes",
+    "edge_history",
+    "annotations",
+];
+
+/// How often [`PostgresStore::redaction_pending`] re-reads the epoch (as `SqliteStore` does), so a
+/// long-lived reader sees a migration another process ran.
+const REDACTION_RECHECK: std::time::Duration = std::time::Duration::from_secs(2);
 
 // ── Git blob SHA (same as SqliteStore) ───────────────────────────────────────
 
@@ -136,6 +223,56 @@ fn split_ddl(sql: &str) -> Vec<String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect()
+}
+
+/// `url` as the driver gets it. A URL that also names a schema is refused: the open takes the
+/// schema as its own argument, and two sources for it would be ambiguous.
+fn checked_url(url: &str) -> Result<String> {
+    if crate::pg_spec::url_names_schema(url) {
+        return Err(Error::Invalid(
+            "pass the Postgres schema as the open's schema argument, not in the URL (split a \
+             store spec with split_pg_spec)"
+                .into(),
+        ));
+    }
+    Ok(url.to_string())
+}
+
+/// Create the store in `search_path` (a quoted schema name) on `conn`, whose session already
+/// points there: the schema, the tables, the initial `graph_version`, and on an empty store both
+/// redaction epochs (a store with no file, content or node row holds nothing written before the
+/// current policy; a store an older build wrote is left for the migration).
+async fn create_store(
+    conn: &mut sqlx::PgConnection,
+    search_path: &str,
+) -> std::result::Result<(), sqlx::Error> {
+    use wicked_estate_core::redact as r;
+    sqlx::query(&format!("CREATE SCHEMA IF NOT EXISTS {search_path}"))
+        .execute(&mut *conn)
+        .await?;
+    // Run schema DDL statement by statement (see `split_ddl`).
+    for stmt in split_ddl(SCHEMA) {
+        sqlx::query(&stmt).execute(&mut *conn).await?;
+    }
+    sqlx::query("INSERT INTO meta(k, v) VALUES('graph_version', '0') ON CONFLICT DO NOTHING")
+        .execute(&mut *conn)
+        .await?;
+    for (key, epoch) in [
+        (r::REDACTION_EPOCH_KEY, r::REDACTION_EPOCH),
+        (r::TEXT_REDACTION_EPOCH_KEY, r::TEXT_REDACTION_EPOCH),
+    ] {
+        sqlx::query(
+            "INSERT INTO meta(k, v) SELECT $1, $2 \
+             WHERE NOT EXISTS (SELECT 1 FROM files) AND NOT EXISTS (SELECT 1 FROM content) \
+               AND NOT EXISTS (SELECT 1 FROM nodes) \
+             ON CONFLICT (k) DO NOTHING",
+        )
+        .bind(key)
+        .bind(epoch.to_string())
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
 }
 
 /// The ASCII-only fold of `name` that `idx_nodes_name_folded` indexes, in byte order (#577).
@@ -396,7 +533,15 @@ CREATE INDEX IF NOT EXISTS idx_annotations_last_verified ON annotations(last_ver
 /// either the pre-batch state or the full committed batch — never a partial batch (the
 /// torn-read bug this replaced: `shared_writers: true` with per-statement auto-commit).
 pub struct PostgresStore {
+    /// The process's pool for this store's URL ([`shared_pool`]), shared with every other store
+    /// on that URL.
     pool: sqlx::PgPool,
+    /// This store's schema as a quoted identifier: the whole `search_path` of every statement.
+    search_path: String,
+    /// Opened with [`PostgresStore::open_readonly`]: every session and batch is read-only.
+    read_only: bool,
+    /// The last [`PostgresStore::redaction_pending`] answer and when it was read.
+    redaction_guard: std::sync::Mutex<Option<(std::time::Instant, bool)>>,
     /// The open batch transaction (`begin_batch` → `commit_batch`), if any. Behind a `Mutex`
     /// only because `GraphRead` methods take `&self` and must also ride the transaction;
     /// the store follows the single-writer contract, so the lock is uncontended. Dropping
@@ -492,48 +637,127 @@ impl PostgresStore {
         }
     }
 
-    /// Open (or create) a Postgres graph store at `url`.
+    /// Open (or create) the store in `schema` of the team database at `url` (writable).
     ///
-    /// Runs the schema DDL (`CREATE TABLE IF NOT EXISTS ...`) and inserts the initial
-    /// `graph_version=0` meta row if absent.
-    pub fn open(url: &str) -> Result<Self> {
-        let pool = rt_block(sqlx::PgPool::connect(url)).map_err(st)?;
-
-        // Run schema DDL statement by statement (see `split_ddl`).
+    /// Creates the schema if it is absent, runs the schema DDL (`CREATE TABLE IF NOT EXISTS ...`)
+    /// in it, inserts the initial `graph_version=0` meta row if absent, and records both redaction
+    /// epochs on an empty store (B4, as `SqliteStore` does). Concurrent first opens of one schema
+    /// are serialized by a session advisory lock: `CREATE ... IF NOT EXISTS` races on Postgres.
+    /// The DDL is not one transaction: holding every table lock until the last statement would
+    /// deadlock against a writer whose batch is open.
+    pub fn open(url: &str, schema: &crate::PgSchema) -> Result<Self> {
+        let pool = shared_pool(&checked_url(url)?)?;
+        let search_path = schema.quoted();
         rt_block(async {
-            for stmt in split_ddl(SCHEMA) {
-                sqlx::query(&stmt).execute(&pool).await?;
+            let mut conn = pool.acquire().await?;
+            session_setup(&mut conn, &search_path, false).await?;
+            let key = format!("wicked-estate:ddl:{}", schema.name());
+            sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
+                .bind(&key)
+                .execute(&mut *conn)
+                .await?;
+            let created = create_store(&mut conn, &search_path).await;
+            let unlocked = sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
+                .bind(&key)
+                .execute(&mut *conn)
+                .await;
+            if unlocked.is_err() {
+                // A connection that may still hold the lock never goes back to the pool.
+                conn.close_on_drop();
             }
+            created?;
+            unlocked?;
             Ok::<_, sqlx::Error>(())
         })
         .map_err(st)?;
+        Self::with_pool(pool, search_path, false)
+    }
 
-        // Insert initial graph_version if absent.
-        rt_block(
-            sqlx::query(
-                "INSERT INTO meta(k, v) VALUES('graph_version', '0') ON CONFLICT DO NOTHING",
-            )
-            .execute(&pool),
-        )
-        .map_err(st)?;
+    /// Open the existing store in `schema` read-only (A5): no DDL, no schema creation, no meta
+    /// write, and every session and batch is a read-only transaction, so a write fails at the
+    /// server. A schema that lacks any store table is refused; it is never created here.
+    /// The session flag is the app's own guard; a read-only database role is the deployment's.
+    pub fn open_readonly(url: &str, schema: &crate::PgSchema) -> Result<Self> {
+        let pool = shared_pool(&checked_url(url)?)?;
+        let store = Self::with_pool(pool, schema.quoted(), true)?;
+        let missing: Vec<String> = {
+            let mut h = store.conn()?;
+            rt_block(async {
+                let rows = sqlx::query(
+                    "SELECT t FROM unnest($1::text[]) AS t WHERE to_regclass(t) IS NULL",
+                )
+                .bind(STORE_TABLES)
+                .fetch_all(h.as_conn())
+                .await?;
+                rows.iter()
+                    .map(|r| r.try_get::<String, _>("t"))
+                    .collect::<std::result::Result<Vec<_>, _>>()
+            })
+            .map_err(st)?
+        };
+        if !missing.is_empty() {
+            return Err(Error::Invalid(format!(
+                "Postgres schema {} holds no complete estate store (missing: {}); a read-only \
+                 open never creates one, a writable open does",
+                schema.name(),
+                missing.join(", ")
+            )));
+        }
+        Ok(store)
+    }
 
-        // Read history_enabled from meta (absent → OFF).
-        let history_enabled = rt_block(async {
-            let row: Option<sqlx::postgres::PgRow> =
-                sqlx::query("SELECT v FROM meta WHERE k = 'history_enabled'")
-                    .fetch_optional(&pool)
-                    .await?;
-            Ok::<bool, sqlx::Error>(
-                row.is_some_and(|r| r.try_get::<String, _>("v").ok().is_some_and(|v| v == "1")),
-            )
-        })
-        .map_err(st)?;
-
-        Ok(Self {
+    fn with_pool(pool: sqlx::PgPool, search_path: String, read_only: bool) -> Result<Self> {
+        let mut store = Self {
             pool,
+            search_path,
+            read_only,
+            redaction_guard: std::sync::Mutex::new(None),
             batch: std::sync::Mutex::new(None),
-            history_enabled,
-        })
+            history_enabled: false,
+        };
+        // Read history_enabled from meta (absent → OFF). A read-only open of a schema with no
+        // meta table fails here, and `open_readonly` names the missing tables instead.
+        store.history_enabled = match store.meta_get("history_enabled") {
+            Ok(v) => v.is_some_and(|v| v == "1"),
+            Err(_) if read_only => false,
+            Err(e) => return Err(e),
+        };
+        Ok(store)
+    }
+
+    /// True while this store holds a code graph written before the current redaction policy
+    /// (#405): an indexed root or file is recorded and `redaction_epoch` is absent or older than
+    /// this build's. Same rule as `SqliteStore::redaction_pending`, re-read at most every
+    /// [`REDACTION_RECHECK`]. A store that cannot be read is reported pending: its text is not
+    /// known to be clean.
+    pub fn redaction_pending(&self) -> bool {
+        let mut guard = self
+            .redaction_guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((at, pending)) = *guard {
+            if at.elapsed() < REDACTION_RECHECK {
+                return pending;
+            }
+        }
+        use wicked_estate_core::redact::{REDACTION_EPOCH, REDACTION_EPOCH_KEY};
+        let read = || -> Result<bool> {
+            let code_graph = self.meta_get("indexed_root")?.is_some() || {
+                let mut h = self.conn()?;
+                rt_block(sqlx::query("SELECT EXISTS(SELECT 1 FROM files)").fetch_one(h.as_conn()))
+                    .map_err(st)?
+                    .try_get::<bool, _>(0)
+                    .map_err(st)?
+            };
+            let current = self
+                .meta_get(REDACTION_EPOCH_KEY)?
+                .and_then(|v| v.parse::<u32>().ok())
+                .is_some_and(|e| e >= REDACTION_EPOCH);
+            Ok(code_graph && !current)
+        };
+        let pending = read().unwrap_or(true);
+        *guard = Some((std::time::Instant::now(), pending));
+        pending
     }
 
     /// Resolve the connection every statement in the calling method executes on: the open
@@ -551,7 +775,14 @@ impl PostgresStore {
             return Ok(ConnHandle::Tx(guard));
         }
         drop(guard);
-        let conn = rt_block(self.pool.acquire()).map_err(st)?;
+        // Acquired and pointed at this store in one future, so a failed setup drops the
+        // connection inside the runtime.
+        let conn = rt_block(async {
+            let mut conn = self.pool.acquire().await?;
+            session_setup(&mut conn, &self.search_path, self.read_only).await?;
+            Ok::<_, sqlx::Error>(conn)
+        })
+        .map_err(st)?;
         Ok(ConnHandle::Pooled(Some(conn)))
     }
 
@@ -1310,8 +1541,18 @@ impl GraphWrite for PostgresStore {
         let tx = rt_block(async {
             let mut tx = self.pool.begin().await?;
             // Explicit rather than relying on the server default: a cluster configured with
-            // default_transaction_isolation=serializable must not change batch semantics.
-            sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            // default_transaction_isolation=serializable must not change batch semantics. The
+            // access mode is explicit too: the pooled session may come from a read-only store.
+            sqlx::query(if self.read_only {
+                "SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY"
+            } else {
+                "SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE"
+            })
+            .execute(&mut *tx)
+            .await?;
+            // This store's schema for the batch, whatever the session last pointed at.
+            sqlx::query("SELECT set_config('search_path', $1, true)")
+                .bind(&self.search_path)
                 .execute(&mut *tx)
                 .await?;
             Ok::<_, sqlx::Error>(tx)
@@ -3199,15 +3440,18 @@ mod name_prefix_plan_tests {
                 .execute(&pool),
         )
         .expect("lease");
-        drop(PostgresStore::open(&url).expect("open postgres store"));
+        let schema = crate::PgSchema::parse("pgf1_name_prefix_577").expect("schema");
+        drop(PostgresStore::open(&url, &schema).expect("open postgres store"));
         let plan = |bounded: bool| -> String {
             let sql = format!("EXPLAIN {}", name_prefix_sql(bounded));
             rt.block_on(async {
                 let mut conn = pool.acquire().await.expect("conn");
-                sqlx::query("SET enable_seqscan = off")
-                    .execute(&mut *conn)
-                    .await
-                    .expect("set");
+                // Two statements: the simple query protocol (`raw_sql`), not a prepared one.
+                let set = format!(
+                    "SET search_path TO {}; SET enable_seqscan = off",
+                    schema.quoted()
+                );
+                sqlx::raw_sql(&set).execute(&mut *conn).await.expect("set");
                 let q = sqlx::query(&sql).bind("alp");
                 let q = if bounded { q.bind("alq") } else { q };
                 let rows = q
@@ -3215,7 +3459,7 @@ mod name_prefix_plan_tests {
                     .fetch_all(&mut *conn)
                     .await
                     .expect("explain");
-                sqlx::query("RESET enable_seqscan")
+                sqlx::raw_sql("RESET enable_seqscan; RESET search_path")
                     .execute(&mut *conn)
                     .await
                     .expect("reset");

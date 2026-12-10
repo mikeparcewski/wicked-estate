@@ -44,12 +44,15 @@ fn password(url: &str) -> &str {
 
 #[test]
 fn a_postgres_store_url_is_never_printed() {
-    let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
+    let Ok(bare) = std::env::var("TEST_POSTGRES_URL") else {
         eprintln!("team_runtime_pg_cli: TEST_POSTGRES_URL not set — skipping");
         return;
     };
-    let secret = password(&url).to_string();
-    let host = url.split_once('@').unwrap().1.to_string();
+    // A store spec names its schema (one team database, one schema per store and repo).
+    let sep = if bare.contains('?') { '&' } else { '?' };
+    let url = format!("{bare}{sep}schema=estate_team_cli");
+    let secret = password(&bare).to_string();
+    let host = bare.split_once('@').unwrap().1.to_string();
     // A short password (CI's is `wicked`) also occurs in ordinary output (`wicked-estate`), so
     // only its URL form `:password@` is checked then; a long one is checked bare.
     let leak = if secret.len() >= 12 {
@@ -58,8 +61,8 @@ fn a_postgres_store_url_is_never_printed() {
         format!(":{secret}@")
     };
     // The same credentials against a port nothing listens on: the connect error is printed.
-    let (userinfo, _) = url.rsplit_once('@').unwrap();
-    let refused = format!("{userinfo}@127.0.0.1:1/estate_test");
+    let (userinfo, _) = bare.rsplit_once('@').unwrap();
+    let refused = format!("{userinfo}@127.0.0.1:1/estate_test?schema=estate_team_cli");
     let scratch = tempfile::tempdir().unwrap();
     let dir = scratch.path();
     std::fs::write(
@@ -72,7 +75,11 @@ fn a_postgres_store_url_is_never_printed() {
         ("WICKED_RUNTIME", "team"),
         ("WICKED_STORE_URL", url.as_str()),
     ];
-    let cases: [Case; 7] = [
+    let team_bare = [
+        ("WICKED_RUNTIME", "team"),
+        ("WICKED_STORE_URL", bare.as_str()),
+    ];
+    let cases: [Case; 9] = [
         // The URL as an explicit --db, under the local profile.
         (&["index", ".", "--db", &url], &[]),
         (&["stats", "--json", "--db", &url], &[]),
@@ -83,6 +90,9 @@ fn a_postgres_store_url_is_never_printed() {
         (&["traverse", "caller"], &team),
         // A store that refuses the connection: the command fails, the error names no URL.
         (&["stats", "--db", &refused], &[]),
+        // A URL that names no schema: refused before any connection, the error names no URL.
+        (&["stats", "--db", &bare], &[]),
+        (&["stats"], &team_bare),
     ];
     for (args, env) in cases {
         let out = run(dir, args, env);
@@ -92,7 +102,8 @@ fn a_postgres_store_url_is_never_printed() {
         );
         let shown = args.iter().take(2).copied().collect::<Vec<_>>();
         // A failure message must not print the password either.
-        let expect_ok = !args.contains(&refused.as_str());
+        let no_schema = args.contains(&bare.as_str()) || env == team_bare.as_slice();
+        let expect_ok = !args.contains(&refused.as_str()) && !no_schema;
         assert_eq!(
             out.status.success(),
             expect_ok,
@@ -107,6 +118,13 @@ fn a_postgres_store_url_is_never_printed() {
             assert!(
                 !text.contains(&host),
                 "{shown:?}: the store URL reached {name}"
+            );
+        }
+        if no_schema {
+            assert!(
+                stderr.contains("?schema="),
+                "{shown:?}: the refusal does not name the rule: {}",
+                stderr.replace(&secret, "<redacted>")
             );
         }
         if args[0] == "index" {
