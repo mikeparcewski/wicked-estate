@@ -13,14 +13,23 @@ fall back to a local store in a deployment that believes state is shared.
 
 ## Resolution rules (estate)
 
-One seam resolves every binary's store spec:
+One seam resolves the store spec for both binaries, the `wicked-estate` CLI
+and the `wicked-estate-mcp` server:
 `wicked_estate_store::resolve_store_spec` (pure logic in
-`resolve_store_spec_from`, unit-tested). Priority — narrow-explicit beats
-broad-profile beats ambient:
+`resolve_store_spec_from`, unit-tested). It returns the spec plus a warning.
+Priority — narrow-explicit beats broad-profile beats ambient:
 
 1. **Explicit spec** (`--db <spec>`): the operator named the exact store.
    Profiles never override it — a crew-style repo-scoped code-graph store
-   stays repo-scoped under any profile.
+   stays repo-scoped under any profile. It is never silent, though: under
+   `WICKED_RUNTIME=team`, an explicit store that is not `postgres://` is served
+   with a **warning** that this process uses a local store, not the shared one
+   (wicked-estate#725). The CLI prints it on stderr. The MCP server prints it on
+   stderr and also puts it in the `initialize` instructions and the
+   `tools/list` `_meta` (`wicked-estate/store`), so the agent sees it too. The
+   warning names a local path but never a URL or a credential. The same applies
+   when `--db` is given with an unrecognized `WICKED_RUNTIME` value: the store
+   is served and the value is reported. Without `--db`, that value is an error.
 2. **`WICKED_RUNTIME=team`** → `WICKED_STORE_URL` (must be `postgres://` /
    `postgresql://`; missing or non-postgres is a loud error). The profile
    overrides an ambient `WICKED_ESTATE_DB` — that is the point: one switch
@@ -30,6 +39,25 @@ broad-profile beats ambient:
 
 Under `local`, a set-but-unused `WICKED_STORE_URL` is inert (shared shell
 profiles may export it permanently).
+
+### Reaching the shared store: name the local graph in the environment, not `--db`
+
+`--db` outranks the team profile, and the bundled plugin and the recipes in
+`docs/mcp-integration.md` pass it. A team user who wants the shared store
+names the local graph through `WICKED_ESTATE_DB` instead, which sits below the
+profile. `WICKED_RUNTIME=team` with `WICKED_STORE_URL` then wins, and a local
+run keeps the same graph:
+
+```bash
+export WICKED_ESTATE_DB="$PWD/.wicked-estate/graph.db"   # local runs use this
+export WICKED_RUNTIME=team                               # team runs use the URL
+export WICKED_STORE_URL=postgres://…
+wicked-estate stats                                      # the shared store (a --features postgres build)
+```
+
+For the MCP server, the env form makes a team launch refuse to start with a
+clear message, because the server cannot serve Postgres yet (see the matrix
+below). With `--db`, it warns and serves the local store.
 
 ## Bring-up: the shared Postgres
 
@@ -49,10 +77,10 @@ DDL in `PostgresStore::open`); there is no separate migration step.
 |---|---|---|
 | `wicked-estate` CLI (index / query / blast-radius / …) | ✅ with a `--features postgres` build | The `open_store`/`open_store_ext` factory has the PostgresStore arm (ADR-003). Default builds keep sqlx out; a resolved `postgres://` spec then errors with "requires the 'postgres' feature". |
 | Graph store layer (`GraphStore` contract) | ✅ | Full conformance suite passes against the team-resolved Postgres (`tests/team_runtime.rs`, run by the CI postgres job). Batches are one `READ COMMITTED` transaction — concurrent readers never see a torn batch (locked decision #8, PR #104). |
-| `wicked-estate-mcp` server | ❌ fails loud at startup | The MCP async graph path is the SqlitePool, and the memory / knowledge / embedding stores open SQLite directly. **Follow-up: AsyncGraphStore-for-Postgres + PG homes for memory/knowledge.** |
+| `wicked-estate-mcp` server | ❌ refuses to start; with `--db` it warns and serves the local store | A team profile that resolves to `postgres://` stops the server at startup. An explicit `--db` (the bundled plugin always passes one) outranks the profile: the server serves that local store and warns on stderr, in the `initialize` instructions and in the `tools/list` `_meta`. The MCP graph path is the SqlitePool, and the memory / knowledge / embedding stores open SQLite directly. **Follow-up: AsyncGraphStore-for-Postgres + PG homes for memory/knowledge.** |
 | wicked-vault | ❌ fails loud (CLI, pre-I/O) | Only store driver is `store_mode: 'in-repo'` (git-native — itself team-shareable through git). **Follow-up: a server-backed driver behind the `store_mode` seam.** |
 | wicked-ledger | ❌ fails loud (`createDomainStore`) | JSON + better-sqlite3, no shared-store driver. **Follow-up: a Postgres driver behind `createDomainStore()`.** |
-| wicked-bus | stays local in this leg | Cross-host delivery is the PostgresBus track — bench verdict: GO / adapt as LISTEN/NOTIFY hybrid (wicked-bus#58). |
+| wicked-bus | stays local | The product is single-host. A PostgresBus cross-host transport is a future idea, closed until a multi-host team runtime is planned (wicked-bus#68; the go/no-go spike was wicked-bus#58). |
 
 ## Verifying team mode
 

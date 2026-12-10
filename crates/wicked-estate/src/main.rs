@@ -81,6 +81,22 @@ fn to_any(e: wicked_estate_core::Error) -> anyhow::Error {
     anyhow::anyhow!(e.to_string())
 }
 
+/// The local default graph, relative to the working directory.
+const DEFAULT_GRAPH: &str = ".wicked-estate/graph.db";
+
+/// The store this run opens, from its explicit `--db` (if any) and the `WICKED_RUNTIME` profile:
+/// the one precedence rule the MCP server applies too (docs/team-runtime.md, wicked-estate#725).
+/// An explicit store that outranks `WICKED_RUNTIME=team` is honored and its warning goes to
+/// stderr, never silently.
+fn resolve_cli_store(explicit: Option<&str>) -> Result<String> {
+    let resolved =
+        wicked_estate_store::resolve_store_spec(explicit, DEFAULT_GRAPH).map_err(to_any)?;
+    if let Some(warning) = &resolved.warning {
+        eprintln!("[wicked-estate] WARNING: {warning}");
+    }
+    Ok(resolved.spec)
+}
+
 /// `--codegraph <bundle-dir>` on `index`/`watch`: the codegraph import config, its state kept
 /// next to the graph file (`<db>.codegraph/<repo label or _>`). `None` without the flag.
 fn codegraph_config(
@@ -912,12 +928,14 @@ fn main() -> Result<()> {
         }
     }
 
-    // The DEFAULT spec resolves through the WICKED_RUNTIME profile seam
-    // (docs/team-runtime.md): team → WICKED_STORE_URL (shared Postgres, needs a
-    // `--features postgres` build) > WICKED_ESTATE_DB > the local graph.db. An explicit
-    // `--db` flag below still overrides whatever resolves here.
-    let mut db =
-        wicked_estate_store::resolve_store_spec(None, ".wicked-estate/graph.db").map_err(to_any)?;
+    // The store resolves through the WICKED_RUNTIME profile seam (docs/team-runtime.md) once
+    // this command's explicit `--db` is known (`resolve_cli_store`): --db > team →
+    // WICKED_STORE_URL (shared Postgres, needs a `--features postgres` build) >
+    // WICKED_ESTATE_DB > the local graph.db. The flag parser's store rules see the store the
+    // profile alone would name; a broken profile is reported by `resolve_cli_store`.
+    let profile_db = wicked_estate_store::resolve_store_spec(None, DEFAULT_GRAPH)
+        .map(|r| r.spec)
+        .unwrap_or_else(|_| DEFAULT_GRAPH.to_string());
     let otel_sink = wicked_estate_observe::init_sink_from_env();
     let otel_resource = wicked_estate_core::observability::Resource::service(
         "wicked_estate",
@@ -930,7 +948,7 @@ fn main() -> Result<()> {
     // RetrievalTool-backed commands parse their own argv, strictly, so they bypass the shared
     // parser below — which would swallow flags other commands own (see `tool_bridge`).
     if let Some(bridged) = tool_bridge::lookup(cmd) {
-        return tool_bridge::run(bridged, rest, db, &|name, attrs, start, end| {
+        return tool_bridge::run(bridged, rest, &|name, attrs, start, end| {
             emit_cli_span(
                 &otel_sink,
                 &otel_resource,
@@ -946,19 +964,24 @@ fn main() -> Result<()> {
     // `cli_flags::COMMANDS` row before any I/O, and the arm reads the coerced result (#197,
     // #206, W8.6). There is no second, permissive parse: a default applies only when its flag
     // is absent. A help request, or a command no row names, goes to the usage arm.
-    // `db` is the resolved default here, so a store rule sees the store this run would open.
-    let (cmd, args) = match cli_flags::parse(cmd, rest, &db).map_err(anyhow::Error::msg)? {
+    // A store rule sees the store this run would open: the explicit --db, else `profile_db`.
+    let parsed = cli_flags::parse(cmd, rest, &profile_db).map_err(anyhow::Error::msg)?;
+    // `supports` reads `--db` itself, strictly, and resolves its store in its own arm.
+    let self_parsing = matches!(parsed, cli_flags::Parsed::SelfParsing);
+    let (cmd, args) = match parsed {
         cli_flags::Parsed::Unlisted | cli_flags::Parsed::Help => ("help", cli_flags::Args::none()),
-        // `supports` reads `--db` itself, strictly.
         cli_flags::Parsed::SelfParsing => (cmd, cli_flags::Args::none()),
-        cli_flags::Parsed::Args(a) => {
-            if a.owns("db") {
-                if let Some(spec) = a.all(&["db"]).last() {
-                    db = spec.to_string();
-                }
-            }
-            (cmd, a)
-        }
+        cli_flags::Parsed::Args(a) => (cmd, a),
+    };
+    let explicit_db = if args.owns("db") {
+        args.all(&["db"]).last().map(|spec| spec.to_string())
+    } else {
+        None
+    };
+    let mut db = if self_parsing {
+        profile_db
+    } else {
+        resolve_cli_store(explicit_db.as_deref())?
     };
 
     match cmd {
@@ -1777,9 +1800,7 @@ fn main() -> Result<()> {
         // Every subcommand refuses a missing/empty graph instead of creating one.
         "supports" => {
             let args = parse_supports_args(rest)?;
-            if let Some(spec) = &args.db {
-                db = spec.clone();
-            }
+            db = resolve_cli_store(args.db.as_deref())?;
             require_existing_graph(&db, "supports")?;
             // `retract` writes; `owners` / `edge` only read.
             let _writer = if matches!(args.mode, SupportsMode::Retract { .. }) {

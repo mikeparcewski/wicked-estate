@@ -70,7 +70,10 @@ fn served(home: &Path, args: &[&str], env: &[(&str, &str)]) -> Served {
         writeln!(stdin, "{req}").unwrap();
         stdin.flush().unwrap();
         let mut line = String::new();
-        assert!(reader.read_line(&mut line).unwrap() > 0, "server closed stdout");
+        assert!(
+            reader.read_line(&mut line).unwrap() > 0,
+            "server closed stdout"
+        );
         serde_json::from_str(line.trim()).unwrap()
     };
     let initialize = request(
@@ -144,9 +147,15 @@ fn team_with_a_store_url_refuses_to_start_and_keeps_the_credential_out() {
         &[],
         &[("WICKED_RUNTIME", "team"), ("WICKED_STORE_URL", TEAM_URL)],
     );
-    assert_ne!(code, 0, "started on a Postgres spec it cannot serve: {stderr}");
+    assert_ne!(
+        code, 0,
+        "started on a Postgres spec it cannot serve: {stderr}"
+    );
     assert!(stderr.contains("cannot serve a Postgres store"), "{stderr}");
-    assert!(!stderr.contains(SECRET), "the store URL credential reached stderr");
+    assert!(
+        !stderr.contains(SECRET),
+        "the store URL credential reached stderr"
+    );
     // The profile outranks an ambient WICKED_ESTATE_DB, so the env form reaches the refusal too.
     let ambient = home.path().join("ambient.db");
     seed(&ambient);
@@ -159,7 +168,10 @@ fn team_with_a_store_url_refuses_to_start_and_keeps_the_credential_out() {
             ("WICKED_ESTATE_DB", ambient.to_str().unwrap()),
         ],
     );
-    assert_ne!(code, 0, "served the ambient local graph under team: {stderr}");
+    assert_ne!(
+        code, 0,
+        "served the ambient local graph under team: {stderr}"
+    );
     assert!(stderr.contains("cannot serve a Postgres store"), "{stderr}");
 }
 
@@ -181,7 +193,7 @@ fn assert_warns_local(s: &Served, graph: &Path) {
         s.initialize
     );
     let meta = &s.tools_list["result"]["_meta"]["wicked-estate/store"];
-    assert_eq!(meta["team_profile_overridden"], json!(true), "{}", s.tools_list);
+    assert_eq!(meta["profile_overridden"], json!(true), "{}", s.tools_list);
     assert!(
         meta["warning"]
             .as_str()
@@ -190,12 +202,11 @@ fn assert_warns_local(s: &Served, graph: &Path) {
         "{}",
         s.tools_list
     );
-    for text in [
-        s.stderr.as_str(),
-        instructions,
-        &s.tools_list.to_string(),
-    ] {
-        assert!(!text.contains(SECRET), "the store URL credential leaked: {text}");
+    for text in [s.stderr.as_str(), instructions, &s.tools_list.to_string()] {
+        assert!(
+            !text.contains(SECRET),
+            "the store URL credential leaked: {text}"
+        );
         assert!(!text.contains("pg.invalid"), "the store URL leaked: {text}");
     }
 }
@@ -230,7 +241,7 @@ fn team_without_a_store_url_and_an_explicit_db_serves_the_local_store_and_warns(
     assert_eq!(s.search["resolved"], json!(true), "{}", s.search);
     assert!(s.stderr.contains("no team store to serve"), "{}", s.stderr);
     let meta = &s.tools_list["result"]["_meta"]["wicked-estate/store"];
-    assert_eq!(meta["team_profile_overridden"], json!(true), "{}", s.tools_list);
+    assert_eq!(meta["profile_overridden"], json!(true), "{}", s.tools_list);
 }
 
 #[test]

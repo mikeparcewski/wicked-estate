@@ -34,9 +34,11 @@ static ALLOC: BudgetAlloc = BudgetAlloc::new();
 
 const DEFAULT_DB: &str = ".wicked-estate/graph.db";
 
-fn resolve_db_path() -> Result<String> {
+/// The graph spec, plus the warning to report when an explicit `--db` outranks
+/// `WICKED_RUNTIME=team` (wicked-estate#725).
+fn resolve_db_path() -> Result<(String, Option<String>)> {
     // Priority: --db <path> > WICKED_RUNTIME=team profile (WICKED_STORE_URL)
-    // > WICKED_ESTATE_DB env > default — the shared resolution seam
+    // > WICKED_ESTATE_DB env > default — the shared resolution seam the CLI uses too
     // (wicked_estate_store::resolve_store_spec, see docs/team-runtime.md).
     let mut explicit: Option<String> = None;
     let mut args = std::env::args().skip(1);
@@ -47,8 +49,9 @@ fn resolve_db_path() -> Result<String> {
             }
         }
     }
-    let spec = wicked_estate_store::resolve_store_spec(explicit.as_deref(), DEFAULT_DB)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let wicked_estate_store::ResolvedStore { spec, warning } =
+        wicked_estate_store::resolve_store_spec(explicit.as_deref(), DEFAULT_DB)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
     // HONEST GAP (team profile): the MCP server cannot serve a Postgres graph store yet —
     // its async read path is the SqlitePool (open_async_store) and the memory / knowledge /
     // embedding stores open SqliteStore directly. Failing loudly here beats a confusing
@@ -64,7 +67,10 @@ fn resolve_db_path() -> Result<String> {
              WICKED_RUNTIME=local) to serve the local store."
         );
     }
-    Ok(spec)
+    if let Some(w) = &warning {
+        eprintln!("[wicked-estate] WARNING: {w}");
+    }
+    Ok((spec, warning))
 }
 
 /// Detect the `--readonly` CLI flag (DES-GROUNDING-001 §3.0 safety keystone).
@@ -317,7 +323,8 @@ fn main() -> Result<()> {
 async fn serve() -> Result<()> {
     // DES-GROUNDING-001 §3.0: read-only mode — advertise + dispatch only read/query tools.
     let read_only = resolve_read_only();
-    let db_path = read_only_store(resolve_db_path()?, read_only, "graph");
+    let (db_path, store_profile_warning) = resolve_db_path()?;
+    let db_path = read_only_store(db_path, read_only, "graph");
     // wicked-crew#1497: a refused graph is never opened; the server serves an empty stand-in that
     // every graph tool refuses to answer from (`ServerStatus::graph_unavailable`).
     // The collision guard checks the configured graph, refused or not (codex r2 #6).
@@ -413,6 +420,9 @@ async fn serve() -> Result<()> {
     };
     // What the dispatch reports about this server's own health (estate#375).
     let mut status = ServerStatus::default();
+    if let Some(warning) = store_profile_warning {
+        status = status.with_store_profile_warning(warning);
+    }
     if let Some(reason) = &graph_refused {
         status = status.with_graph_unavailable(reason.clone());
     }
