@@ -270,6 +270,8 @@ mod postgres {
         once("replace_edge_supports", &mut seen);
         w.bump_version().unwrap();
         once("bump_version", &mut seen);
+        w.set_embedding(&sym(&t), &[1.0, 0.0]).unwrap();
+        once("set_embedding", &mut seen);
         w.meta_set("dv_probe", "1").unwrap();
         once("meta_set", &mut seen);
         w.prune_dangling_edges().unwrap();

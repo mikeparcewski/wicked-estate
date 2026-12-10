@@ -1832,6 +1832,9 @@ impl PostgresStore {
         if vec.is_empty() {
             return Err(Error::Invalid("embedding vector must be non-empty".into()));
         }
+        if !self.batch_open() {
+            return self.in_implicit_batch(|s| s.set_embedding(symbol, vec));
+        }
         let blob: Vec<u8> = vec.iter().flat_map(|f| f.to_le_bytes()).collect();
         let mut h = self.conn()?;
         rt_block(
