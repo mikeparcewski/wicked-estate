@@ -362,6 +362,7 @@ jobs:
       - name: cargo test wicked-estate-memory --features postgres --test postgres_engine (live Postgres)
         env:
           TEST_POSTGRES_URL: postgres://wicked:wicked@localhost:5432/estate_memory_engine
+          REQUIRE_POSTGRES_TESTS: "1"
         run: |
           docker exec ${{ job.services.postgres.id }} createdb -U wicked estate_memory_engine
           cargo test -p wicked-estate-memory --features postgres --test postgres_engine -- --show-output
@@ -401,6 +402,7 @@ jobs:
       - name: cargo test wicked-estate-mcp --features postgres --test postgres_memory_mcp (live Postgres)
         env:
           TEST_POSTGRES_URL: postgres://wicked:wicked@localhost:5432/estate_mcp
+          REQUIRE_POSTGRES_TESTS: "1"
         run: cargo test -p wicked-estate-mcp --features postgres --test postgres_memory_mcp -- --show-output
       - name: cargo test wicked-estate-mcp --features postgres (live Postgres)
         env:

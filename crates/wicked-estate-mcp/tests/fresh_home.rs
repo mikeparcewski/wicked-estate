@@ -294,3 +294,44 @@ fn fresh_home_readonly_creates_no_store_dir() {
         "a read-only server created ~/.wicked"
     );
 }
+
+/// B3: a memory store that alone cannot open (its directory path is a regular file) refuses only
+/// the memory and proposal tools, with its reason; the knowledge tools stay served.
+#[test]
+fn a_memory_store_that_alone_cannot_open_keeps_knowledge_served() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("blocked"), b"not a directory").unwrap();
+    let stores = home.path().join("stores");
+    let env = [
+        (
+            "WICKED_MEMORY_DB",
+            home.path().join("blocked/memory.db").display().to_string(),
+        ),
+        (
+            "WICKED_KNOWLEDGE_DB",
+            stores.join("knowledge.db").display().to_string(),
+        ),
+        (
+            "WICKED_XEDGE_DB",
+            stores.join("xedge.db").display().to_string(),
+        ),
+    ];
+    let mut mcp = McpChild::spawn(home.path(), cwd.path(), &env);
+    let init = mcp.request(1, "initialize", json!({"protocolVersion": "2024-11-05"}));
+    let notice = init["result"]["instructions"].as_str().unwrap_or_default();
+    assert!(notice.contains("memory store"), "{init}");
+    for (id, tool) in [(2, "memory.capture"), (3, "proposal.list")] {
+        let reply = mcp.call(id, tool, json!({"content": "x"}));
+        let msg = reply["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            msg.contains("memory store") && msg.contains("blocked"),
+            "{tool} refusal must carry the cause: {reply}"
+        );
+    }
+    let wrote = mcp.call(4, "knowledge.write", json!({"content": "zqkeep the rota"}));
+    assert!(
+        wrote.get("error").is_none() && wrote["result"]["isError"] != json!(true),
+        "knowledge is served beside a refused memory store: {wrote}"
+    );
+}

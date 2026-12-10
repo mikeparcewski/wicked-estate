@@ -543,11 +543,7 @@ async fn serve() -> Result<()> {
     let domains_result: anyhow::Result<(MemoryEngine, KnowledgeEngine)> = (|| {
         // e2e MAJOR-1: a fresh home has no store directory yet. Write mode creates it first.
         if !read_only {
-            for (store, path) in [
-                ("xedge", &xedge_path),
-                ("memory", &memory_path),
-                ("knowledge", &knowledge_path),
-            ] {
+            for (store, path) in [("xedge", &xedge_path), ("knowledge", &knowledge_path)] {
                 ensure_store_dir(path).map_err(|e| {
                     anyhow::anyhow!(
                         "{store} store directory could not be created ({}): {}",
@@ -568,7 +564,15 @@ async fn serve() -> Result<()> {
         // that is down, refused or stale) refuses the memory and proposal tools with its reason
         // (`ServerStatus::memory_unavailable`) and leaves knowledge served; its handle is an
         // in-memory stand-in that the dispatch never lets a tool reach.
-        let mem_engine = match open_memory(&memory_path, read_only) {
+        let opened = (|| {
+            if !read_only {
+                ensure_store_dir(&memory_path).map_err(|e| {
+                    anyhow::anyhow!("memory store directory could not be created: {e}")
+                })?;
+            }
+            open_memory(&memory_path, read_only)
+        })();
+        let mem_engine = match opened {
             Ok(engine) => engine,
             Err(e) => {
                 let reason = format!(
@@ -582,7 +586,16 @@ async fn serve() -> Result<()> {
                 MemoryEngine::in_memory()?
             }
         }
-        .with_xedge_store(std::sync::Arc::clone(&xedge));
+        .with_xedge_store(std::sync::Arc::clone(&xedge))
+        // C9: with memory on a shared store, a knowledge approval goes only to a shared knowledge
+        // store, never to this host's alone.
+        .with_knowledge_store(
+            matches!(
+                wicked_estate_store::StoreBackend::parse(&knowledge_path),
+                wicked_estate_store::StoreBackend::Postgres { .. }
+            ),
+            wicked_estate_store::display_spec(&knowledge_path),
+        );
         let know_engine = KnowledgeEngine::open(&knowledge_path)
             .map_err(|e| {
                 anyhow::anyhow!(
@@ -1000,5 +1013,15 @@ mod tests {
         assert!(!is_scheme_spec("C:\\Users\\x\\memory.db"));
         assert!(is_scheme_spec("sqlite:x.db"));
         assert!(is_scheme_spec("postgres://h/db"));
+    }
+
+    /// B3: a build without the `postgres` feature refuses a `postgres://` memory spec, naming the
+    /// feature, before any open (a SQLite open of the URL would report a missing file instead).
+    #[cfg(not(feature = "postgres"))]
+    #[test]
+    fn a_postgres_memory_spec_needs_the_postgres_feature() {
+        let spec = "postgres://u:pw@127.0.0.1:1/db?schema=estate_memory";
+        let err = open_memory(spec, false).err().expect("refused").to_string();
+        assert!(err.contains("`postgres` feature"), "{err}");
     }
 }

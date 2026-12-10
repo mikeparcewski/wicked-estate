@@ -19,11 +19,17 @@ use wicked_estate_memory::MemoryEngine;
 use wicked_estate_memory_core::{MemKind, Memory, Scope, Tier};
 use wicked_estate_store::{PgSchema, PostgresStore};
 
-/// The team database URL, or `None` (skip) without a database.
+/// The team database URL, or `None` (skip) without a database. A CI step that sets
+/// `REQUIRE_POSTGRES_TESTS` fails instead of skipping, so a renamed variable cannot turn it green.
 fn team_url(test: &str) -> Option<String> {
     let url = std::env::var("TEST_POSTGRES_URL")
         .ok()
         .filter(|u| !u.is_empty());
+    if url.is_none() && std::env::var_os("REQUIRE_POSTGRES_TESTS").is_some() {
+        panic!(
+            "postgres_memory_mcp::{test}: REQUIRE_POSTGRES_TESTS is set but TEST_POSTGRES_URL is not"
+        );
+    }
     match &url {
         Some(_) => eprintln!("postgres_memory_mcp::{test}: running on a live Postgres"),
         None => eprintln!("postgres_memory_mcp::{test}: TEST_POSTGRES_URL not set — skipping"),
@@ -66,10 +72,21 @@ impl Session {
     }
 }
 
+/// Kills and reaps the server when a session ends early (an assertion panic included).
+struct Reap(std::process::Child);
+
+impl Drop for Reap {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// Run the server in `home` (graph, knowledge and xedge local there; memory at `memory_spec`)
-/// and send `requests` (method, params) in order.
+/// and send `requests` (method, params) in order. Each answer must come within 60 s; stderr is
+/// drained as it is written, and the server is killed and reaped however the session ends.
 fn session(home: &Path, memory_spec: &str, args: &[&str], requests: &[(&str, Value)]) -> Session {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_wicked-estate-mcp"))
+    let child = Command::new(env!("CARGO_BIN_EXE_wicked-estate-mcp"))
         .args(["--db", home.join("graph.db").to_str().unwrap()])
         .args(args)
         .current_dir(home)
@@ -86,29 +103,41 @@ fn session(home: &Path, memory_spec: &str, args: &[&str], requests: &[(&str, Val
         .env_remove("WICKED_RUNTIME")
         .spawn()
         .expect("spawn wicked-estate-mcp");
-    let mut stdin = child.stdin.take().unwrap();
-    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut server = Reap(child);
+    let mut stdin = server.0.stdin.take().unwrap();
+    let stdout = server.0.stdout.take().unwrap();
+    let mut stderr_pipe = server.0.stderr.take().unwrap();
+    let stderr = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stderr_pipe.read_to_string(&mut text);
+        text
+    });
+    let (sender, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
     let mut responses = Vec::new();
     for (i, (method, params)) in requests.iter().enumerate() {
         let req = json!({ "jsonrpc": "2.0", "id": i + 1, "method": method, "params": params });
         writeln!(stdin, "{req}").unwrap();
         stdin.flush().unwrap();
-        let mut line = String::new();
-        assert!(
-            reader.read_line(&mut line).unwrap() > 0,
-            "server closed stdout"
-        );
+        let line = lines
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .unwrap_or_else(|e| panic!("no answer to {method} within 60 s: {e}"));
         responses.push(serde_json::from_str(line.trim()).unwrap());
     }
     drop(stdin);
-    let mut stderr = String::new();
-    child
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_string(&mut stderr)
-        .unwrap();
-    child.wait().ok();
+    let status = server.0.wait().expect("wait for the server");
+    let stderr = stderr.join().unwrap_or_default();
+    assert!(
+        status.success(),
+        "the server exited with {status}: {stderr}"
+    );
     Session { responses, stderr }
 }
 
@@ -119,13 +148,17 @@ fn call(name: &str, arguments: Value) -> (&'static str, Value) {
     )
 }
 
-/// No memory store file and no `.memext` sidecar anywhere in `home`.
+/// `home` holds only the local graph, knowledge and xedge stores (and their journals): no
+/// memory store, no sidecar, nothing a `postgres://` spec could have been opened as.
 fn assert_no_local_memory(home: &Path) {
     for entry in std::fs::read_dir(home).unwrap() {
         let name = entry.unwrap().file_name().to_string_lossy().into_owned();
         assert!(
-            !name.starts_with("memory") && !name.ends_with(".memext"),
-            "a Postgres memory server left a local memory file: {name}"
+            ["graph.db", "knowledge.db", "xedge.db"]
+                .iter()
+                .any(|store| name.starts_with(store))
+                && !name.ends_with(".memext"),
+            "a Postgres memory server left a local file: {name}"
         );
     }
 }
@@ -181,7 +214,7 @@ fn a_memory_store_that_does_not_open_refuses_memory_and_keeps_knowledge() {
     };
     // ggignore: a made-up password that the test server rejects.
     let secret = "n0t-the-pw-zq";
-    let Some((scheme_user, rest)) = url.split_once('@') else {
+    let Some((scheme_user, rest)) = url.rsplit_once('@') else {
         panic!("TEST_POSTGRES_URL has no user part");
     };
     let user = scheme_user
@@ -357,5 +390,61 @@ fn a_read_only_server_reads_postgres_memory_and_writes_nothing() {
             .unwrap()
             .to_string()
             .contains("holds no complete estate store")
+    );
+}
+
+/// C9: memory on the team Postgres store, knowledge in a local file. Approving a knowledge
+/// proposal is refused with both stores and the fix named, the proposal stays pending, and the
+/// local knowledge store gets nothing (it would hold knowledge no other host has).
+#[test]
+fn a_knowledge_approval_is_refused_when_memory_is_shared_and_knowledge_is_local() {
+    let Some(url) = team_url("mixed") else {
+        return;
+    };
+    let home = tempfile::tempdir().unwrap();
+    let mem = spec(&url, &fresh_schema("mixed"));
+    let submitted = session(
+        home.path(),
+        &mem,
+        &[],
+        &[call(
+            "proposal.submit",
+            json!({ "kind_type": "knowledge",
+                    "payload": { "content": "zqrefunds over 500 need a manager",
+                                 "source": "docs/refunds.md" } }),
+        )],
+    );
+    let pid = submitted.tool(0).expect("submit")["id"]
+        .as_str()
+        .expect("proposal id")
+        .to_string();
+    let s = session(
+        home.path(),
+        &mem,
+        &[],
+        &[
+            call("proposal.approve", json!({ "id": pid })),
+            call(
+                "proposal.list",
+                json!({ "kind_type": "knowledge", "state": "pending" }),
+            ),
+            call("knowledge.recall", json!({ "query": "zqrefunds" })),
+        ],
+    );
+    let why = s
+        .tool(0)
+        .expect_err("a knowledge approval on mixed stores must be refused");
+    assert!(
+        why.contains("shared Postgres")
+            && why.contains("knowledge.db")
+            && why.contains("WICKED_KNOWLEDGE_DB"),
+        "names both stores and the fix: {why}"
+    );
+    let still = s.tool(1).expect("list").to_string();
+    assert!(still.contains(&pid), "the proposal stays pending: {still}");
+    let local = s.tool(2).expect("knowledge.recall").to_string();
+    assert!(
+        !local.contains("zqrefunds"),
+        "the local knowledge store got the approval: {local}"
     );
 }

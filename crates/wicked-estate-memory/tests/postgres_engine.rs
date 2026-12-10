@@ -17,10 +17,16 @@ use wicked_estate_store::{DomainStore, PgSchema, PostgresStore};
 
 /// The team database URL and a fresh schema for one test, or `None` (skip) without a database.
 fn team(test: &str) -> Option<(String, PgSchema)> {
-    let Some(url) = std::env::var("TEST_POSTGRES_URL")
+    let url = std::env::var("TEST_POSTGRES_URL")
         .ok()
-        .filter(|u| !u.is_empty())
-    else {
+        .filter(|u| !u.is_empty());
+    // A CI step that sets REQUIRE_POSTGRES_TESTS fails instead of skipping.
+    if url.is_none() && std::env::var_os("REQUIRE_POSTGRES_TESTS").is_some() {
+        panic!(
+            "postgres_engine::{test}: REQUIRE_POSTGRES_TESTS is set but TEST_POSTGRES_URL is not"
+        );
+    }
+    let Some(url) = url else {
         eprintln!("postgres_engine::{test}: TEST_POSTGRES_URL not set — skipping");
         return None;
     };
@@ -249,4 +255,75 @@ fn an_engine_on_a_read_only_open_reads_and_never_writes() {
     assert!(refused.is_err(), "a read-only engine wrote to the store");
     assert_eq!(writer.all_memories().unwrap().len(), 1);
     assert!(!dir.path().join("ro.db.memext").exists());
+}
+
+/// Submit a `knowledge` proposal on `eng`; its id.
+fn knowledge_proposal(eng: &mut MemoryEngine) -> String {
+    eng.submit_proposal(
+        "knowledge",
+        serde_json::json!({ "content": "refunds over 500 need a manager", "source": "docs/refunds.md" }),
+        Facets::default(),
+        std::collections::BTreeMap::new(),
+        1,
+    )
+    .unwrap()
+}
+
+fn pending(eng: &MemoryEngine, id: &str) -> bool {
+    eng.list_proposals(
+        Some("knowledge"),
+        Some(wicked_estate_memory_core::ProposalState::Pending),
+    )
+    .unwrap()
+    .iter()
+    .any(|p| p.id == id)
+}
+
+/// C9: with memory on a shared Postgres store, a knowledge approval whose knowledge store is not
+/// declared shared is refused before the knowledge writer runs, and the proposal stays pending.
+/// Applied, it would exist on the approving host alone while every host sees it approved.
+#[test]
+fn a_knowledge_approval_on_shared_memory_is_refused_without_shared_knowledge() {
+    let Some((url, schema)) = team("c9") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut eng = host(&url, &schema, &dir.path().join("c9.db"));
+    let pid = knowledge_proposal(&mut eng);
+    let mut wrote = false;
+    let refused = eng.approve_proposal_with_knowledge(&pid, 2, &mut |_, _| {
+        wrote = true;
+        Ok("knowledge:local-node".to_string())
+    });
+    assert!(
+        !wrote,
+        "the knowledge writer ran: the approval was applied on this host only"
+    );
+    let why = refused.expect_err("refused").to_string();
+    assert!(
+        why.contains("shared Postgres") && why.contains("WICKED_KNOWLEDGE_DB"),
+        "names both stores and the fix: {why}"
+    );
+    assert!(pending(&eng, &pid), "the proposal stays pending");
+}
+
+/// C9: once the host declares a shared knowledge store, the same approval is applied.
+#[test]
+fn a_knowledge_approval_on_shared_memory_applies_to_a_shared_knowledge_store() {
+    let Some((url, schema)) = team("c9ok") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut eng =
+        host(&url, &schema, &dir.path().join("c9ok.db")).with_knowledge_store(true, "postgres://…");
+    let pid = knowledge_proposal(&mut eng);
+    let mut wrote = false;
+    let outcome = eng
+        .approve_proposal_with_knowledge(&pid, 2, &mut |_, _| {
+            wrote = true;
+            Ok("knowledge:team-node".to_string())
+        })
+        .expect("approved into the shared knowledge store");
+    assert!(wrote && matches!(outcome, ApproveOutcome::Promoted { .. }));
+    assert!(!pending(&eng, &pid));
 }

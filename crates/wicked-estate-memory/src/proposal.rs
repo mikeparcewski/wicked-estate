@@ -156,6 +156,7 @@ impl MemoryEngine {
             self.capture(&mem)?; // active store write → immediately recallable
             ApproveOutcome::Promoted { active_id }
         } else if proposal.kind_type == "knowledge" {
+            self.refuse_one_host_knowledge(id)?;
             ApproveOutcome::Promoted {
                 active_id: write_knowledge(&proposal, now)?,
             }
@@ -175,6 +176,25 @@ impl MemoryEngine {
         proposal.state = ProposalState::Approved;
         self.store.upsert_nodes(&[proposal.to_node()])?;
         Ok(outcome)
+    }
+
+    /// C9: refuse a knowledge approval that would land on one host only. A memory store many
+    /// hosts share (team Postgres) shows the proposal approved to every host, so its knowledge
+    /// must go to a knowledge store every host shares too.
+    fn refuse_one_host_knowledge(&self, id: &str) -> anyhow::Result<()> {
+        if !self.store.capabilities().shared_writers || self.shared_knowledge {
+            return Ok(());
+        }
+        let knowledge = match &self.knowledge_store_shown {
+            Some(shown) => format!("knowledge is on '{shown}', a store of this host only"),
+            None => "knowledge is not declared on a shared store".to_string(),
+        };
+        anyhow::bail!(
+            "knowledge proposal {id} not approved: memory is on a shared Postgres store and \
+             {knowledge}, so the approved knowledge would exist on this host alone. Point \
+             WICKED_KNOWLEDGE_DB at the team Postgres URL (postgres://…?schema=<a knowledge \
+             schema>) and approve again; the proposal stays pending"
+        )
     }
 
     /// Reject a `Pending` proposal — marks it `Rejected`; it is never promoted to an active store.

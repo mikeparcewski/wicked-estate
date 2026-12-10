@@ -907,7 +907,7 @@ fn memory_unavailable_notice(reason: &str) -> String {
     format!(
         "wicked-estate: the memory and proposal tools are REFUSED on this server because the \
          memory store did not open ({reason}). Every memory.* / proposal.* call answers with this \
-         reason, never an empty result; the knowledge and code-graph tools are served."
+         reason, never an empty result; the knowledge tools are served."
     )
 }
 
@@ -1117,6 +1117,18 @@ pub fn handle_request_unified_status(
 
         "tools/call" => {
             let tool = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            // B3: a memory store that did not open refuses its tools with the reason; the server's
+            // memory handle is then a stand-in nothing may answer from. Before the read-only
+            // gate, so a refused write names the store failure too.
+            if let Some(reason) = &status.memory_unavailable {
+                if tool.starts_with("memory.") || tool.starts_with("proposal.") {
+                    return err_response(
+                        &id,
+                        -32603,
+                        &format!("tool '{tool}' refused: the memory store did not open: {reason}"),
+                    );
+                }
+            }
             // DES-GROUNDING-001 §3.0: in read-only mode refuse every write/destructive tool. They
             // are already omitted from tools/list (primary defense); this backstop guarantees a
             // direct call cannot slip through and mutate the operator's memory/knowledge stores. We
@@ -1178,17 +1190,6 @@ pub fn handle_request_unified_status(
                         | "knowledge.neighbors"
                 ) {
                     return err_response(&id, -32603, &format!("tool '{tool}' refused: {reason}"));
-                }
-            }
-            // B3: a memory store that did not open refuses its tools with the reason; the server's
-            // memory handle is then a stand-in nothing may answer from.
-            if let Some(reason) = &status.memory_unavailable {
-                if tool.starts_with("memory.") || tool.starts_with("proposal.") {
-                    return err_response(
-                        &id,
-                        -32603,
-                        &format!("tool '{tool}' refused: the memory store did not open: {reason}"),
-                    );
                 }
             }
             match tool {
@@ -1507,9 +1508,11 @@ fn handle_initialize_unified(id: &Value, status: &ServerStatus) -> Value {
             .graph_unavailable
             .as_deref()
             .map(graph_unavailable_notice),
+        // Only beside served knowledge: with every domain down, the domains notice says it all.
         status
             .memory_unavailable
             .as_deref()
+            .filter(|_| status.domains_unavailable.is_none())
             .map(memory_unavailable_notice),
         status
             .domains_unavailable
@@ -3941,11 +3944,19 @@ mod tests {
                 )
             };
             for tool in [
+                "memory.capture",
                 "memory.recall",
-                "memory.list",
+                "memory.reflect",
+                "memory.erase",
+                "memory.learn",
                 "memory.coverage",
-                "proposal.list",
+                "memory.list",
+                "memory.retire",
+                "memory.unretire",
                 "proposal.submit",
+                "proposal.list",
+                "proposal.approve",
+                "proposal.reject",
             ] {
                 let resp = req(
                     "tools/call",

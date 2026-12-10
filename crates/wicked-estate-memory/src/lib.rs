@@ -93,6 +93,11 @@ pub struct MemoryEngine {
     /// Default 0.0 (nothing forgotten); set higher to actively forget low-salience memory.
     recall_floor: f64,
     pub(crate) xedge: Option<std::sync::Arc<XedgeStore>>,
+    /// The knowledge store this host's approvals write to, when it is shared by every host of a
+    /// shared memory store (C9): `false` until declared ([`Self::with_knowledge_store`]).
+    pub(crate) shared_knowledge: bool,
+    /// How the knowledge store is named in a C9 refusal.
+    pub(crate) knowledge_store_shown: Option<String>,
 }
 
 /// Current memory-store schema version (NFR-8 — forward migration tracked via the `meta` table).
@@ -265,7 +270,21 @@ impl MemoryEngine {
             alpha: 0.5,
             recall_floor: 0.0,
             xedge: None,
+            shared_knowledge: false,
+            knowledge_store_shown: None,
         }
+    }
+
+    /// Declare the knowledge store this host's approvals write to (C9): `shared` when every host
+    /// of this memory store writes the same knowledge store (a team Postgres store), and `shown`,
+    /// how a refusal names it (a display spec, never a credential). On a memory store many hosts
+    /// share, a `knowledge` proposal is approved only into a shared knowledge store: otherwise the
+    /// approved knowledge would exist on the approving host alone while every host sees the
+    /// proposal approved. Undeclared counts as not shared. Builder.
+    pub fn with_knowledge_store(mut self, shared: bool, shown: impl Into<String>) -> Self {
+        self.shared_knowledge = shared;
+        self.knowledge_store_shown = Some(shown.into());
+        self
     }
 
     /// Wire up the shared XedgeStore for cross-engine about-edge writes.
