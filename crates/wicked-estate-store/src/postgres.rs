@@ -2910,7 +2910,9 @@ impl GraphWrite for PostgresStore {
         validation: Option<&wicked_estate_core::ValidationClaim>,
     ) -> Result<()> {
         if !self.batch_open() {
-            return self.in_implicit_batch(|s| s.set_node_semantics(symbol, description, requirement, validation));
+            return self.in_implicit_batch(|s| {
+                s.set_node_semantics(symbol, description, requirement, validation)
+            });
         }
         let description = wicked_estate_core::redact::scrub_opt(description);
         let requirement = wicked_estate_core::redact::scrub_opt(requirement);
