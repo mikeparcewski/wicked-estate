@@ -349,9 +349,11 @@ jobs:
 
   # ── The MCP server's tests with the postgres feature, against a live Postgres. The release
   #    binaries build the server with it (estate#703), so its suite must pass with sqlx in the
-  #    build. TEST_POSTGRES_URL names a database of its own; no MCP test reads it yet, and the
-  #    MCP-over-Postgres tests run here when they land. A job beside postgres-conformance, not a
-  #    step in it: the two build different crates and run in parallel. ───────────────────────
+  #    build. TEST_POSTGRES_URL names a database of its own. tests/postgres_mcp.rs drives the real
+  #    binary over a Postgres graph: a writable server answers from it (cache, export snapshot), and
+  #    a --readonly server writes nothing (rows, indexes, DDL version, schemas compared before and
+  #    after) and never creates a missing schema. A job beside postgres-conformance, not a step in
+  #    it: the two build different crates and run in parallel. ─────────────────────────────────
   postgres-mcp:
     name: postgres MCP tests (live Postgres)
     runs-on: ubuntu-latest

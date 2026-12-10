@@ -886,6 +886,64 @@ impl PostgresStore {
         pending
     }
 
+    /// Run `f` on ONE read snapshot (A4, wicked-garden#1652): a `REPEATABLE READ, READ ONLY`
+    /// transaction placed in the batch slot, so every statement `f`'s reads make rides it and sees
+    /// the store as of its first statement, whatever another connection commits meanwhile. Inside
+    /// an open batch `f` simply runs in it. The slot's lock is never held while `f` runs (each
+    /// method takes it per statement: acquire late, drop early), and the transaction leaves the
+    /// slot when `f` returns or unwinds, so the store never keeps reading an old snapshot.
+    pub fn read_snapshot<R>(&self, f: impl FnOnce(&Self) -> R) -> Result<R> {
+        let open = self
+            .batch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        if open {
+            return Ok(f(self));
+        }
+        let tx = rt_block(async {
+            let mut tx = self.pool.begin().await?;
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("SELECT set_config('search_path', $1, true)")
+                .bind(&self.search_path)
+                .execute(&mut *tx)
+                .await?;
+            Ok::<_, sqlx::Error>(tx)
+        })
+        .map_err(st)?;
+        /// Takes the snapshot out of the slot on every exit; an unwinding exit drops it, which
+        /// rolls it back and returns the connection inside the process runtime.
+        struct Slot<'a>(&'a std::sync::Mutex<Option<sqlx::Transaction<'static, sqlx::Postgres>>>);
+        impl Slot<'_> {
+            fn take(&self) -> Option<sqlx::Transaction<'static, sqlx::Postgres>> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+            }
+        }
+        impl Drop for Slot<'_> {
+            fn drop(&mut self) {
+                if let Some(tx) = self.take() {
+                    let _rt = global_rt().enter();
+                    drop(tx);
+                }
+            }
+        }
+        *self
+            .batch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx);
+        let slot = Slot(&self.batch);
+        let r = f(self);
+        if let Some(tx) = slot.take() {
+            rt_block(tx.commit()).map_err(st)?;
+        }
+        Ok(r)
+    }
+
     /// Resolve the connection every statement in the calling method executes on: the open
     /// batch transaction when one exists, else a pooled connection.
     ///
@@ -967,6 +1025,11 @@ impl PostgresStore {
 
     /// Return the cached value for `key` only if stored at the current graph version.
     pub fn cache_get(&self, key: &str) -> Result<Option<String>> {
+        // #405: a cached answer of a store pending redaction may carry secret text (as
+        // `SqliteStore::cache_get`). Takes and releases its own handles, like graph_version.
+        if self.redaction_pending() {
+            return Ok(None);
+        }
         // graph_version acquires (and releases) its own handle — must complete before ours.
         let ver = self.graph_version()?;
         let mut h = self.conn()?;

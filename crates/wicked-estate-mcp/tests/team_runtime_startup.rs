@@ -1,9 +1,12 @@
 //! wicked-estate#725: how the MCP server starts under `WICKED_RUNTIME=team`.
 //!
-//! The server cannot serve a Postgres store yet, so a team profile that resolves to one is refused
-//! at startup. An explicit `--db` outranks the profile (the bundled plugin always passes one): the
-//! server then serves that local store, and it must say so on stderr, in the `initialize`
-//! instructions and in the `tools/list` `_meta`, never silently. These drive the REAL binary.
+//! A team profile with no store URL is refused at startup. A team store URL is the graph spec, and
+//! a graph that does not open (here: a URL without `?schema=`, refused before any connection) is
+//! served as refused: every graph tool answers with the reason, never "nothing found" from an empty
+//! stand-in (wicked-estate#491), and the URL's credential reaches no surface. An explicit `--db`
+//! outranks the profile (the bundled plugin always passes one): the server then serves that local
+//! store, and it must say so on stderr, in the `initialize` instructions and in the `tools/list`
+//! `_meta`, never silently. These drive the REAL binary.
 
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -51,11 +54,13 @@ fn refused(home: &Path, args: &[&str], env: &[(&str, &str)]) -> (i32, String) {
 }
 
 /// A server that starts: the `initialize` and `tools/list` responses, the payload of one
-/// `SearchEntity` call, and everything it wrote to stderr.
+/// `SearchEntity` call (`Null` when the call was refused), the raw call response, and everything
+/// it wrote to stderr.
 struct Served {
     initialize: Value,
     tools_list: Value,
     search: Value,
+    call: Value,
     stderr: String,
 }
 
@@ -91,7 +96,9 @@ fn served(home: &Path, args: &[&str], env: &[(&str, &str)]) -> Served {
         "tools/call",
         json!({ "name": "SearchEntity", "arguments": { "name": "create_order" } }),
     );
-    let search = serde_json::from_str(call["result"]["content"][0]["text"].as_str().unwrap())
+    let search = call["result"]["content"][0]["text"]
+        .as_str()
+        .and_then(|text| serde_json::from_str(text).ok())
         .unwrap_or(Value::Null);
     drop(request);
     drop(stdin);
@@ -107,6 +114,7 @@ fn served(home: &Path, args: &[&str], env: &[(&str, &str)]) -> Served {
         initialize,
         tools_list,
         search,
+        call,
         stderr,
     }
 }
@@ -139,31 +147,54 @@ fn team_without_a_store_url_refuses_to_start() {
     );
 }
 
+/// A graph the server cannot open is refused on every surface, never served empty, and the spec's
+/// credential reaches none of them.
+fn assert_graph_refused(s: &Served, why: &str) {
+    assert_eq!(
+        s.tools_list["result"]["_meta"]["wicked-estate/graph"]["available"],
+        json!(false),
+        "{why}: {}",
+        s.tools_list
+    );
+    assert!(
+        s.initialize["result"]["instructions"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("REFUSED"),
+        "{why}: {}",
+        s.initialize
+    );
+    let refused = s.call.to_string();
+    assert!(
+        s.call["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("refused"),
+        "{why}: answered instead of refused: {refused}"
+    );
+    assert_eq!(s.search, Value::Null, "{why}: {}", s.search);
+    let text = all_text(s);
+    assert!(
+        !text.contains(SECRET) && !text.contains("pg.invalid"),
+        "{why}: the store URL leaked: {text}"
+    );
+}
+
 #[test]
-fn team_with_a_store_url_refuses_to_start_and_keeps_the_credential_out() {
+fn team_with_a_store_url_that_cannot_open_refuses_the_graph_and_keeps_the_credential_out() {
     let home = tempfile::tempdir().unwrap();
-    let (code, stderr) = refused(
+    // TEAM_URL names no `?schema=`: the open is refused before any connection is made.
+    let s = served(
         home.path(),
         &[],
         &[("WICKED_RUNTIME", "team"), ("WICKED_STORE_URL", TEAM_URL)],
     );
-    assert_ne!(
-        code, 0,
-        "started on a Postgres spec it cannot serve: {stderr}"
-    );
-    assert!(stderr.contains("cannot serve a Postgres store"), "{stderr}");
-    assert!(
-        !stderr.contains(SECRET),
-        "the store URL credential reached stderr"
-    );
-    assert!(
-        !stderr.contains("pg.invalid"),
-        "the store URL reached stderr"
-    );
-    // The profile outranks an ambient WICKED_ESTATE_DB, so the env form reaches the refusal too.
+    assert_graph_refused(&s, "team URL");
+    assert!(s.stderr.contains("graph unavailable"), "{}", s.stderr);
+    // The profile outranks an ambient WICKED_ESTATE_DB: the local graph is not served instead.
     let ambient = home.path().join("ambient.db");
     seed(&ambient);
-    let (code, stderr) = refused(
+    let s = served(
         home.path(),
         &[],
         &[
@@ -172,15 +203,28 @@ fn team_with_a_store_url_refuses_to_start_and_keeps_the_credential_out() {
             ("WICKED_ESTATE_DB", ambient.to_str().unwrap()),
         ],
     );
-    assert_ne!(
-        code, 0,
-        "served the ambient local graph under team: {stderr}"
-    );
-    assert!(stderr.contains("cannot serve a Postgres store"), "{stderr}");
+    assert_graph_refused(&s, "team URL over an ambient local graph");
     assert!(
-        !stderr.contains(SECRET) && !stderr.contains("pg.invalid"),
-        "{stderr}"
+        !home.path().join(".wicked-estate").exists(),
+        "a refused team graph created the local default graph"
     );
+}
+
+/// wicked-estate#491 on the writable path: a SQLite graph the server cannot open (its directory
+/// does not exist) is refused with the reason. Before, the server swapped in an empty in-memory
+/// store and answered "not found".
+#[test]
+fn a_graph_that_cannot_open_is_refused_never_served_empty() {
+    let home = tempfile::tempdir().unwrap();
+    let graph = home.path().join("no-such-dir").join("graph.db");
+    let s = served(home.path(), &["--db", graph.to_str().unwrap()], &[]);
+    assert_graph_refused(&s, "unopenable SQLite graph");
+    assert!(
+        s.call.to_string().contains("could not be opened"),
+        "{}",
+        s.call
+    );
+    assert!(!graph.exists(), "the refused graph was created");
 }
 
 /// The text an agent and an operator can see: stderr, the `initialize` instructions and the
@@ -300,21 +344,17 @@ fn an_unrecognized_profile_refuses_without_db_and_warns_with_it() {
 /// Every surface a started server writes: stderr, `initialize`, `tools/list`, one tool call.
 fn all_text(s: &Served) -> String {
     format!(
-        "{}\n{}\n{}\n{}",
-        s.stderr, s.initialize, s.tools_list, s.search
+        "{}\n{}\n{}\n{}\n{}",
+        s.stderr, s.initialize, s.tools_list, s.search, s.call
     )
 }
 
 #[test]
 fn a_credential_never_reaches_any_surface() {
     let home = tempfile::tempdir().unwrap();
-    // A postgres --db is refused (this server cannot serve one) without echoing it.
-    let (code, stderr) = refused(home.path(), &["--db", TEAM_URL], &[]);
-    assert_ne!(code, 0, "{stderr}");
-    assert!(
-        !stderr.contains(SECRET) && !stderr.contains("pg.invalid"),
-        "{stderr}"
-    );
+    // A postgres --db that cannot open is refused without echoing it.
+    let s = served(home.path(), &["--db", TEAM_URL], &[]);
+    assert_graph_refused(&s, "postgres --db");
     // A non-postgres team URL is refused without echoing it.
     let (code, stderr) = refused(
         home.path(),
