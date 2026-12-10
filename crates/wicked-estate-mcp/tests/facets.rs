@@ -67,10 +67,10 @@ fn engines() -> (MemStore, MemoryEngine, KnowledgeEngine) {
     let xedge = Arc::new(XedgeStore::in_memory().unwrap());
     let memory = MemoryEngine::in_memory()
         .unwrap()
-        .with_xedge_store(Arc::clone(&xedge));
+        .with_xedge_store(xedge.clone());
     let knowledge = KnowledgeEngine::in_memory()
         .unwrap()
-        .with_xedge_store(Arc::clone(&xedge));
+        .with_xedge_store(xedge.clone());
     (store, memory, knowledge)
 }
 

@@ -280,7 +280,7 @@ fn symbols(export: &Value) -> Vec<String> {
 /// A writable server on a `?schema=` team spec answers from the Postgres graph: a name lookup, a
 /// scope export (served from one read snapshot), and the L2 response cache lands in the graph
 /// store's own `cache` table, so the next process's identical call can be answered from it. A
-/// Postgres graph keeps no embeddings: SemanticSearch is not served, and the server says why.
+/// Postgres graph reports no vector search: SemanticSearch is not served, and the server says why.
 #[test]
 fn a_writable_server_serves_a_postgres_graph() {
     let Some(url) = url() else { return };
@@ -325,12 +325,12 @@ fn a_writable_server_serves_a_postgres_graph() {
         semantic["reason"]
             .as_str()
             .unwrap_or_default()
-            .contains("no embeddings"),
+            .contains("no vector search"),
         "{semantic}"
     );
     let refused = r.responses[5].to_string();
     assert!(
-        refused.contains("SemanticSearch") && refused.contains("no embeddings"),
+        refused.contains("SemanticSearch") && refused.contains("no vector search"),
         "{refused}"
     );
 

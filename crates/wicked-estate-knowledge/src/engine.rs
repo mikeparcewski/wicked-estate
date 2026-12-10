@@ -15,7 +15,7 @@ use wicked_estate_core::{
     Result, Scope, Span, Symbol, SymbolId, SymbolQuery,
 };
 use wicked_estate_memory_core::{Candidate, Tier, budget_pack, rrf_fuse};
-use wicked_estate_overlay::XedgeStore;
+use wicked_estate_overlay::XedgeWrite;
 use wicked_estate_retrieve::{Embedder, HashEmbedder};
 use wicked_estate_store::{DomainStore, SqliteStore};
 
@@ -281,7 +281,7 @@ pub struct KnowledgeEngine {
     recall_floor: f64,
     /// in-process recall-miss log (the `memext` sidecar pattern; persisted form lands at T-B-MISSLOG).
     misses: Vec<RecallMiss>,
-    pub(crate) xedge: Option<std::sync::Arc<XedgeStore>>,
+    pub(crate) xedge: Option<std::sync::Arc<dyn XedgeWrite>>,
     /// This engine's latest approval attempt per proposal id (DES-KNOWLEDGE-DATA-001 §10.1): its
     /// own failure path rolls back exactly that attempt and no other process's.
     pub(crate) attempts: std::collections::HashMap<String, String>,
@@ -328,7 +328,45 @@ fn default_embedder() -> Box<dyn Embedder> {
     Box::new(HashEmbedder::new(256))
 }
 
+/// A knowledge node with its vector, embedded before the writer lock is taken.
+type Embedded = (KNode, Vec<f32>);
+
+/// The writer name knowledge's write transactions serialize under
+/// ([`DomainStore::begin_serialized_write`]).
+const KNOWLEDGE_WRITER: &str = "knowledge";
+
 impl KnowledgeEngine {
+    /// Run one knowledge write transaction serialized against every other knowledge writer of
+    /// the store, in any process (C6): the store's writer lock is taken before `f` reads
+    /// anything, then the write commits, or rolls back on any error. `f` may open the batch
+    /// itself (a SQLite batch is `BEGIN IMMEDIATE`, the lock SQLite serializes writers with); on
+    /// Postgres the batch is already open, holding an advisory lock, and `f`'s `begin_batch`
+    /// joins it. `f` must not start another serialized write.
+    pub(crate) fn serialized<T, E>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E>
+    where
+        E: From<wicked_estate_core::Error> + std::fmt::Display,
+    {
+        let result = self
+            .store
+            .begin_serialized_write(KNOWLEDGE_WRITER)
+            .map_err(E::from)
+            .and_then(|()| f(self));
+        // A failed commit leaves a SQLite transaction open: it is rolled back like any error.
+        let result = result.and_then(|v| self.store.commit_batch().map(|()| v).map_err(E::from));
+        match result {
+            Ok(v) => Ok(v),
+            Err(e) => match self.store.rollback_batch() {
+                Ok(()) => Err(e),
+                Err(rollback) => Err(E::from(wicked_estate_core::Error::Storage(format!(
+                    "{e}; rolling the write back also failed ({rollback})"
+                )))),
+            },
+        }
+    }
+
     /// Open an in-memory engine (tests / ephemeral).
     pub fn in_memory() -> Result<Self> {
         Ok(Self::with_store(Box::new(SqliteStore::in_memory()?)))
@@ -400,7 +438,7 @@ impl KnowledgeEngine {
     }
 
     /// Wire up the shared XedgeStore for cross-engine about-edge writes.
-    pub fn with_xedge_store(mut self, xedge: std::sync::Arc<XedgeStore>) -> Self {
+    pub fn with_xedge_store(mut self, xedge: std::sync::Arc<dyn XedgeWrite>) -> Self {
         self.xedge = Some(xedge);
         self
     }
@@ -439,10 +477,14 @@ impl KnowledgeEngine {
     /// Write ONE knowledge node (the single-writer path). Node-before-edge ordering (G3) is the
     /// caller's contract for `relate`. Returns the node's stable symbol.
     pub fn write(&mut self, k: &KNode) -> Result<SymbolId> {
+        let vec = self.embed(&k.content);
+        self.write_embedded(k, &vec)
+    }
+
+    fn write_embedded(&mut self, k: &KNode, vec: &[f32]) -> Result<SymbolId> {
         let sym = k.symbol();
         self.store.upsert_nodes(&[k.to_node()])?;
-        let vec = self.embed(&k.content);
-        self.store.set_embedding(&sym, &vec)?;
+        self.store.set_embedding(&sym, vec)?;
         Ok(sym)
     }
 
@@ -457,12 +499,43 @@ impl KnowledgeEngine {
         source: &str,
         now: i64,
     ) -> Result<(SymbolId, Vec<SymbolId>)> {
-        let doc = KNode::new(KClass::Doc, title, scope, source, now);
-        let doc_sym = self.write(&doc)?;
+        let (doc, chunks) = self.embed_ingest(title, chunks, scope, source, now);
+        self.write_ingest(&doc, &chunks)
+    }
+
+    /// An ingest's doc node and chunk nodes with their vectors, built without touching the store,
+    /// so a serialized ingest embeds before it takes the writer lock.
+    fn embed_ingest(
+        &self,
+        title: &str,
+        chunks: &[String],
+        scope: &str,
+        source: &str,
+        now: i64,
+    ) -> (Embedded, Vec<Embedded>) {
+        let embedded = |k: KNode| {
+            let vec = self.embed(&k.content);
+            (k, vec)
+        };
+        let doc = embedded(KNode::new(KClass::Doc, title, scope, source, now));
+        let chunks = chunks
+            .iter()
+            .filter(|c| !c.trim().is_empty())
+            .map(|c| embedded(KNode::new(KClass::Chunk, c.clone(), scope, source, now)))
+            .collect();
+        (doc, chunks)
+    }
+
+    /// Write an embedded ingest: the doc, then each chunk followed by its `derived_from` edge.
+    fn write_ingest(
+        &mut self,
+        doc: &Embedded,
+        chunks: &[Embedded],
+    ) -> Result<(SymbolId, Vec<SymbolId>)> {
+        let doc_sym = self.write_embedded(&doc.0, &doc.1)?;
         let mut chunk_syms = Vec::new();
-        for chunk in chunks.iter().filter(|c| !c.trim().is_empty()) {
-            let kn = KNode::new(KClass::Chunk, chunk.clone(), scope, source, now);
-            let sym = self.write(&kn)?;
+        for (chunk, vec) in chunks {
+            let sym = self.write_embedded(chunk, vec)?;
             self.store
                 .upsert_edges(&[edge(&sym, &doc_sym, "derived_from")])?;
             chunk_syms.push(sym);
@@ -473,15 +546,10 @@ impl KnowledgeEngine {
     /// Erase knowledge and its owned links in one knowledge-store batch. Live-source structure
     /// belongs to `knowledge.replace_source`; other node kinds are never deletion candidates.
     pub fn forget(&mut self, target: &ForgetTarget) -> Result<ForgetReport> {
-        self.store.begin_batch()?;
-        let result = self.forget_in_batch(target, None);
-        match result.and_then(|report| self.store.commit_batch().map(|_| report)) {
-            Ok(report) => Ok(report),
-            Err(error) => {
-                self.store.rollback_batch()?;
-                Err(error)
-            }
-        }
+        self.serialized(|eng| {
+            eng.store.begin_batch()?;
+            eng.forget_in_batch(target, None)
+        })
     }
 
     /// Shared deletion path. The caller owns the batch, including its commit and rollback, so
@@ -607,18 +675,16 @@ impl KnowledgeEngine {
                 "replace_source requires a non-empty source".into(),
             ));
         }
-        self.store.begin_batch()?;
-        let result = (|| {
+        // Embedded before the writer lock, as in `replace_source`: other knowledge writers of the
+        // store never wait on the embedder.
+        let (doc, chunks) = self.embed_ingest(title, chunks, scope, source, now);
+        self.serialized(|eng| {
+            eng.store.begin_batch()?;
             let report =
-                self.forget_in_batch(&ForgetTarget::Source(source.to_string()), Some(scope))?;
-            let (doc, _) = self.ingest(title, chunks, scope, source, now)?;
-            self.store.commit_batch()?;
+                eng.forget_in_batch(&ForgetTarget::Source(source.to_string()), Some(scope))?;
+            let (doc, _) = eng.write_ingest(&doc, &chunks)?;
             Ok((doc.0, report))
-        })();
-        if result.is_err() {
-            self.store.rollback_batch()?;
-        }
-        result
+        })
     }
 
     /// Fetch a node by id.
@@ -1159,12 +1225,12 @@ mod tests {
 
     #[test]
     fn forget_deletes_outgoing_xedges_and_owned_typed_links_only() {
-        use wicked_estate_overlay::{Endpoint, TypedXEdge, XEdge};
+        use wicked_estate_overlay::{Endpoint, TypedXEdge, XEdge, XedgeStore};
 
         let xedge = std::sync::Arc::new(XedgeStore::in_memory().unwrap());
         let mut eng = KnowledgeEngine::in_memory()
             .unwrap()
-            .with_xedge_store(std::sync::Arc::clone(&xedge));
+            .with_xedge_store(xedge.clone());
         let id = eng
             .write(&KNode::new(KClass::Chunk, "old", "", "s", 1))
             .unwrap();

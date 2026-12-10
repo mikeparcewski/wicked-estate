@@ -81,7 +81,10 @@ fn global_rt() -> &'static tokio::runtime::Runtime {
 ///   for the duration, so the executor thread is not blocked and the nested `block_on` is
 ///   allowed.
 /// - Anywhere else: blocks on the process-wide runtime directly.
-fn rt_block<F, T>(f: F) -> T
+///
+/// Public so another store kind on the [`shared_pool`] (the cross-edge overlay) drives it the
+/// same way.
+pub fn rt_block<F, T>(f: F) -> T
 where
     F: std::future::Future<Output = T>,
 {
@@ -108,10 +111,14 @@ const POOL_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 
 /// The process's pool for `url`: every store opened on one URL shares it, whatever its schema.
 /// The schema and the read-only mode are set on each checkout ([`session_setup`]), never baked
-/// into a connection. The first open on a URL connects; a failed connect is not cached.
-fn shared_pool(url: &str) -> Result<sqlx::PgPool> {
+/// into a connection. The first open on a URL connects; a failed connect is not cached. A URL
+/// that names a schema is refused ([`checked_url`]). Public for another store kind's read-only
+/// open (the cross-edge overlay), which takes the pool without [`bring_up`].
+pub fn shared_pool(url: &str) -> Result<sqlx::PgPool> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
+    let url = checked_url(url)?;
+    let url = url.as_str();
     static POOLS: OnceLock<Mutex<HashMap<String, sqlx::PgPool>>> = OnceLock::new();
     let pools = || {
         POOLS
@@ -191,6 +198,7 @@ const STORE_TABLES: &[&str] = &[
     "changes",
     "edge_history",
     "annotations",
+    "embeddings",
 ];
 
 /// How often [`PostgresStore::redaction_pending`] re-reads the epoch (as `SqliteStore` does), so a
@@ -264,15 +272,18 @@ fn checked_url(url: &str) -> Result<String> {
     Ok(url.to_string())
 }
 
-/// The meta key recording the DDL a schema was last brought up to: [`ddl_version`].
-const SCHEMA_DDL_KEY: &str = "schema_ddl_sha1";
+/// The meta key recording the DDL a schema was last brought up to: [`ddl_version`]. A read-only
+/// open of another store kind (the cross-edge overlay) compares it with [`SchemaDdl::version`].
+pub const SCHEMA_DDL_KEY: &str = "schema_ddl_sha1";
 
 /// What a writable open brings up in its Postgres schema. Every store kind that lives in a schema
 /// (the graph store here, the cross-edge overlay in its crate) is brought up by [`bring_up`], so
 /// schema creation, the DDL version gate, the advisory lock and the grants error are one path.
 pub struct SchemaDdl {
     /// `;`-separated statements, run with the session pointed at the schema (unqualified names).
-    /// They must create `meta(k TEXT PRIMARY KEY, v TEXT NOT NULL)`: the version lives there.
+    /// They must create `meta(k TEXT PRIMARY KEY, v TEXT NOT NULL)`, with exactly these types
+    /// (no collation): the version lives there, and every kind reads it with one SQL text on the
+    /// shared pool, where a cached statement whose result type changes is refused.
     /// Its SHA-1 is the version, so a change runs once, with no number to bump. The whole DDL
     /// runs again on every version change, and again after a failure part-way (it is not one
     /// transaction), so every statement must be idempotent (`IF NOT EXISTS`).
@@ -282,6 +293,13 @@ pub struct SchemaDdl {
     /// must be idempotent (`ON CONFLICT ... DO NOTHING`). They are not part of the version:
     /// changing only the seed runs nothing on a schema already at the DDL's version.
     pub seed: Vec<String>,
+}
+
+impl SchemaDdl {
+    /// The version [`bring_up`] records for this DDL under [`SCHEMA_DDL_KEY`].
+    pub fn version(&self) -> String {
+        ddl_version(self.ddl)
+    }
 }
 
 /// The DDL version of `ddl`: its SHA-1.
@@ -428,7 +446,7 @@ fn bring_up_with<P, T>(
     fast: impl FnOnce(&P) -> Option<T>,
     in_lock: impl AsyncFnOnce(&mut sqlx::PgConnection, P) -> Result<T>,
 ) -> Result<(sqlx::PgPool, T)> {
-    let pool = shared_pool(&checked_url(url)?)?;
+    let pool = shared_pool(url)?;
     let search_path = store_search_path(schema);
     let out = rt_block(async {
         let mut conn = pool.acquire().await.map_err(st)?;
@@ -1058,6 +1076,15 @@ CREATE INDEX IF NOT EXISTS idx_annotations_node ON annotations(node_sym);
 CREATE INDEX IF NOT EXISTS idx_annotations_key  ON annotations(key);
 CREATE INDEX IF NOT EXISTS idx_annotations_type ON annotations("type");
 CREATE INDEX IF NOT EXISTS idx_annotations_last_verified ON annotations(last_verified);
+
+-- Embeddings (C2 phase 1, no extension): one vector per symbol, packed exactly as SQLite's
+-- `embeddings` table packs it (`vec` = `dim` little-endian f32s), so a local store's rows copy
+-- across unchanged. `nearest` scores them in Rust, as SQLite does; there is no vector index.
+CREATE TABLE IF NOT EXISTS embeddings (
+  symbol TEXT   PRIMARY KEY,
+  dim    BIGINT NOT NULL,
+  vec    BYTEA  NOT NULL
+);
 "#;
 
 // ── PostgresStore ─────────────────────────────────────────────────────────────
@@ -1267,7 +1294,7 @@ impl PostgresStore {
     /// open cannot add it. One writable open by this build brings the store up to date. The
     /// session flag is the app's own guard; a read-only database role is the deployment's.
     pub fn open_readonly(url: &str, schema: &crate::PgSchema) -> Result<Self> {
-        let pool = shared_pool(&checked_url(url)?)?;
+        let pool = shared_pool(url)?;
         let mut store = Self::with_pool(pool, store_search_path(schema), true);
         // The tables themselves (ordinary or partitioned), looked up in the schema by name: a
         // view, an index or a temporary table of the same name is not the store's table.
@@ -1756,9 +1783,10 @@ impl PostgresStore {
         Ok((out, depth_horizon_reached))
     }
 
-    /// Hard-delete nodes by symbol id, plus every edge incident on them. Atomic (transaction): all
-    /// deletes commit together or none. (On PG `edges.source/target` are the symbol strings directly,
-    /// so no sid indirection is needed.) Returns the number of node rows removed.
+    /// Hard-delete nodes by symbol id, plus their embeddings and every edge incident on them.
+    /// Atomic (transaction): all deletes commit together or none. (On PG `edges.source/target` are
+    /// the symbol strings directly, so no sid indirection is needed.) Returns the number of node
+    /// rows removed.
     pub fn remove_nodes(&mut self, ids: &[SymbolId]) -> Result<usize> {
         if ids.is_empty() {
             return Ok(0);
@@ -1794,6 +1822,10 @@ impl PostgresStore {
                 .bind(&syms)
                 .execute(&mut *tx)
                 .await?;
+            sqlx::query("DELETE FROM embeddings WHERE symbol = ANY($1)")
+                .bind(&syms)
+                .execute(&mut *tx)
+                .await?;
             let res = sqlx::query("DELETE FROM nodes WHERE symbol = ANY($1)")
                 .bind(&syms)
                 .execute(&mut *tx)
@@ -1804,6 +1836,123 @@ impl PostgresStore {
         .map_err(st)?;
         Ok(n as usize)
     }
+
+    // ── Embeddings (C2 phase 1: no extension, same rows and scoring as SqliteStore) ──────────
+    //
+    // `nearest` is a brute-force scan: it pulls every stored vector of the query's dimension
+    // over the network and scores it in Rust with SqliteStore's cosine, so both backends rank
+    // identically. Shipped recall does not reach it: knowledge and memory call `nearest` only
+    // with a semantic embedder (or an explicit VectorOnly memory recall), and no release build
+    // enables one. A pgvector index is the optional phase 2 (scope item C3).
+
+    /// Store (or replace) the embedding vector for `symbol`, as [`SqliteStore::set_embedding`]
+    /// does: `vec` must be non-empty, and it is stored as `dim` little-endian f32s. Rides the open
+    /// batch, so a rolled-back batch discards it.
+    ///
+    /// [`SqliteStore::set_embedding`]: crate::SqliteStore::set_embedding
+    pub fn set_embedding(&mut self, symbol: &SymbolId, vec: &[f32]) -> Result<()> {
+        if vec.is_empty() {
+            return Err(Error::Invalid("embedding vector must be non-empty".into()));
+        }
+        let blob: Vec<u8> = vec.iter().flat_map(|f| f.to_le_bytes()).collect();
+        let mut h = self.conn()?;
+        rt_block(
+            sqlx::query(
+                "INSERT INTO embeddings(symbol, dim, vec) VALUES($1, $2, $3) \
+                 ON CONFLICT (symbol) DO UPDATE SET dim = EXCLUDED.dim, vec = EXCLUDED.vec",
+            )
+            .bind(&symbol.0)
+            .bind(vec.len() as i64)
+            .bind(blob)
+            .execute(h.as_conn()),
+        )
+        .map_err(st)?;
+        Ok(())
+    }
+
+    /// The `k` nearest symbols to `query` by cosine similarity, highest first, ties by symbol:
+    /// the same answer as [`SqliteStore::nearest`] on the same rows. A vector of another
+    /// dimension is skipped, as SQLite skips it (the `WHERE dim` filter keeps it off the wire),
+    /// and so is a row whose byte length disagrees with its `dim`.
+    ///
+    /// [`SqliteStore::nearest`]: crate::SqliteStore::nearest
+    pub fn nearest(&self, query: &[f32], k: usize) -> Result<Vec<(SymbolId, f32)>> {
+        use crate::sqlite::{cosine_similarity, l2_norm};
+        if query.is_empty() || k == 0 {
+            return Ok(vec![]);
+        }
+        let q_norm = l2_norm(query);
+        if q_norm == 0.0 {
+            return Ok(vec![]);
+        }
+        let dim = query.len();
+        let rows = {
+            let mut h = self.conn()?;
+            rt_block(
+                sqlx::query("SELECT symbol, vec FROM embeddings WHERE dim = $1")
+                    .bind(dim as i64)
+                    .fetch_all(h.as_conn()),
+            )
+            .map_err(st)?
+        };
+        let mut scored: Vec<(SymbolId, f32)> = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let blob: Vec<u8> = row.try_get("vec").map_err(st)?;
+            let Some(stored) = decode_embedding(dim, &blob) else {
+                continue; // corrupt blob: skipped, as SQLite skips it
+            };
+            let sym: String = row.try_get("symbol").map_err(st)?;
+            let sim = cosine_similarity(query, &stored, q_norm);
+            scored.push((SymbolId(sym), sim));
+        }
+        scored.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.0.cmp(&b.0.0))
+        });
+        scored.truncate(k);
+        Ok(scored)
+    }
+
+    /// Every stored `(symbol, embedding)` pair, order unspecified, as
+    /// [`SqliteStore::all_embeddings`] returns them: a row whose byte length disagrees with its
+    /// `dim` is skipped. Pulls every vector over the network.
+    ///
+    /// [`SqliteStore::all_embeddings`]: crate::SqliteStore::all_embeddings
+    pub fn all_embeddings(&self) -> Result<Vec<(SymbolId, Vec<f32>)>> {
+        let rows = {
+            let mut h = self.conn()?;
+            rt_block(sqlx::query("SELECT symbol, dim, vec FROM embeddings").fetch_all(h.as_conn()))
+                .map_err(st)?
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let dim: i64 = row.try_get("dim").map_err(st)?;
+            let blob: Vec<u8> = row.try_get("vec").map_err(st)?;
+            let Some(stored) = usize::try_from(dim)
+                .ok()
+                .and_then(|d| decode_embedding(d, &blob))
+            else {
+                continue; // corrupt blob: skipped, as SQLite skips it
+            };
+            let sym: String = row.try_get("symbol").map_err(st)?;
+            out.push((SymbolId(sym), stored));
+        }
+        Ok(out)
+    }
+}
+
+/// `blob` as `dim` little-endian f32s, or `None` when its length is not `dim * 4` (a corrupt
+/// row, which SqliteStore's readers skip too).
+fn decode_embedding(dim: usize, blob: &[u8]) -> Option<Vec<f32>> {
+    if dim.checked_mul(4) != Some(blob.len()) {
+        return None;
+    }
+    Some(
+        blob.chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect(),
+    )
 }
 
 impl Drop for PostgresStore {
@@ -2218,7 +2367,69 @@ impl PostgresStore {
         }
         Ok(())
     }
+
+    /// [`crate::DomainStore::begin_serialized_write`] on Postgres: open the batch transaction
+    /// (refused when one is already open), then take the `writer` lock of this store for it
+    /// (B2/C6). The lock is
+    /// transaction-scoped, so `commit_batch`/`rollback_batch` (or a dropped connection) releases
+    /// it. Its wait is bounded like SQLite's `busy_timeout` (30 s): `lock_timeout` is set for the
+    /// rest of this transaction, and a writer still waiting then is refused as `WRITER-BUSY`.
+    pub fn begin_serialized_write(&mut self, writer: &str) -> Result<()> {
+        // It starts the write: inside an open batch the caller's later commit would end an outer
+        // write early, releasing its lock mid-way, so a nested call is refused.
+        if self.batch_open() {
+            return Err(Error::Invalid(format!(
+                "begin_serialized_write({writer}) inside an open batch: a serialized write \
+                 must start its own transaction"
+            )));
+        }
+        self.begin_batch()?;
+        // The key names this store's own schema (its search_path), not `current_schema()`,
+        // which a session could leave NULL and so lock nothing.
+        let key = format!("wicked-estate:writer:{writer}:{}", self.search_path);
+        let locked = self.conn().and_then(|mut h| {
+            rt_block(async {
+                let c = h.as_conn();
+                sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+                    .bind(WRITER_LOCK_TIMEOUT)
+                    .execute(&mut *c)
+                    .await?;
+                sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                    .bind(&key)
+                    .execute(&mut *c)
+                    .await
+            })
+            .map_err(|e| {
+                // WRITER-BUSY is a refusal, like the SQLite writer lock's (writer_lock.rs).
+                if e.as_database_error()
+                    .and_then(|d| d.code())
+                    .is_some_and(|c| c == "55P03")
+                {
+                    Error::Invalid(format!(
+                        "WRITER-BUSY: another {writer} writer held this store for \
+                         {WRITER_LOCK_TIMEOUT}; refused instead of interleaving writes"
+                    ))
+                } else {
+                    st(e)
+                }
+            })
+        });
+        // A failed lock leaves the batch aborted: end it here, so the store stays usable.
+        if let Err(e) = locked {
+            if let Err(rollback) = self.rollback_batch() {
+                return Err(Error::Storage(format!(
+                    "{e}; rolling the batch back also failed ({rollback})"
+                )));
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
 }
+
+/// How long [`PostgresStore::begin_serialized_write`] waits for the writer lock: SQLite's
+/// `busy_timeout` (30 000 ms).
+const WRITER_LOCK_TIMEOUT: &str = "30s";
 
 impl GraphWrite for PostgresStore {
     fn begin_batch(&mut self) -> Result<()> {
@@ -2805,10 +3016,17 @@ impl GraphWrite for PostgresStore {
             )
             .map_err(st)?;
         }
+        // The nodes and their embeddings, as SQLite's Step 3 drops them. Kept nodes (the Import
+        // nodes re-homed just above, and the multi-file survivors re-homed in Step 1a) no longer
+        // match `file = $1`, so their vectors stay. One statement: the vectors deleted are exactly
+        // those of the node rows deleted, even if another writer re-homes a node meanwhile.
         rt_block(
-            sqlx::query("DELETE FROM nodes WHERE file = $1")
-                .bind(file)
-                .execute(h.as_conn()),
+            sqlx::query(
+                "WITH removed AS (DELETE FROM nodes WHERE file = $1 RETURNING symbol) \
+                 DELETE FROM embeddings WHERE symbol IN (SELECT symbol FROM removed)",
+            )
+            .bind(file)
+            .execute(h.as_conn()),
         )
         .map_err(st)?;
 
@@ -3184,6 +3402,8 @@ impl GraphRead for PostgresStore {
     fn capabilities(&self) -> StoreCapabilities {
         StoreCapabilities {
             full_text_search: true,
+            // The graph/MCP vector path (`SemanticSearch`) has no Postgres vector store yet. The
+            // engines' `DomainStore` embeddings (C2) work regardless and never read this flag.
             vector_search: false,
             server_side_traversal: true,
             // begin/commit map to ONE real READ COMMITTED transaction (locked decision #8) —

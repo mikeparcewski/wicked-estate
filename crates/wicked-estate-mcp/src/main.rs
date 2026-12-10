@@ -21,7 +21,7 @@ use wicked_estate_knowledge::{KnowledgeApi, KnowledgeEngine};
 use wicked_estate_mcp::{DomainHandles, McpContext, ServerStatus, handle_request_unified_status};
 use wicked_estate_memory::MemoryEngine;
 use wicked_estate_memory_core::MemoryApi;
-use wicked_estate_overlay::XedgeStore;
+use wicked_estate_overlay::{XedgeStore, XedgeWrite};
 use wicked_estate_retrieve::Embedder as _;
 use wicked_estate_store::{GraphStoreMutExt, SqliteStore, StoreBackend};
 
@@ -417,8 +417,9 @@ async fn serve() -> Result<()> {
             None
         } else if !wicked_estate_core::GraphRead::capabilities(sync_store.as_ref()).vector_search {
             semantic_unavailable = Some(
-                "this graph store keeps no embeddings (a Postgres team graph has no vector \
-                 index yet), so SemanticSearch is not served; the lexical and graph tools are"
+                "this graph store reports no vector search (a Postgres team graph has no \
+                 SemanticSearch path yet), so SemanticSearch is not served; the lexical and graph \
+                 tools are"
                     .to_string(),
             );
             None
@@ -539,13 +540,14 @@ async fn serve() -> Result<()> {
                 })?;
             }
         }
-        let xedge = std::sync::Arc::new(XedgeStore::open(&xedge_path).map_err(|e| {
-            anyhow::anyhow!(
-                "xedge store unavailable ({}): {}",
-                wicked_estate_store::display_spec(&xedge_path),
-                wicked_estate_store::scrub_spec(&e.to_string(), &xedge_path)
-            )
-        })?);
+        let xedge: std::sync::Arc<dyn XedgeWrite> =
+            std::sync::Arc::new(XedgeStore::open(&xedge_path).map_err(|e| {
+                anyhow::anyhow!(
+                    "xedge store unavailable ({}): {}",
+                    wicked_estate_store::display_spec(&xedge_path),
+                    wicked_estate_store::scrub_spec(&e.to_string(), &xedge_path)
+                )
+            })?);
         let mem_engine = MemoryEngine::open(&memory_path)
             .map_err(|e| {
                 anyhow::anyhow!(

@@ -1020,14 +1020,14 @@ fn migrate_schema(conn: &Connection) -> Result<()> {
 
 /// Compute the L2 (Euclidean) norm of `v`.
 #[inline]
-fn l2_norm(v: &[f32]) -> f32 {
+pub(crate) fn l2_norm(v: &[f32]) -> f32 {
     v.iter().map(|x| x * x).sum::<f32>().sqrt()
 }
 
 /// Cosine similarity between `a` and `b`.  `a_norm` is the pre-computed L2 norm of `a`.
 /// Returns 0.0 if either vector is zero-magnitude.
 #[inline]
-fn cosine_similarity(a: &[f32], b: &[f32], a_norm: f32) -> f32 {
+pub(crate) fn cosine_similarity(a: &[f32], b: &[f32], a_norm: f32) -> f32 {
     debug_assert_eq!(a.len(), b.len());
     let b_norm = l2_norm(b);
     if a_norm == 0.0 || b_norm == 0.0 {

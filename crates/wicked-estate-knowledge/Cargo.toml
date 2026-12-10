@@ -24,10 +24,12 @@ wicked-estate-overlay = { path = "../wicked-estate-overlay", version = "0.40.0" 
 
 [dev-dependencies]
 tempfile = "3"
+# multi_writer_pg races memory approvals that call the knowledge writer.
+wicked-estate-memory = { path = "../wicked-estate-memory", version = "0.40.0" }
 
 [features]
 default = []
 # The Postgres store backend for `KnowledgeEngine::with_backend` (team mode).
-postgres = ["wicked-estate-store/postgres"]
+postgres = ["wicked-estate-store/postgres", "wicked-estate-overlay/postgres"]
 semantic = ["wicked-estate-retrieve/model2vec"]
 semantic-bge = ["wicked-estate-retrieve/fastembed"]

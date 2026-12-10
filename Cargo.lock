@@ -10578,6 +10578,7 @@ dependencies = [
  "tempfile",
  "uuid",
  "wicked-estate-core",
+ "wicked-estate-memory",
  "wicked-estate-memory-core",
  "wicked-estate-overlay",
  "wicked-estate-retrieve",
@@ -10659,6 +10660,7 @@ name = "wicked-estate-overlay"
 version = "0.40.0"
 dependencies = [
  "rusqlite",
+ "sqlx",
  "tempfile",
  "tokio",
  "wicked-estate-core",
