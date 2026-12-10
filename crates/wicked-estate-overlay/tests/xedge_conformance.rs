@@ -508,6 +508,48 @@ mod postgres {
         });
     }
 
+    /// Grants. An app role without CREATE on the database brings the overlay up in a schema an
+    /// admin made and gave it (the open must not issue `CREATE SCHEMA IF NOT EXISTS`, which checks
+    /// that grant first). A missing schema it may not create fails loud and names the grants.
+    #[test]
+    fn postgres_schema_owner_without_database_create_brings_the_overlay_up() {
+        let Some(url) = url() else { return };
+        let (owned, missing) = (Scratch::new(&url), Scratch::new(&url));
+        let role = format!("pgsx_app_{}", std::process::id());
+        // Made up per run; the role is dropped at the end.
+        let password = format!("pgsx-app-{}-not-a-secret", std::process::id()); // ggignore: made-up test value
+        exec(
+            &url,
+            &format!("CREATE ROLE {role} LOGIN PASSWORD '{password}'"),
+        );
+        exec(
+            &url,
+            &format!("CREATE SCHEMA \"{}\" AUTHORIZATION {role}", owned.name),
+        );
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let app = format!("{url}{sep}user={role}&password={password}");
+
+        let s = PgXedgeStore::open(&app, &owned.schema()).expect("the owner brings it up");
+        s.put_edge(&XEdge::about("m", "c", 1))
+            .expect("the owner writes");
+        assert_eq!(s.len().unwrap(), 1);
+        drop(s);
+
+        let err = PgXedgeStore::open(&app, &missing.schema())
+            .err()
+            .expect("a role without database CREATE created a schema")
+            .to_string();
+        assert!(
+            err.contains("CREATE on the database") && err.contains("owner"),
+            "the error names the grants: {err}"
+        );
+        assert!(!err.contains(&password), "no password in the error");
+
+        drop((owned, missing));
+        exec(&url, &format!("DROP OWNED BY {role}"));
+        exec(&url, &format!("DROP ROLE {role}"));
+    }
+
     /// A read-only open of a schema missing one overlay table names that table.
     #[test]
     fn postgres_readonly_open_names_a_missing_table() {

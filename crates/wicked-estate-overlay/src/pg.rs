@@ -27,6 +27,23 @@ fn pg_err(e: sqlx::Error) -> Error {
     Error::Invalid(format!("xedge (postgres): {e}"))
 }
 
+/// The first open's DDL failed. A missing grant (SQLSTATE 42501) names the grants it needs; there
+/// is no fallback.
+fn ddl_err(schema: &str, e: sqlx::Error) -> Error {
+    let denied = e
+        .as_database_error()
+        .and_then(|d| d.code())
+        .is_some_and(|c| c == "42501");
+    if !denied {
+        return pg_err(e);
+    }
+    Error::Invalid(format!(
+        "xedge (postgres): {e}: creating the overlay in schema {schema} needs CREATE on the \
+         database when the schema is missing (or an admin creates the schema and makes the app \
+         role its owner), and CREATE on the schema when it exists"
+    ))
+}
+
 struct Inner {
     pool: sqlx::PgPool,
     /// The quoted schema name, e.g. `"estate_xedge"`.
@@ -81,9 +98,12 @@ const TYPED_COLS: &str =
     "src_store, src_id, src_epoch, tgt_store, tgt_id, tgt_epoch, rel, owner, confidence, meta";
 const ORDER_TYPED: &str = "ORDER BY rel, src_store, src_id, tgt_store, tgt_id, owner";
 
+/// The overlay's tables, indexes and `meta` rows. The schema itself is created separately, and
+/// only when it is missing: `CREATE SCHEMA IF NOT EXISTS` checks CREATE on the database before it
+/// checks existence, so a role that owns an admin-made schema but may not create schemas could
+/// never bring the overlay up.
 fn ddl(s: &str) -> Vec<String> {
     vec![
-        format!("CREATE SCHEMA IF NOT EXISTS {s}"),
         format!(
             "CREATE TABLE IF NOT EXISTS {s}.meta (
                  key   TEXT COLLATE \"C\" PRIMARY KEY,
@@ -167,12 +187,22 @@ impl PgXedgeStore {
             if inner.missing_on(&mut *tx).await?.is_empty() {
                 return tx.commit().await;
             }
+            let has_schema: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)")
+                    .bind(schema.name())
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if !has_schema {
+                sqlx::query(&format!("CREATE SCHEMA {}", inner.schema))
+                    .execute(&mut *tx)
+                    .await?;
+            }
             for stmt in &stmts {
                 sqlx::query(stmt).execute(&mut *tx).await?;
             }
             tx.commit().await
         })
-        .map_err(pg_err)?;
+        .map_err(|e| ddl_err(schema.name(), e))?;
         Ok(Self {
             inner: Arc::new(inner),
         })
