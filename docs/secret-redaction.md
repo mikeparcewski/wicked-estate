@@ -100,8 +100,8 @@ These are stated in every answer that returns stored source text (a `PRIVACY:` d
    A secret under an innocent name in prose is not detected. Clean existing `memory.db` and
    `knowledge.db` files explicitly with `wicked-estate redact-store --db <path>`; backups made
    before cleaning remain outside estate's reach.
-5. **Non-SQLite backends.** Postgres is a source-build feature (`--features postgres`; the
-   released binaries and `cargo install wicked-estate` do not include it). It gets the write
+5. **Non-SQLite backends.** The released binaries include Postgres; `cargo install wicked-estate`
+   does not unless given `--features postgres`. It gets the write
    backstop and redacted text from the indexer, but has no migration and no read guard: a
    Postgres store written before 0.33.0 must be re-created to be clean, and `redact-store` on one
    fails with that message instead of reporting it clean.
