@@ -1174,7 +1174,7 @@ function Storage() {
             { id: 'solo', name: 'SQLite · solo' }, { id: 'team', name: 'PostgreSQL · team' },
           ]} />
           <div className="store-cmd" data-storage-cmd>
-            <span className="stk"><span data-off={shared ? 'true' : undefined}>wicked-estate index . --db graph.db</span><span data-off={!shared ? 'true' : undefined}>WICKED_STORE_URL=postgres://… wicked-estate index .</span></span>
+            <span className="stk"><span data-off={shared ? 'true' : undefined}>wicked-estate index . --db graph.db</span><span data-off={!shared ? 'true' : undefined}>WICKED_STORE_URL=postgres://…?schema=… wicked-estate index .</span></span>
           </div>
           <table className="store-t">
             <tbody>
