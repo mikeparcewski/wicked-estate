@@ -44,14 +44,29 @@ Under `local`, a set-but-unused `WICKED_STORE_URL` is inert (shared shell
 profiles may export it permanently).
 
 Wherever either binary prints a store spec (stdout, stderr, an error, a bus
-event, an MCP response), a plain path is shown as it is, even with `@`, `=` or
-`?` in it, and so is a `sqlite://<path>` that carries no credential. Any other
-URL is shown only by its scheme (`postgres://…`), so a store password never
-reaches output. A `scheme:` URI is not shown at all, and neither is a spec that
-carries a `user:password@` or a `password=` (`passwd=`, `pwd=`, `key=`,
-`secret=`, `token=`) value, or a `WICKED_RUNTIME` value that is not a plain
-name. An error a library prints around a spec that is not shown has its copy of
-the spec replaced; if it still repeats a credential, its detail is withheld.
+event, an MCP response), it applies one rule (`display_spec`):
+
+- **Kept as given:**
+  - a plain path, even with `@`, `=` or `?` in it
+    (`/home/me@corp/graph.db`, `graph.db?mode=ro`);
+  - a `sqlite://` spec with no credential (`sqlite://project/graph.db`).
+- **Cut to its scheme:** any other `scheme://` URL, whether or not it carries
+  credentials. `postgres://user:password@host/db` and
+  `postgres://host/db` both print as `postgres://…`, and
+  `sqlite://user:password@host/d.db` prints as `sqlite://…`.
+- **Replaced by `<store spec not shown: it may carry credentials>`:**
+  - a spec whose text before `://` is not a scheme name (`u:p@h://d`);
+  - a spec without `://` that starts with a `scheme:` (`file:graph.db`);
+  - a spec without `://` that carries a `user:password@`, or a `password=`,
+    `passwd=`, `pwd=`, `key=`, `secret=` or `token=` value
+    (`host=h user=u password=p`).
+
+A `WICKED_RUNTIME` value that is not a plain name is not echoed.
+
+When a library error names a spec that is not kept as given, each exact copy of
+the spec in it is shown by the same rule. If the error still holds a credential,
+or the text after the scheme, its whole detail is replaced by
+`<error detail not shown: …>`.
 
 ### Reaching the shared store: name the local graph in the environment, not `--db`
 
