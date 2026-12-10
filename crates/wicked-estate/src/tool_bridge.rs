@@ -656,25 +656,21 @@ fn now_ns() -> u64 {
         .as_nanos() as u64
 }
 
-/// Parse, open the store, resolve the operand, invoke, render. `default_db` is the spec `main`
-/// resolved from the runtime profile; `--db` overrides it. Emits `wicked_estate.<command>`, the
-/// span every bespoke read arm emits.
-pub fn run(
-    cmd: &BridgedCommand,
-    args: &[String],
-    default_db: String,
-    span: SpanEmitter<'_>,
-) -> Result<()> {
+/// Parse, open the store, resolve the operand, invoke, render. The store is `--db` and the
+/// runtime profile through `main`'s one precedence rule (`resolve_cli_store`). Emits
+/// `wicked_estate.<command>`, the span every bespoke read arm emits.
+pub fn run(cmd: &BridgedCommand, args: &[String], span: SpanEmitter<'_>) -> Result<()> {
     let inv = parse(cmd, args)
         .map_err(|e| anyhow::anyhow!("usage: wicked-estate {}\n{e}", cmd.usage_line()))?;
     if inv.help {
         print!("{}", cmd.help_text());
         return Ok(());
     }
-    let db = inv.db.unwrap_or(default_db);
+    let db = super::resolve_cli_store(inv.db.as_deref())?;
     // A read-only command never creates the graph it reads (see `require_existing_graph`).
     super::require_existing_graph(&db, cmd.name)?;
-    let mut store = wicked_estate_store::open_store_read(&db).map_err(super::to_any)?;
+    let mut store = wicked_estate_store::open_store_read(&db)
+        .map_err(|e| anyhow::anyhow!(wicked_estate_store::scrub_spec(&e.to_string(), &db)))?;
 
     let mut request = inv.request;
     let mut resolve = |given: &str| -> Result<Value> {
@@ -685,8 +681,9 @@ pub fn run(
             [] => {
                 let (found, _) = super::name_miss(&mut *store, given);
                 anyhow::bail!(
-                    "{}: no symbol named {given:?} and no node with that id in {db}\n{}",
+                    "{}: no symbol named {given:?} and no node with that id in {}\n{}",
                     cmd.name,
+                    wicked_estate_store::display_spec(&db),
                     wicked_estate_retrieve::suggest::miss_text(given, &found).join("\n")
                 )
             }

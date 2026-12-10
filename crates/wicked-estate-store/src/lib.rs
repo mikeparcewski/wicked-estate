@@ -1488,7 +1488,10 @@ impl StoreBackend {
 //                            named by WICKED_STORE_URL=postgres://…
 //
 // Resolution priority (narrow-explicit beats broad-profile beats ambient):
-//   1. an explicit spec (a CLI `--db` flag) — the operator said exactly where
+//   1. an explicit spec (a CLI `--db` flag) — the operator said exactly where.
+//      Honored under any profile; under `team` (or an unrecognized profile) a
+//      non-Postgres explicit spec carries a loud warning (wicked-estate#725): the
+//      process serves that local store, not a shared one, and must say so
 //   2. WICKED_RUNTIME=team → WICKED_STORE_URL (the profile IS the point:
 //      one switch retargets the foundation coherently, including over an
 //      ambient WICKED_ESTATE_DB from a shell profile)
@@ -1501,10 +1504,22 @@ impl StoreBackend {
 // shared. See docs/team-runtime.md for the per-package coverage matrix.
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// A resolved store spec, plus the warning the caller must print when an explicit spec outranks
+/// the runtime profile. The CLI and the MCP both resolve through this one rule (wicked-estate#725).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedStore {
+    /// The store spec to open.
+    pub spec: String,
+    /// Set when an explicit spec outranks `WICKED_RUNTIME=team` (or an unrecognized profile):
+    /// the process serves that store, not a shared team store. It never contains a URL, so no
+    /// credential reaches stderr or an agent.
+    pub warning: Option<String>,
+}
+
 /// Resolve the effective store spec from an explicit override plus the
 /// `WICKED_RUNTIME` profile in the process environment. Thin env wrapper over
 /// [`resolve_store_spec_from`] (the unit-tested pure logic).
-pub fn resolve_store_spec(explicit: Option<&str>, default_spec: &str) -> Result<String> {
+pub fn resolve_store_spec(explicit: Option<&str>, default_spec: &str) -> Result<ResolvedStore> {
     let runtime = std::env::var("WICKED_RUNTIME").ok();
     let store_url = std::env::var("WICKED_STORE_URL").ok();
     let estate_db = std::env::var("WICKED_ESTATE_DB").ok();
@@ -1517,6 +1532,161 @@ pub fn resolve_store_spec(explicit: Option<&str>, default_spec: &str) -> Result<
     )
 }
 
+fn is_postgres_spec(spec: &str) -> bool {
+    matches!(StoreBackend::parse(spec), StoreBackend::Postgres { .. })
+}
+
+/// What [`display_spec`] prints for a spec it will not show.
+const HIDDEN_SPEC: &str = "<store spec not shown: it may carry credentials>";
+
+/// A URI scheme name (RFC 3986: a letter, then letters, digits, `+`, `-`, `.`), at least two
+/// characters so a Windows drive letter (`C:`) is not one.
+fn is_scheme_name(s: &str) -> bool {
+    s.len() > 1
+        && s.starts_with(|c: char| c.is_ascii_alphabetic())
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// Keys whose value is a credential in a libpq `key=value` string or a URI query.
+const CREDENTIAL_KEYS: &[&str] = &["password=", "passwd=", "pwd=", "key=", "secret=", "token="];
+
+/// The parts of `spec` that may be a credential: the password of every `user:password@`
+/// userinfo in it (after a scheme's `//` or not), and the value of every [`CREDENTIAL_KEYS`] key.
+fn credential_parts(spec: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    for (at, _) in spec.match_indices('@') {
+        let start = spec[..at]
+            .rfind(['/', '\\', ' ', ';', ','])
+            .map_or(0, |i| i + 1);
+        let userinfo = &spec[start..at];
+        // `file:u:pw@h` has two colons: keep both readings of where the password starts.
+        if let (Some(first), Some(last)) = (userinfo.find(':'), userinfo.rfind(':')) {
+            parts.push(&userinfo[first + 1..]);
+            parts.push(&userinfo[last + 1..]);
+        }
+    }
+    // ASCII lowercasing keeps byte offsets, so an offset in `lower` is one in `spec`.
+    let lower = spec.to_ascii_lowercase();
+    for key in CREDENTIAL_KEYS {
+        for (at, _) in lower.match_indices(key) {
+            let value = &spec[at + key.len()..];
+            let end = value
+                .find([' ', '&', ';', '\'', '"'])
+                .unwrap_or(value.len());
+            parts.push(&value[..end]);
+        }
+    }
+    parts.retain(|p| !p.is_empty());
+    parts
+}
+
+/// How a store spec is shown in any output: stdout, stderr, an error, a bus event or an MCP
+/// response (wicked-estate#725). A plain path is shown as it is, `@` or `=` in it included, and so
+/// is a `sqlite://<path>` spec (a path in URL dress). Any other `scheme://` URL is shown by its
+/// scheme only (`postgres://…`), because a URL can carry a user and password. A `scheme:` URI, or
+/// anything carrying a `user:password@` userinfo or a `password=` style key, is not shown at all.
+pub fn display_spec(spec: &str) -> String {
+    if spec.starts_with("sqlite://") && credential_parts(spec).is_empty() {
+        return spec.to_string();
+    }
+    if let Some((scheme, _)) = spec.split_once("://") {
+        return if is_scheme_name(scheme) {
+            format!("{scheme}://…")
+        } else {
+            HIDDEN_SPEC.to_string()
+        };
+    }
+    let scheme_prefixed = spec
+        .split_once(':')
+        .is_some_and(|(head, _)| is_scheme_name(head));
+    if scheme_prefixed || !credential_parts(spec).is_empty() {
+        HIDDEN_SPEC.to_string()
+    } else {
+        spec.to_string()
+    }
+}
+
+/// What [`scrub_spec`] returns for an error that still repeats part of a hidden spec.
+const WITHHELD_DETAIL: &str =
+    "<error detail not shown: it repeats part of a store spec that may carry credentials>";
+
+/// `message` safe to print for a spec [`display_spec`] would not show whole: for an error a
+/// library built around the spec it was handed. Every exact copy of `spec` is shown as
+/// `display_spec` shows it. A library can also print an altered spelling (SQLite drops
+/// `sqlite://`, collapses `//`, names a parent directory or a sibling file), so if the message
+/// still holds the spec's credential parts, or the text after its scheme, none of it is shown.
+pub fn scrub_spec(message: &str, spec: &str) -> String {
+    let shown = display_spec(spec);
+    if spec.is_empty() || shown == spec {
+        return message.to_string();
+    }
+    let scrubbed = message.replace(spec, &shown);
+    let after_scheme = spec
+        .split_once("://")
+        .or_else(|| spec.split_once(':'))
+        .map(|(_, rest)| rest.trim_start_matches('/'));
+    let leaks = credential_parts(spec)
+        .into_iter()
+        .chain(after_scheme.filter(|rest| !rest.is_empty()))
+        .any(|part| scrubbed.contains(part));
+    if leaks {
+        WITHHELD_DETAIL.to_string()
+    } else {
+        scrubbed
+    }
+}
+
+/// How an error or warning names a `WICKED_RUNTIME` value: a plain profile-like name is quoted,
+/// anything else (a pasted URL, say) is not shown.
+fn display_profile(value: &str) -> String {
+    let plain = !value.is_empty()
+        && value.len() <= 32
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+    if plain {
+        format!("WICKED_RUNTIME='{value}'")
+    } else {
+        "WICKED_RUNTIME (its value is not shown: it is not a plain profile name)".to_string()
+    }
+}
+
+/// The warning for an explicit spec under `profile` (trimmed, lowercased), or `None` when the
+/// profile asks for nothing the explicit spec contradicts.
+fn explicit_spec_warning(
+    spec: &str,
+    profile: Option<&str>,
+    store_url: Option<&str>,
+) -> Option<String> {
+    let named = format!("the explicit store '{}'", display_spec(spec));
+    match profile {
+        None | Some("local") => None,
+        Some("team") if is_postgres_spec(spec) => None,
+        Some("team") => {
+            let url_state = match store_url.map(str::trim).filter(|u| !u.is_empty()) {
+                None => " (WICKED_STORE_URL is not set, so there is no team store to serve)",
+                Some(u) if !is_postgres_spec(u) => {
+                    " (WICKED_STORE_URL is not a postgres:// URL, so there is no team store to serve)"
+                }
+                Some(_) => "",
+            };
+            Some(format!(
+                "WICKED_RUNTIME=team is set, but {named} outranks it: this process serves that \
+                 LOCAL store, NOT the shared team store{url_state}. Without the explicit store \
+                 (--db), the team profile applies (the MCP server cannot serve a Postgres store \
+                 yet, so it then refuses to start). To keep this store and silence this warning, \
+                 set WICKED_RUNTIME=local."
+            ))
+        }
+        Some(other) => Some(format!(
+            "{} is not a recognized runtime profile (expected 'local' or 'team'); it is ignored \
+             because {named} outranks it. Without an explicit store this is an error.",
+            display_profile(other)
+        )),
+    }
+}
+
 /// Pure profile-resolution logic — see the module-section comment above for
 /// the priority order and fail-loud rules. `runtime`/`store_url`/`estate_db`
 /// mirror `WICKED_RUNTIME`/`WICKED_STORE_URL`/`WICKED_ESTATE_DB`.
@@ -1526,16 +1696,20 @@ pub fn resolve_store_spec_from(
     store_url: Option<&str>,
     estate_db: Option<&str>,
     default_spec: &str,
-) -> Result<String> {
-    // 1. Explicit spec: the operator named the exact store — profiles don't override it
-    //    (crew-style repo-scoped stores stay repo-scoped under any profile).
-    if let Some(spec) = explicit.filter(|s| !s.is_empty()) {
-        return Ok(spec.to_string());
-    }
+) -> Result<ResolvedStore> {
     let profile = runtime
         .map(|r| r.trim().to_ascii_lowercase())
         .filter(|r| !r.is_empty());
-    match profile.as_deref() {
+    // 1. Explicit spec: the operator named the exact store — profiles don't override it
+    //    (crew-style repo-scoped stores stay repo-scoped under any profile), but a team or
+    //    unrecognized profile it contradicts is reported, never silently dropped (#725).
+    if let Some(spec) = explicit.filter(|s| !s.is_empty()) {
+        return Ok(ResolvedStore {
+            spec: spec.to_string(),
+            warning: explicit_spec_warning(spec, profile.as_deref(), store_url),
+        });
+    }
+    let spec = match profile.as_deref() {
         // 3./4. Local profile (default): ambient WICKED_ESTATE_DB, else the caller default.
         // A set-but-unused WICKED_STORE_URL is ignored under local (documented). Trimmed:
         // templated shell profiles leak whitespace, which would otherwise become part of
@@ -1564,17 +1738,22 @@ pub fn resolve_store_spec_from(
             if !(url.starts_with("postgres://") || url.starts_with("postgresql://")) {
                 return Err(Error::Invalid(format!(
                     "WICKED_RUNTIME=team requires a postgres:// (or postgresql://) \
-                     WICKED_STORE_URL — got '{url}'. The team profile is a self-hosted \
-                     shared Postgres, not a local file"
+                     WICKED_STORE_URL — got '{}'. The team profile is a self-hosted \
+                     shared Postgres, not a local file",
+                    display_spec(url)
                 )));
             }
             Ok(url.to_string())
         }
         Some(other) => Err(Error::Invalid(format!(
-            "WICKED_RUNTIME='{other}' is not a recognized runtime profile \
-             (expected 'local' or 'team')"
+            "{} is not a recognized runtime profile (expected 'local' or 'team')",
+            display_profile(other)
         ))),
-    }
+    }?;
+    Ok(ResolvedStore {
+        spec,
+        warning: None,
+    })
 }
 
 /// Open a graph store from a connection spec. Every entrypoint goes through this one seam, so
@@ -1956,8 +2135,10 @@ pub fn open_store_read(spec: &str) -> wicked_estate_core::Result<Box<dyn GraphSt
                 Err(write_error) => {
                     SqliteStore::open_readonly_current(&path).map_err(|read_error| {
                         Error::Storage(format!(
-                            "could not open {path} read-write: {write_error}; \
-                             read-only: {read_error}"
+                            "could not open {} read-write: {}; read-only: {}",
+                            display_spec(&path),
+                            scrub_spec(&write_error.to_string(), &path),
+                            scrub_spec(&read_error.to_string(), &path)
                         ))
                     })?
                 }
@@ -2643,7 +2824,9 @@ mod runtime_profile_tests {
     #[test]
     fn default_is_local_default_spec() {
         assert_eq!(
-            resolve_store_spec_from(None, None, None, None, DEFAULT).unwrap(),
+            resolve_store_spec_from(None, None, None, None, DEFAULT)
+                .unwrap()
+                .spec,
             DEFAULT
         );
     }
@@ -2652,7 +2835,9 @@ mod runtime_profile_tests {
     fn local_profile_honors_ambient_estate_db() {
         for runtime in [None, Some("local"), Some("LOCAL"), Some("  local ")] {
             assert_eq!(
-                resolve_store_spec_from(None, runtime, None, Some("/x/e.db"), DEFAULT).unwrap(),
+                resolve_store_spec_from(None, runtime, None, Some("/x/e.db"), DEFAULT)
+                    .unwrap()
+                    .spec,
                 "/x/e.db"
             );
         }
@@ -2663,7 +2848,9 @@ mod runtime_profile_tests {
         // A shared shell profile may export WICKED_STORE_URL permanently; under
         // local it is inert, not an error.
         assert_eq!(
-            resolve_store_spec_from(None, Some("local"), Some(PG), None, DEFAULT).unwrap(),
+            resolve_store_spec_from(None, Some("local"), Some(PG), None, DEFAULT)
+                .unwrap()
+                .spec,
             DEFAULT
         );
     }
@@ -2679,7 +2866,8 @@ mod runtime_profile_tests {
                 Some("/x/e.db"),
                 DEFAULT
             )
-            .unwrap(),
+            .unwrap()
+            .spec,
             "/repo/g.db"
         );
     }
@@ -2689,7 +2877,8 @@ mod runtime_profile_tests {
         // The profile IS the point: one switch retargets the foundation coherently.
         assert_eq!(
             resolve_store_spec_from(None, Some("team"), Some(PG), Some("/x/e.db"), DEFAULT)
-                .unwrap(),
+                .unwrap()
+                .spec,
             PG
         );
     }
@@ -2728,7 +2917,9 @@ mod runtime_profile_tests {
     fn postgresql_scheme_accepted() {
         let url = "postgresql://u@h/d";
         assert_eq!(
-            resolve_store_spec_from(None, Some("team"), Some(url), None, DEFAULT).unwrap(),
+            resolve_store_spec_from(None, Some("team"), Some(url), None, DEFAULT)
+                .unwrap()
+                .spec,
             url
         );
     }
@@ -2744,7 +2935,9 @@ mod runtime_profile_tests {
     #[test]
     fn empty_runtime_is_local() {
         assert_eq!(
-            resolve_store_spec_from(None, Some(""), Some(PG), None, DEFAULT).unwrap(),
+            resolve_store_spec_from(None, Some(""), Some(PG), None, DEFAULT)
+                .unwrap()
+                .spec,
             DEFAULT
         );
     }
@@ -2753,20 +2946,262 @@ mod runtime_profile_tests {
     fn env_whitespace_is_trimmed() {
         // Templated shell profiles leak whitespace/newlines around values.
         assert_eq!(
-            resolve_store_spec_from(None, None, None, Some("  /x/e.db\n"), DEFAULT).unwrap(),
+            resolve_store_spec_from(None, None, None, Some("  /x/e.db\n"), DEFAULT)
+                .unwrap()
+                .spec,
             "/x/e.db"
         );
         // Whitespace-only counts as unset.
         assert_eq!(
-            resolve_store_spec_from(None, None, None, Some("   "), DEFAULT).unwrap(),
+            resolve_store_spec_from(None, None, None, Some("   "), DEFAULT)
+                .unwrap()
+                .spec,
             DEFAULT
         );
         // A trailing newline must not turn a valid postgres:// URL into a
         // false "non-postgres" scheme error under team.
         let padded = format!(" {PG}\n");
         assert_eq!(
-            resolve_store_spec_from(None, Some("team"), Some(&padded), None, DEFAULT).unwrap(),
+            resolve_store_spec_from(None, Some("team"), Some(&padded), None, DEFAULT)
+                .unwrap()
+                .spec,
             PG
+        );
+    }
+
+    // ── wicked-estate#725: an explicit spec under team is honored, and says so ──
+
+    fn resolved(
+        explicit: &str,
+        runtime: Option<&str>,
+        store_url: Option<&str>,
+    ) -> super::ResolvedStore {
+        resolve_store_spec_from(Some(explicit), runtime, store_url, Some("/x/e.db"), DEFAULT)
+            .unwrap()
+    }
+
+    #[test]
+    fn explicit_local_spec_under_team_is_honored_with_a_warning() {
+        let r = resolved("/repo/g.db", Some("team"), Some(PG));
+        assert_eq!(r.spec, "/repo/g.db");
+        let w = r
+            .warning
+            .expect("an explicit local store under team must warn");
+        assert!(w.contains("WICKED_RUNTIME=team"), "{w}");
+        assert!(w.contains("'/repo/g.db'"), "names the store it serves: {w}");
+        assert!(w.contains("NOT the shared team store"), "{w}");
+    }
+
+    #[test]
+    fn explicit_spec_under_team_without_a_usable_url_is_honored_with_a_warning() {
+        // Not an error: crew sets WICKED_RUNTIME=team for its auth mode and spawns estate with
+        // --db. The warning says there is no team store, instead of pretending one is used.
+        for url in [None, Some(""), Some("sqlite:///tmp/x.db")] {
+            let r = resolved("/repo/g.db", Some("team"), url);
+            assert_eq!(r.spec, "/repo/g.db");
+            let w = r.warning.expect("warns");
+            assert!(w.contains("no team store to serve"), "{url:?}: {w}");
+        }
+    }
+
+    #[test]
+    fn explicit_postgres_spec_under_team_does_not_warn() {
+        assert_eq!(resolved(PG, Some("team"), Some(PG)).warning, None);
+        assert_eq!(
+            resolved("postgresql://u@h/d", Some("TEAM"), None).warning,
+            None
+        );
+    }
+
+    #[test]
+    fn explicit_spec_under_local_does_not_warn() {
+        for runtime in [None, Some("local"), Some(" Local "), Some("")] {
+            assert_eq!(resolved("/repo/g.db", runtime, Some(PG)).warning, None);
+        }
+    }
+
+    #[test]
+    fn explicit_spec_under_an_unrecognized_profile_is_honored_with_a_warning() {
+        // main's MCP honored --db under any WICKED_RUNTIME value; this keeps that (no new hard
+        // failure) and reports the bad value. Without an explicit spec it stays an error.
+        let r = resolved("/repo/g.db", Some("prod"), Some(PG));
+        assert_eq!(r.spec, "/repo/g.db");
+        let w = r.warning.expect("warns");
+        assert!(w.contains("'prod'"), "{w}");
+    }
+
+    #[test]
+    fn the_warning_never_carries_a_url_or_its_credentials() {
+        let secret_url = "postgres://wicked:s3cr3t-pw@pg.internal:5432/estate"; // ggignore: made-up test value
+        let cases = [
+            // A team URL with a password, and an explicit local store.
+            resolved("/repo/g.db", Some("team"), Some(secret_url)),
+            // A non-postgres team URL carrying credentials.
+            resolved("/repo/g.db", Some("team"), Some("mysql://u:s3cr3t-pw@h/d")),
+            // An explicit non-postgres URL carrying credentials.
+            resolved(
+                "surrealdb://u:s3cr3t-pw@h/d",
+                Some("team"),
+                Some(secret_url),
+            ),
+            resolved("surrealdb://u:s3cr3t-pw@h/d", Some("prod"), None),
+        ];
+        for r in cases {
+            let w = r.warning.expect("each case warns");
+            assert!(
+                !w.contains("s3cr3t-pw"),
+                "a credential reached the warning: {w}"
+            );
+            assert!(
+                !w.contains("pg.internal"),
+                "the team URL reached the warning: {w}"
+            );
+            assert!(!w.contains("@h/d"), "a URL reached the warning: {w}");
+        }
+        // Specs with no `://` that can still carry a credential: a libpq keyword string,
+        // user@host, a `scheme:` URI with a query.
+        for spec in [
+            "host=pg.internal user=wicked password=s3cr3t-pw dbname=estate", // ggignore: made-up test value
+            "wicked:s3cr3t-pw@pg.internal/estate",
+            "file:graph.db?key=s3cr3t-pw",
+        ] {
+            let w = resolved(spec, Some("team"), Some(PG))
+                .warning
+                .expect("warns");
+            assert!(
+                !w.contains("s3cr3t-pw"),
+                "a credential reached the warning: {w}"
+            );
+        }
+        // A credential-bearing value pasted into WICKED_RUNTIME itself.
+        let w = resolved("/repo/g.db", Some(secret_url), None)
+            .warning
+            .expect("an unrecognized profile warns");
+        assert!(
+            !w.contains("s3cr3t-pw"),
+            "WICKED_RUNTIME's value reached the warning: {w}"
+        );
+    }
+
+    #[test]
+    fn profile_errors_never_carry_a_url_or_its_credentials() {
+        let secret_url = "postgres://wicked:s3cr3t-pw@pg.internal:5432/estate"; // ggignore: made-up test value
+        let errors = [
+            // A non-postgres team URL with credentials.
+            resolve_store_spec_from(
+                None,
+                Some("team"),
+                Some("mysql://u:s3cr3t-pw@h/d"),
+                None,
+                DEFAULT,
+            ),
+            // A URL pasted into WICKED_RUNTIME.
+            resolve_store_spec_from(None, Some(secret_url), None, None, DEFAULT),
+        ];
+        for e in errors {
+            let e = e.unwrap_err().to_string();
+            assert!(
+                !e.contains("s3cr3t-pw"),
+                "a credential reached the error: {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn display_spec_shows_paths_and_hides_credentials() {
+        use super::display_spec;
+        for path in [
+            "/repo/.wicked-estate/graph.db",
+            "graph.db",
+            ":memory:",
+            r"C:\repo\graph.db",
+        ] {
+            assert_eq!(display_spec(path), path);
+        }
+        assert_eq!(
+            display_spec("postgres://u:s3cr3t-pw@h:5432/d"),
+            "postgres://…"
+        );
+        assert_eq!(display_spec("postgresql://u@h/d"), "postgresql://…");
+        // `sqlite://<path>` is a path; it is hidden only when it carries a credential.
+        assert_eq!(display_spec("sqlite:///tmp/x.db"), "sqlite:///tmp/x.db");
+        assert_eq!(display_spec("sqlite://typo.db"), "sqlite://typo.db");
+        assert_eq!(display_spec("sqlite://u:s3cr3t-pw@h/d.db"), "sqlite://…");
+        for hidden in [
+            "host=h user=u password=s3cr3t-pw", // ggignore: made-up test value
+            "host=h user=u PASSWORD=s3cr3t-pw", // ggignore: made-up test value
+            "u:s3cr3t-pw@h/d",
+            "file:x.db?key=s3cr3t-pw",
+            "u:s3cr3t-pw@h://d",
+            "graph.db?mode=ro&key=s3cr3t-pw",
+        ] {
+            let shown = display_spec(hidden);
+            assert!(!shown.contains("s3cr3t-pw"), "{hidden} shown as {shown}");
+        }
+        // A path with `@` or `=` but no credential is shown (agy r2: a home dir like
+        // `/home/me@corp` must not hide every store path from the bus and the errors).
+        for path in [
+            "/home/me@corp/.wicked-estate/graph.db",
+            r"C:\Users\me@corp\graph.db",
+            "/srv/a=b/graph.db",
+            "graph.db?mode=ro",
+        ] {
+            assert_eq!(display_spec(path), path);
+        }
+    }
+
+    #[test]
+    fn scrub_spec_hides_altered_spellings_of_a_credential_bearing_spec() {
+        use super::scrub_spec;
+        // ggignore: made-up test values throughout; none may survive a scrub.
+        let cases = [
+            // The exact spec.
+            (
+                "postgres://u:s3cr3t-pw@h/d",
+                "error connecting to postgres://u:s3cr3t-pw@h/d",
+            ),
+            // SQLite drops `sqlite://` and names the rest.
+            (
+                "sqlite://u:s3cr3t-pw@h/d.db",
+                "unable to open database file: u:s3cr3t-pw@h/d.db",
+            ),
+            // `//` collapsed, `file:` stripped, a parent directory, a sibling file.
+            (
+                "mysql://u:s3cr3t-pw@h/d",
+                "cannot open mysql:/u:s3cr3t-pw@h/d",
+            ),
+            ("file://u:s3cr3t-pw@h/d", "unable to open u:s3cr3t-pw@h"),
+            ("file:u:s3cr3t-pw@h/d", "no such dir: u:s3cr3t-pw@h"),
+            (
+                "mysql://u:s3cr3t-pw@h/d",
+                "cannot create mysql://u:s3cr3t-pw@h",
+            ),
+            (
+                "graph.db?key=s3cr3t-pw",
+                "cannot open graph.db?key=s3cr3t-pw.writer.lock",
+            ),
+            ("graph.db?key=s3cr3t-pw", "bad key s3cr3t-pw"),
+        ];
+        for (spec, message) in cases {
+            let scrubbed = scrub_spec(message, spec);
+            assert!(!scrubbed.contains("s3cr3t-pw"), "{spec}: {scrubbed}");
+        }
+        // A plain path is left alone, and a message that names none of a hidden spec's parts
+        // keeps its detail.
+        assert_eq!(
+            scrub_spec("unable to open database file: /x/graph.db", "/x/graph.db"),
+            "unable to open database file: /x/graph.db"
+        );
+        assert_eq!(
+            scrub_spec("connection refused", "postgres://u:s3cr3t-pw@h/d"),
+            "connection refused"
+        );
+        assert_eq!(
+            scrub_spec(
+                "bad spec postgres://u:s3cr3t-pw@h/d",
+                "postgres://u:s3cr3t-pw@h/d"
+            ),
+            "bad spec postgres://…"
         );
     }
 }

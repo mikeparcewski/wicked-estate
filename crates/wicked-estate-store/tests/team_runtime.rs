@@ -95,7 +95,8 @@ fn team_profile_resolution_drives_postgres_conformance() {
         Some("/tmp/ambient-engineer-local.db"),
         ".wicked-estate/graph.db",
     )
-    .expect("team profile resolves");
+    .expect("team profile resolves")
+    .spec;
     assert_eq!(spec, url, "team profile must resolve to WICKED_STORE_URL");
 
     // 2. The factory seam (ADR-003): the resolved spec opens through the same

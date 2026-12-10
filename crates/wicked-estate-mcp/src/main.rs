@@ -34,9 +34,11 @@ static ALLOC: BudgetAlloc = BudgetAlloc::new();
 
 const DEFAULT_DB: &str = ".wicked-estate/graph.db";
 
-fn resolve_db_path() -> Result<String> {
+/// The graph spec, plus the warning to report when an explicit `--db` outranks
+/// `WICKED_RUNTIME=team` (wicked-estate#725).
+fn resolve_db_path() -> Result<(String, Option<String>)> {
     // Priority: --db <path> > WICKED_RUNTIME=team profile (WICKED_STORE_URL)
-    // > WICKED_ESTATE_DB env > default — the shared resolution seam
+    // > WICKED_ESTATE_DB env > default — the shared resolution seam the CLI uses too
     // (wicked_estate_store::resolve_store_spec, see docs/team-runtime.md).
     let mut explicit: Option<String> = None;
     let mut args = std::env::args().skip(1);
@@ -47,8 +49,9 @@ fn resolve_db_path() -> Result<String> {
             }
         }
     }
-    let spec = wicked_estate_store::resolve_store_spec(explicit.as_deref(), DEFAULT_DB)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let wicked_estate_store::ResolvedStore { spec, warning } =
+        wicked_estate_store::resolve_store_spec(explicit.as_deref(), DEFAULT_DB)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
     // HONEST GAP (team profile): the MCP server cannot serve a Postgres graph store yet —
     // its async read path is the SqlitePool (open_async_store) and the memory / knowledge /
     // embedding stores open SqliteStore directly. Failing loudly here beats a confusing
@@ -64,7 +67,10 @@ fn resolve_db_path() -> Result<String> {
              WICKED_RUNTIME=local) to serve the local store."
         );
     }
-    Ok(spec)
+    if let Some(w) = &warning {
+        eprintln!("[wicked-estate] WARNING: {w}");
+    }
+    Ok((spec, warning))
 }
 
 /// Detect the `--readonly` CLI flag (DES-GROUNDING-001 §3.0 safety keystone).
@@ -102,8 +108,9 @@ fn read_only_store(spec: String, read_only: bool, store: &str) -> String {
         return spec;
     }
     eprintln!(
-        "[wicked-estate] read-only: no {store} store at '{spec}'; serving it empty in memory \
-         (a read-only server creates no file)"
+        "[wicked-estate] read-only: no {store} store at '{}'; serving it empty in memory \
+         (a read-only server creates no file)",
+        wicked_estate_store::display_spec(&spec)
     );
     ":memory:".to_string()
 }
@@ -164,8 +171,9 @@ fn readonly_graph(read_only: bool, spec: &str) -> ReadonlyGraph {
     // SQLite opens a `file:` URI itself, so the writer opens would reach the graph (codex r2 #5).
     if spec.starts_with("file:") {
         return ReadonlyGraph::Refuse(format!(
-            "a read-only server does not open a `file:` URI graph ('{spec}'); pass its path. \
-             Nothing was opened"
+            "a read-only server does not open a `file:` URI graph ('{}'); pass its path. \
+             Nothing was opened",
+            wicked_estate_store::display_spec(spec)
         ));
     }
     if is_scheme_spec(spec) && !spec.starts_with("sqlite://") {
@@ -182,9 +190,11 @@ fn readonly_graph(read_only: bool, spec: &str) -> ReadonlyGraph {
     match SqliteStore::open_readonly_current(&path) {
         Ok(store) => ReadonlyGraph::Serve(path, store),
         Err(e) => ReadonlyGraph::Refuse(format!(
-            "the graph at '{path}' is not served read-only ({e}). If its schema is older, a \
+            "the graph at '{}' is not served read-only ({}). If its schema is older, a \
              writer must re-index or migrate it (its owner does on its next write). Nothing was \
-             written"
+             written",
+            wicked_estate_store::display_spec(&path),
+            wicked_estate_store::scrub_spec(&e.to_string(), &path)
         )),
     }
 }
@@ -317,7 +327,8 @@ fn main() -> Result<()> {
 async fn serve() -> Result<()> {
     // DES-GROUNDING-001 §3.0: read-only mode — advertise + dispatch only read/query tools.
     let read_only = resolve_read_only();
-    let db_path = read_only_store(resolve_db_path()?, read_only, "graph");
+    let (db_path, store_profile_warning) = resolve_db_path()?;
+    let db_path = read_only_store(db_path, read_only, "graph");
     // wicked-crew#1497: a refused graph is never opened; the server serves an empty stand-in that
     // every graph tool refuses to answer from (`ServerStatus::graph_unavailable`).
     // The collision guard checks the configured graph, refused or not (codex r2 #6).
@@ -337,7 +348,13 @@ async fn serve() -> Result<()> {
     } else {
         wicked_estate::open_async_store(&db_path)
     }
-    .with_context(|| format!("failed to open async store at '{db_path}'"))?;
+    .map_err(|e| anyhow::anyhow!(wicked_estate_store::scrub_spec(&e.to_string(), &db_path)))
+    .with_context(|| {
+        format!(
+            "failed to open async store at '{}'",
+            wicked_estate_store::display_spec(&db_path)
+        )
+    })?;
 
     let otel_sink = wicked_estate_observe::init_sink_from_env();
     let otel_resource = wicked_estate_core::observability::Resource::service(
@@ -413,6 +430,9 @@ async fn serve() -> Result<()> {
     };
     // What the dispatch reports about this server's own health (estate#375).
     let mut status = ServerStatus::default();
+    if let Some(warning) = store_profile_warning {
+        status = status.with_store_profile_warning(warning);
+    }
     if let Some(reason) = &graph_refused {
         status = status.with_graph_unavailable(reason.clone());
     }
@@ -461,7 +481,7 @@ async fn serve() -> Result<()> {
                         "Store path collision: '{}' and '{}' both resolve to '{}'",
                         real[i].0,
                         real[j].0,
-                        real[i].1.display()
+                        wicked_estate_store::display_spec(&real[i].1.to_string_lossy())
                     );
                 }
             }
@@ -477,19 +497,38 @@ async fn serve() -> Result<()> {
                 ("knowledge", &knowledge_path),
             ] {
                 ensure_store_dir(path).map_err(|e| {
-                    anyhow::anyhow!("{store} store directory could not be created ({path}): {e}")
+                    anyhow::anyhow!(
+                        "{store} store directory could not be created ({}): {}",
+                        wicked_estate_store::display_spec(path),
+                        wicked_estate_store::scrub_spec(&e.to_string(), path)
+                    )
                 })?;
             }
         }
-        let xedge = std::sync::Arc::new(
-            XedgeStore::open(&xedge_path)
-                .map_err(|e| anyhow::anyhow!("xedge store unavailable ({xedge_path}): {e}"))?,
-        );
+        let xedge = std::sync::Arc::new(XedgeStore::open(&xedge_path).map_err(|e| {
+            anyhow::anyhow!(
+                "xedge store unavailable ({}): {}",
+                wicked_estate_store::display_spec(&xedge_path),
+                wicked_estate_store::scrub_spec(&e.to_string(), &xedge_path)
+            )
+        })?);
         let mem_engine = MemoryEngine::open(&memory_path)
-            .map_err(|e| anyhow::anyhow!("memory store unavailable ({memory_path}): {e}"))?
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "memory store unavailable ({}): {}",
+                    wicked_estate_store::display_spec(&memory_path),
+                    wicked_estate_store::scrub_spec(&e.to_string(), &memory_path)
+                )
+            })?
             .with_xedge_store(std::sync::Arc::clone(&xedge));
         let know_engine = KnowledgeEngine::open(&knowledge_path)
-            .map_err(|e| anyhow::anyhow!("knowledge store unavailable ({knowledge_path}): {e}"))?
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "knowledge store unavailable ({}): {}",
+                    wicked_estate_store::display_spec(&knowledge_path),
+                    wicked_estate_store::scrub_spec(&e.to_string(), &knowledge_path)
+                )
+            })?
             .with_xedge_store(xedge);
         Ok((mem_engine, know_engine))
     })();

@@ -1036,7 +1036,8 @@ fn coerce(ty: Ty, what: &str, v: &str) -> Result<Value, String> {
             let items: Vec<String> = v.split(',').map(|i| i.trim().to_string()).collect();
             if items.iter().any(String::is_empty) {
                 return Err(format!(
-                    "{what} has an empty item in {v:?}; separate items with single commas"
+                    // The value is not echoed: a `--dbs` item can be a store URL (#725).
+                    "{what} has an empty item; separate items with single commas"
                 ));
             }
             Ok(Value::List(items))
@@ -1094,7 +1095,11 @@ pub fn parse(cmd: &str, args: &[String], default_db: &str) -> Result<Parsed, Str
             continue;
         }
         let Some(body) = a.strip_prefix("--") else {
-            return fail(format!("unknown flag {a:?}"));
+            // Not echoed past an `=`: its value can be a store URL (#725).
+            let shown = a
+                .split_once('=')
+                .map_or(a.to_string(), |(n, _)| format!("{n}=…"));
+            return fail(format!("unknown flag {shown:?}"));
         };
         let (name, inline) = match body.split_once('=') {
             Some((n, v)) => (n, Some(v)),
@@ -1677,7 +1682,7 @@ mod tests {
             (
                 "cross-graph",
                 &["f", "--dbs", "a,,b"][..],
-                "--dbs has an empty item in \"a,,b\"; separate items with single commas",
+                "--dbs has an empty item; separate items with single commas",
             ),
             (
                 "source",
@@ -1692,7 +1697,7 @@ mod tests {
             (
                 "source",
                 &["--symbols", "a,"][..],
-                "--symbols has an empty item in \"a,\"; separate items with single commas",
+                "--symbols has an empty item; separate items with single commas",
             ),
             (
                 "semantics",

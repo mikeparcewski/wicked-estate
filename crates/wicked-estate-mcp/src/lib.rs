@@ -831,6 +831,11 @@ pub struct ServerStatus {
     /// The tools stay advertised; every call is refused with this reason, and the `initialize`
     /// `instructions` and the `tools/list` `_meta` carry it. `None` = the graph is served.
     pub graph_unavailable: Option<String>,
+    /// Set when an explicit `--db` outranks `WICKED_RUNTIME=team`, or an unrecognized
+    /// `WICKED_RUNTIME` value (wicked-estate#725): the server serves that store, not a shared team
+    /// store. Never silent: it rides the `initialize` `instructions` and the `tools/list` `_meta`.
+    /// Carries no URL or credential.
+    pub store_profile_warning: Option<String>,
 }
 
 impl ServerStatus {
@@ -848,11 +853,22 @@ impl ServerStatus {
         self
     }
 
+    /// This status with the team-profile override `warning` reported (wicked-estate#725).
+    pub fn with_store_profile_warning(mut self, warning: impl Into<String>) -> Self {
+        self.store_profile_warning = Some(warning.into());
+        self
+    }
+
     /// This status with the code-graph tools refused for `reason` (wicked-crew#1497).
     pub fn with_graph_unavailable(mut self, reason: impl Into<String>) -> Self {
         self.graph_unavailable = Some(reason.into());
         self
     }
+}
+
+/// The store-profile notice an agent reads in `initialize` and `tools/list` (wicked-estate#725).
+fn store_profile_notice(warning: &str) -> String {
+    format!("wicked-estate: WARNING: {warning}")
 }
 
 /// The graph-unavailable notice an agent reads in `initialize` and `tools/list`.
@@ -1093,6 +1109,7 @@ pub fn handle_request_unified_status(
             }
             if read_only && tool == "proposal.submit" {
                 if let Some(path) = &status.memory_store_absent {
+                    let path = wicked_estate_store::display_spec(path);
                     return err_response(
                         &id,
                         -32603,
@@ -1440,6 +1457,10 @@ fn handle_initialize_unified(id: &Value, status: &ServerStatus) -> Value {
     });
     let notices: Vec<String> = [
         status
+            .store_profile_warning
+            .as_deref()
+            .map(store_profile_notice),
+        status
             .graph_unavailable
             .as_deref()
             .map(graph_unavailable_notice),
@@ -1505,6 +1526,13 @@ fn tools_list_unified(
     }
 
     let mut result = json!({"tools": tools});
+    if let Some(warning) = &status.store_profile_warning {
+        result["_meta"]["wicked-estate/store"] = json!({
+            "profile_overridden": true,
+            "warning": warning,
+            "notice": store_profile_notice(warning),
+        });
+    }
     if let Some(reason) = &status.graph_unavailable {
         result["_meta"]["wicked-estate/graph"] = json!({
             "available": false,

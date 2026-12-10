@@ -1042,6 +1042,20 @@ fn st<E: std::fmt::Display>(e: E) -> Error {
     Error::Storage(e.to_string())
 }
 
+/// A failed open: SQLite names the spec it was handed, which can be a misplaced URL carrying a
+/// password, so the message goes through [`crate::scrub_spec`] (wicked-estate#725). The SQLite
+/// error code is kept, so a withheld message still says why the open failed.
+fn open_failed(path: &std::path::Path, e: rusqlite::Error) -> Error {
+    let raw = e.to_string();
+    let message = crate::scrub_spec(&raw, &path.to_string_lossy());
+    match e {
+        rusqlite::Error::SqliteFailure(f, _) if message != raw => {
+            Error::Storage(format!("{message} (SQLite {:?})", f.code))
+        }
+        _ => Error::Storage(message),
+    }
+}
+
 /// Escape a user-supplied string for use in an FTS5 `MATCH` expression.
 ///
 /// FTS5 phrase syntax: `"<term>"` treats the content as a phrase / prefix search and bypasses
@@ -1601,7 +1615,8 @@ impl SqliteStore {
     /// so a tighter bound is the backstop that keeps the log from outgrowing the database
     /// between explicit [`checkpoint_truncate`](Self::checkpoint_truncate) calls.
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
-        let conn = Connection::open(path).map_err(st)?;
+        let path = path.as_ref();
+        let conn = Connection::open(path).map_err(|e| open_failed(path, e))?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL; \
              PRAGMA synchronous=NORMAL; \
@@ -1660,11 +1675,12 @@ impl SqliteStore {
     /// Returns an error if the file does not already exist (there is no schema to create and
     /// nothing to read anyway).
     pub fn open_readonly(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        let path = path.as_ref();
         let conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
-        .map_err(st)?;
+        .map_err(|e| open_failed(path, e))?;
         // Tuning only — no schema DDL, no WAL pragma (WAL mode is set on the writer side; a
         // read-only connection rides the existing WAL automatically).
         conn.execute_batch(

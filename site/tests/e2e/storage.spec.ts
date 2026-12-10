@@ -21,7 +21,7 @@ test('storage toggle switches SQLite and PostgreSQL views, at one size', async (
   await expect(pgBtn).toHaveAttribute('aria-pressed', 'true');
   const table = section.locator('.store-t');
   await expect(table).toContainText('the whole team, concurrently', { useInnerText: true });
-  await expect(table).toContainText('refuses team mode rather than fall back', { useInnerText: true });
+  await expect(table).toContainText('refuses team mode; with --db it warns and serves the local store', { useInnerText: true });
   // Team mode shares the code graph only: memory and knowledge stay on local SQLite.
   await expect(table).toContainText('still local SQLite; not shared yet', { useInnerText: true });
   await expect(section.locator('.sd')).toHaveAttribute('data-mode', 'team');

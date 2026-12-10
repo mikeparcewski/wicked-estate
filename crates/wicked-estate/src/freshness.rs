@@ -68,7 +68,8 @@ impl StalenessReport {
         }
         if self.checked == 0 && self.unknown.is_empty() {
             out.push(format!(
-                "STALENESS: unknown — {db} records no indexed root to check"
+                "STALENESS: unknown — {} records no indexed root to check",
+                wicked_estate_store::display_spec(db)
             ));
         } else if out.is_empty() {
             out.push("STALENESS: 0 commits since last index".to_string());

@@ -342,10 +342,11 @@ impl KnowledgeEngine {
             .and_then(|v| v.parse::<u32>().ok());
         if !epoch.is_some_and(|e| e >= TEXT_REDACTION_EPOCH) && store.stats()?.node_count > 0 {
             use std::io::Write as _;
+            let shown = wicked_estate_store::display_spec(path);
             let _ = writeln!(
                 std::io::stderr(),
-                "REDACTION-PENDING: {path} holds text written before redaction; run \
-                 `wicked-estate redact-store --db {path}`"
+                "REDACTION-PENDING: {shown} holds text written before redaction; run \
+                 `wicked-estate redact-store --db {shown}`"
             );
         }
         Ok(Self::with_store(store))

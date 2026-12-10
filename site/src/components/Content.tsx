@@ -45,7 +45,8 @@ import type { CSSProperties, ReactNode, KeyboardEvent as ReactKeyboardEvent } fr
      .github/workflows/binaries.yml. Never "one binary".
    - Storage: the MCP server, memory and knowledge use local SQLite; a shared
      PostgreSQL code graph is an optional CLI build (--features postgres), and
-     the MCP server refuses team mode (docs/team-runtime.md).
+     the MCP server refuses team mode, except that an explicit --db outranks it:
+     the server then warns and serves the local store (docs/team-runtime.md).
    - The playground is scripted: it shows the shape of real answers, it never
      runs a query. Every datum below (BLAST, WHY, STACK, the order.paid edges,
      TIERS, TOOLSETS) is that scripted data; the scenes only re-show it.
@@ -1123,14 +1124,14 @@ function Storage() {
     ['Store', 'a local graph.db (one repo, or several with --repo)', 'a Postgres you host'],
     ['Writers', 'one writer, no daemon', 'the whole team, concurrently'],
     ['Setup', 'nothing to run', 'WICKED_RUNTIME=team and WICKED_STORE_URL, on a --features postgres build'],
-    ['MCP server', 'serves it', 'not yet; it refuses team mode rather than fall back'],
+    ['MCP server', 'serves it', 'not yet: it refuses team mode; with --db it warns and serves the local store'],
     ['Memory and knowledge', 'local SQLite', 'still local SQLite; not shared yet'],
   ]
   const mode = shared ? 'team' : 'solo'
   return (
     <Section id="storage">
       <Head n="04" label="Where it lives" title="Local by default." wide
-        sub={<>The CLI and the MCP server keep the graph, memory and knowledge in local SQLite, with no database server to run. <span className="sub-fine">A shared PostgreSQL code graph for a team is an optional CLI build; the MCP server, memory and knowledge do not use it yet.</span></>} />
+        sub={<>The CLI and the MCP server keep the graph, memory and knowledge in local SQLite, with no database server to run. <span className="sub-fine">A shared PostgreSQL code graph for a team is an optional CLI build; the MCP server, memory and knowledge do not use it yet. Given --db in team mode, the MCP server warns and serves the local store.</span></>} />
       <div className="seg-row" role="group" aria-label="Storage">
         <button type="button" className="seg" aria-pressed={!shared} data-on={!shared} onClick={() => setShared(false)}>SQLite · solo</button>
         <button type="button" className="seg" aria-pressed={shared} data-on={shared} onClick={() => setShared(true)}>PostgreSQL · team</button>

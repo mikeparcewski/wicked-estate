@@ -95,6 +95,14 @@ claude mcp add wicked-estate -s project -- wicked-estate-mcp --db "$PWD/.wicked-
 claude mcp list          # verify
 ```
 
+**Team runtime:** `--db` outranks `WICKED_RUNTIME=team`. Under team, every recipe on this page
+serves the local graph it names and warns (on stderr, in the `initialize` instructions and in the
+`tools/list` `_meta`). To have the team profile win, name the graph with
+`WICKED_ESTATE_DB` instead of `--db`, for example
+`claude mcp add wicked-estate -s project -e WICKED_ESTATE_DB="$PWD/.wicked-estate/graph.db" -- wicked-estate-mcp`.
+The server cannot serve the shared Postgres store yet, so that launch then refuses to start with a
+clear message ([team-runtime.md](team-runtime.md)).
+
 **Or a project `.mcp.json`** (repo root):
 
 ```json
@@ -102,7 +110,7 @@ claude mcp list          # verify
   "mcpServers": {
     "wicked-estate": {
       "command": "wicked-estate-mcp",
-      "args": ["--db", "${workspaceFolder}/.wicked-estate/graph.db"]
+      "args": ["--db", "${CLAUDE_PROJECT_DIR:-.}/.wicked-estate/graph.db"]
     }
   }
 }
