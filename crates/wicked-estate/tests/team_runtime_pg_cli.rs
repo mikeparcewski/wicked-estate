@@ -24,8 +24,7 @@ fn run(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
         .env_remove("WICKED_OTEL_ENDPOINT")
         .env_remove("WICKED_OTEL_HEADERS")
         .env_remove("WICKED_ESTATE_DB")
-        .env_remove("WICKED_STORE_URL")
-        .env_remove("WICKED_RUNTIME");
+        .env_remove("WICKED_STORE_URL");
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -73,23 +72,28 @@ fn a_postgres_store_url_is_never_printed() {
          export function callee() { return 1; }\n",
     )
     .unwrap();
-    let team = [
-        ("WICKED_RUNTIME", "team"),
+    // The team store is WICKED_STORE_URL alone: no WICKED_RUNTIME (D-6).
+    let team = [("WICKED_STORE_URL", url.as_str())];
+    let team_bare = [("WICKED_STORE_URL", bare.as_str())];
+    // crew/garden's hand-off: the same URL in WICKED_STORE_URL and WICKED_ESTATE_DB (padded here,
+    // as a templated env can be). It is the team store: served, with no warning.
+    let padded = format!(" {url}\n");
+    let crew_pin = [
         ("WICKED_STORE_URL", url.as_str()),
+        ("WICKED_ESTATE_DB", padded.as_str()),
     ];
-    let team_bare = [
-        ("WICKED_RUNTIME", "team"),
-        ("WICKED_STORE_URL", bare.as_str()),
-    ];
-    let cases: [Case; 9] = [
-        // The URL as an explicit --db, under the local profile.
+    let cases: [Case; 11] = [
+        // The URL as an explicit --db.
         (&["index", ".", "--db", &url], &[]),
         (&["stats", "--json", "--db", &url], &[]),
         (&["stats", "--db", &url], &[]),
-        // The URL through the team profile.
+        // The URL as the team store.
         (&["index", "."], &team),
         (&["stats"], &team),
         (&["traverse", "caller"], &team),
+        // crew/garden's identical Postgres pin.
+        (&["stats"], &crew_pin),
+        (&["traverse", "caller"], &crew_pin),
         // A store that refuses the connection: the command fails, the error names no URL.
         (&["stats", "--db", &refused], &[]),
         // A URL that names no schema: refused before any connection, the error names no URL.
@@ -122,6 +126,13 @@ fn a_postgres_store_url_is_never_printed() {
                 "{shown:?}: the store URL reached {name}"
             );
         }
+        if env == team.as_slice() || env == crew_pin.as_slice() {
+            assert!(
+                !stderr.contains("WARNING"),
+                "{shown:?}: the team store was warned about: {}",
+                stderr.replace(&secret, "<redacted>")
+            );
+        }
         if no_schema {
             assert!(
                 stderr.contains("?schema="),
@@ -137,6 +148,11 @@ fn a_postgres_store_url_is_never_printed() {
             );
         }
     }
+    // The team store runs never fell back to the local default graph.
+    assert!(
+        !dir.join(".wicked-estate").exists(),
+        "a team store run wrote the local default graph"
+    );
     // Bus events that could not be delivered land in the dead-letter file: no URL there either.
     let events = std::fs::read_to_string(dir.join("emit.ndjson")).unwrap_or_default();
     assert!(

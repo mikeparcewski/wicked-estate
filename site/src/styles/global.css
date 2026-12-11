@@ -826,8 +826,8 @@ html.motion-ok .td-lines li { animation: es-rise .26s var(--ease) calc(.08s + va
 .sd-proc { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; padding: 5px 8px; border: 1px solid var(--row-line); border-radius: 7px; }
 .sd-proc code { font-family: var(--font-mono); font-size: var(--text-caption); color: var(--ink); }
 .sd-proc small { font-size: var(--text-caption); color: var(--faint); }
-.sd-refuse { font-style: normal; font-size: var(--text-caption); color: var(--mem); visibility: hidden; opacity: 0; transition: opacity .3s var(--ease), visibility .3s; }
-.sd[data-mode="team"] .sd-refuse { visibility: visible; opacity: 1; }
+.sd-team { font-style: normal; font-size: var(--text-caption); color: var(--fdn-text); visibility: hidden; opacity: 0; transition: opacity .3s var(--ease), visibility .3s; }
+.sd[data-mode="team"] .sd-team { visibility: visible; opacity: 1; }
 .sd-dbs { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; }
 .sd-dbs--shared { flex: 1; flex-direction: column; flex-wrap: nowrap; align-items: center; justify-content: center; gap: 8px; text-align: center; }
 .sd-dbs--shared .cyl { white-space: nowrap; }

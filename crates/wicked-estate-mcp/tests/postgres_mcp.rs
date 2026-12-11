@@ -382,7 +382,7 @@ fn a_writable_server_serves_a_postgres_graph() {
 /// schema. It still answers from the graph, from a warm cache too. Then the store's DDL version is
 /// set stale and an index dropped, so a writable open would rewrite both: a `--readonly` server
 /// refuses that store through `open_readonly`'s DDL check (#730) and still writes nothing. Opened
-/// through the team profile (`WICKED_RUNTIME=team` + `WICKED_STORE_URL`), the other route to a spec.
+/// through the team store (`WICKED_STORE_URL` alone), the other route to a spec.
 #[test]
 fn a_readonly_server_writes_nothing_to_postgres() {
     let Some(url) = url() else { return };
@@ -415,10 +415,7 @@ fn a_readonly_server_writes_nothing_to_postgres() {
         call("ExportScope", export_args()),
         call("TraverseGraph", json!({ "symbol": "make" })),
     ];
-    let team = [
-        ("WICKED_RUNTIME", "team"),
-        ("WICKED_STORE_URL", spec.as_str()),
-    ];
+    let team = [("WICKED_STORE_URL", spec.as_str())];
     for _ in 0..2 {
         let r = run(home.path(), &["--readonly"], &team, &calls);
         for i in [2, 3, 4] {
