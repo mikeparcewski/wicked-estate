@@ -1922,7 +1922,7 @@ mod tests {
         for id in &ids {
             assert_eq!(links(&xedge, &id.0), 0, "{id}");
         }
-        eprintln!(
+        println!(
             "unlink pass: {UNLINK_PASS_CAP} entries ({} links) in {} ms, write included",
             3 * UNLINK_PASS_CAP,
             first.as_millis()
