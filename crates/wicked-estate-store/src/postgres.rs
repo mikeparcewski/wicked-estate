@@ -5191,7 +5191,29 @@ mod read_statement_timeout_tests {
         .map_err(st)
     }
 
-    const NAMED: &str = "statement timed out after 1 s on a read-only store";
+    const NAMED: &str = "statement timed out";
+    const BOUND: &str = "at most 1 s";
+
+    /// The bound-changing test and the one that relies on the constant never run at once.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// `url` with a connection default `statement_timeout`, spelled as wicked-core's bounded read
+    /// writes it (wicked-apps-core `open_graph_bounded`: `options[statement_timeout]=<ms>`).
+    fn with_default(url: &str, ms: u64) -> String {
+        let sep = if url.contains('?') { '&' } else { '?' };
+        format!("{url}{sep}options[statement_timeout]={ms}")
+    }
+
+    /// A pool of ONE connection on `url`, so every checkout is the same server session.
+    fn one_connection(url: &str) -> sqlx::PgPool {
+        rt_block(
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(Duration::from_secs(30))
+                .connect(url),
+        )
+        .expect("a one-connection pool")
+    }
 
     /// Sets the test-sized bound; dropping it (a panic included) restores the constant.
     struct TestBound;
@@ -5216,17 +5238,14 @@ mod read_statement_timeout_tests {
                 return;
             }
         };
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let schema =
             crate::PgSchema::parse(&format!("pgt_{}_stmt", std::process::id())).expect("schema");
         // The writable open creates the store; the stores under test then share one connection.
         drop(PostgresStore::open(&url, &schema).expect("create the store"));
-        let one = rt_block(
-            sqlx::postgres::PgPoolOptions::new()
-                .max_connections(1)
-                .acquire_timeout(Duration::from_secs(30))
-                .connect(&url),
-        )
-        .expect("a one-connection pool");
+        let one = one_connection(&url);
         let _bound = TestBound::set(1000);
         let mut writer = PostgresStore::with_pool(one.clone(), store_search_path(&schema), false);
         let reader = PostgresStore::with_pool(one.clone(), store_search_path(&schema), true);
@@ -5235,7 +5254,11 @@ mod read_statement_timeout_tests {
         let (t, pid) = session(&reader);
         assert_eq!(t, "1s", "a read-only checkout sets the bound");
         let err = sleep(&reader, 3.0).expect_err("a read past the bound must fail, not answer");
-        assert!(err.to_string().contains(NAMED), "named error, got: {err}");
+        let shown = err.to_string();
+        assert!(
+            shown.contains(NAMED) && shown.contains(BOUND),
+            "named error, got: {shown}"
+        );
 
         // A writer checked out after it, on the same session, has no bound.
         assert_eq!(
@@ -5301,7 +5324,11 @@ mod read_statement_timeout_tests {
         let err = answer
             .expect("a read behind a held lock must end within the bound")
             .expect_err("a stalled read must fail, never answer empty");
-        assert!(err.to_string().contains(NAMED), "named error, got: {err}");
+        let shown = err.to_string();
+        assert!(
+            shown.contains(NAMED) && shown.contains(BOUND),
+            "named error, got: {shown}"
+        );
 
         drop(reader);
         drop(writer);
@@ -5315,6 +5342,88 @@ mod read_statement_timeout_tests {
         })
         .expect("drop schema");
         rt_block(pool.close());
+        rt_block(one.close());
+    }
+
+    /// A connection opened with its own `statement_timeout` (wicked-core's lease read opens its
+    /// pool with 10 s, below its 12 s caller deadline) keeps it: a reader runs under the lower of
+    /// that and the read bound, and a writer goes back to it, never to 0 (estate#753 R-B).
+    #[test]
+    fn a_connections_own_statement_timeout_is_kept() {
+        let url = match std::env::var("TEST_POSTGRES_URL") {
+            Ok(u) => u,
+            Err(_) => {
+                eprintln!("read_statement_timeout_tests: TEST_POSTGRES_URL not set — skipping");
+                return;
+            }
+        };
+        // The constant (30 s) is the bound here.
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let schema =
+            crate::PgSchema::parse(&format!("pgt_{}_dflt", std::process::id())).expect("schema");
+        drop(PostgresStore::open(&url, &schema).expect("create the store"));
+        let path = store_search_path(&schema);
+        let read = |pool: &sqlx::PgPool| PostgresStore::with_pool(pool.clone(), path.clone(), true);
+        let write =
+            |pool: &sqlx::PgPool| PostgresStore::with_pool(pool.clone(), path.clone(), false);
+
+        // A 10 s default, below the read bound: everyone keeps 10 s.
+        let one = one_connection(&with_default(&url, 10_000));
+        let (reader, mut writer) = (read(&one), write(&one));
+        let (t, pid) = session(&reader);
+        assert_eq!(
+            t, "10s",
+            "a read-only checkout keeps a lower connection default"
+        );
+        assert_eq!(
+            session(&writer),
+            ("10s".to_string(), pid),
+            "a writer goes back to the connection default, not 0"
+        );
+        assert_eq!(session(&reader), ("10s".to_string(), pid));
+        writer.begin_batch().expect("begin batch");
+        assert_eq!(
+            session(&writer),
+            ("10s".to_string(), pid),
+            "a writer's batch keeps the connection default"
+        );
+        writer.commit_batch().expect("commit batch");
+        assert_eq!(
+            reader.read_snapshot(session).expect("read snapshot"),
+            ("10s".to_string(), pid),
+            "a read-only snapshot keeps a lower connection default"
+        );
+        drop((reader, writer));
+        rt_block(one.close());
+
+        // A 60 s default, above the read bound: a reader is cut to 30 s, a writer keeps 60 s.
+        let one = one_connection(&with_default(&url, 60_000));
+        let (reader, mut writer) = (read(&one), write(&one));
+        let (t, pid) = session(&reader);
+        assert_eq!(
+            t, "30s",
+            "a read-only checkout is never above the read bound"
+        );
+        assert_eq!(session(&writer), ("1min".to_string(), pid));
+        writer.begin_batch().expect("begin batch");
+        assert_eq!(session(&writer), ("1min".to_string(), pid));
+        writer.commit_batch().expect("commit batch");
+        assert_eq!(
+            reader.read_snapshot(session).expect("read snapshot"),
+            ("30s".to_string(), pid)
+        );
+        drop((reader, writer));
+        rt_block(async {
+            sqlx::raw_sql(&format!(
+                "DROP SCHEMA IF EXISTS {} CASCADE",
+                schema.quoted()
+            ))
+            .execute(&one)
+            .await
+        })
+        .expect("drop schema");
         rt_block(one.close());
     }
 }

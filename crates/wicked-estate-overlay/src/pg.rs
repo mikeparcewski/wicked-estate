@@ -902,12 +902,15 @@ mod statement_bound_tests {
         };
         let schema = PgSchema::parse(&format!("pgx_{}_stmt", std::process::id())).expect("schema");
         drop(PgXedgeStore::open(&url, &schema).expect("create the overlay"));
-        // A pool of ONE connection, so the write runs on the session bounded below.
+        // A pool of ONE connection, so the write runs on the session bounded below. It is opened
+        // with a 10 s default, spelled as wicked-core's bounded read writes it
+        // (`options[statement_timeout]=<ms>`): the write goes back to that, never to 0.
+        let sep = if url.contains('?') { '&' } else { '?' };
         let one = rt_block(
             sqlx::postgres::PgPoolOptions::new()
                 .max_connections(1)
                 .acquire_timeout(std::time::Duration::from_secs(30))
-                .connect(&url),
+                .connect(&format!("{url}{sep}options[statement_timeout]=10000")),
         )
         .expect("a one-connection pool");
         let store = PgXedgeStore {
@@ -947,8 +950,8 @@ mod statement_bound_tests {
             .expect("write");
         assert_eq!(write_pid, pid, "the write runs on the bounded session");
         assert_eq!(
-            t, "0",
-            "an unbounded write never keeps a session's statement bound"
+            t, "10s",
+            "an unbounded write runs under the connection's own default, never a session's bound"
         );
         drop(store);
         rt_block(
