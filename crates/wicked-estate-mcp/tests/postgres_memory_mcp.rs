@@ -86,6 +86,24 @@ impl Drop for Reap {
 /// and send `requests` (method, params) in order. Each answer must come within 60 s; stderr is
 /// drained as it is written, and the server is killed and reaped however the session ends.
 fn session(home: &Path, memory_spec: &str, args: &[&str], requests: &[(&str, Value)]) -> Session {
+    let knowledge = home.join("knowledge.db");
+    session_on(
+        home,
+        memory_spec,
+        knowledge.to_str().unwrap(),
+        args,
+        requests,
+    )
+}
+
+/// [`session`] with the knowledge store at `knowledge_spec`.
+fn session_on(
+    home: &Path,
+    memory_spec: &str,
+    knowledge_spec: &str,
+    args: &[&str],
+    requests: &[(&str, Value)],
+) -> Session {
     let child = Command::new(env!("CARGO_BIN_EXE_wicked-estate-mcp"))
         .args(["--db", home.join("graph.db").to_str().unwrap()])
         .args(args)
@@ -95,7 +113,7 @@ fn session(home: &Path, memory_spec: &str, args: &[&str], requests: &[(&str, Val
         .stderr(Stdio::piped())
         .env("WICKED_HOME", home)
         .env("WICKED_MEMORY_DB", memory_spec)
-        .env("WICKED_KNOWLEDGE_DB", home.join("knowledge.db"))
+        .env("WICKED_KNOWLEDGE_DB", knowledge_spec)
         .env("WICKED_XEDGE_DB", home.join("xedge.db"))
         .env_remove("WICKED_ESTATE_DB")
         .env_remove("WICKED_OTEL_ENDPOINT")
@@ -468,4 +486,62 @@ fn a_knowledge_approval_is_refused_when_memory_is_shared_and_knowledge_is_local(
         !local.contains("zqrefunds"),
         "the local knowledge store got the approval: {local}"
     );
+}
+
+/// C9 with #740: memory AND knowledge on the team Postgres store, the team-mode journey. Host A
+/// files a knowledge proposal, host B approves it (promoted, not refused), and host A recalls
+/// the approved knowledge from the shared knowledge store.
+#[test]
+fn a_knowledge_approval_applies_when_memory_and_knowledge_are_both_on_postgres() {
+    let Some(url) = team_url("both_pg") else {
+        return;
+    };
+    let mem = spec(&url, &fresh_schema("both_mem"));
+    let know = spec(&url, &fresh_schema("both_know"));
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let submitted = session_on(
+        a.path(),
+        &mem,
+        &know,
+        &[],
+        &[call(
+            "proposal.submit",
+            json!({ "kind_type": "knowledge",
+                    "payload": { "content": "zqteam refunds over 500 need a manager",
+                                 "source": "docs/refunds.md" } }),
+        )],
+    );
+    let pid = submitted.tool(0).expect("submit")["id"]
+        .as_str()
+        .expect("proposal id")
+        .to_string();
+    let approved = session_on(
+        b.path(),
+        &mem,
+        &know,
+        &[],
+        &[call("proposal.approve", json!({ "id": pid }))],
+    );
+    let outcome = approved
+        .tool(0)
+        .expect("host B approves a knowledge proposal on shared stores")
+        .to_string();
+    assert!(outcome.contains("promoted"), "promoted: {outcome}");
+    let recalled = session_on(
+        a.path(),
+        &mem,
+        &know,
+        &[],
+        &[call(
+            "knowledge.recall",
+            json!({ "query": "zqteam refunds" }),
+        )],
+    );
+    let found = recalled.tool(0).expect("knowledge.recall").to_string();
+    assert!(
+        found.contains("zqteam refunds over 500"),
+        "host A recalls the knowledge host B approved: {found}"
+    );
+    assert_no_local_memory(a.path());
+    assert_no_local_memory(b.path());
 }
