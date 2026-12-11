@@ -301,7 +301,10 @@ fn knowledge_migrates_with_zero_loss_and_a_rerun_copies_nothing() {
     assert_eq!(counts(&s, "edges", "copied"), want_edges.len() as u64);
     assert_eq!(counts(&s, "embeddings", "copied"), want_vectors as u64);
     assert_eq!(s["verified"], json!(true), "{s}");
-    assert!(!dir.join("decoy.db").exists(), "WICKED_ESTATE_DB is not a target");
+    assert!(
+        !dir.join("decoy.db").exists(),
+        "WICKED_ESTATE_DB is not a target"
+    );
 
     // Zero loss, read back from the team store: every node, edge, vector and symbol epoch.
     let target = pg_store(&url);
