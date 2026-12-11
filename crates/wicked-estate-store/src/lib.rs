@@ -22,6 +22,9 @@ macro_rules! eprintln {
 pub mod domain;
 mod pg_spec;
 pub mod sqlite;
+/// Test support for other crates' tests: a fault-injecting store (wicked-estate#754).
+#[cfg(feature = "test-support")]
+pub mod testing;
 pub mod writer_lock;
 pub use domain::DomainStore;
 pub use pg_spec::{PgSchema, PgStoreKind, split_pg_spec, store_key};

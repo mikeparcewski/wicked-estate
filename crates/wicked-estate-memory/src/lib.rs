@@ -1545,6 +1545,84 @@ mod tests {
         }
     }
 
+    /// wicked-estate#754: when the read that hydrates a recalled item fails, recall is that
+    /// error, never the item with a blank scope, no kind and created_at 0. Both mappings: the
+    /// budget-packed one (`recall`) and the top-k one (`recall_ranked`).
+    #[test]
+    fn a_failed_hydration_read_is_the_store_error_not_a_blank_item() {
+        use wicked_estate_store::SqliteStore;
+        use wicked_estate_store::testing::{Fault, FaultyStore};
+        let (store, fault) = FaultyStore::new(SqliteStore::in_memory().unwrap());
+        let mut eng = MemoryEngine::with_backend(Box::new(store), ":memory:").unwrap();
+        let scope = Scope::root();
+        eng.capture(&Memory::new(
+            MemKind::Fact,
+            Tier::Semantic,
+            scope.clone(),
+            "billing uses Stripe",
+            1,
+        ))
+        .unwrap();
+        let want = Fault::error("get_node").to_string();
+
+        // Packed (`recall`): the ranking's reads pass, then the hydrating read in the packing
+        // (the last node read of the call) fails.
+        fault.fail("get_node", usize::MAX);
+        let ok = eng
+            .recall("billing", ScopeFilter::Ancestors(&scope), &[], 4000, 1)
+            .unwrap();
+        assert_eq!(ok.len(), 1);
+        let reads = fault.seen();
+        assert!(reads >= 1, "the packed recall reads nodes");
+        fault.fail("get_node", reads - 1);
+        // Both mappings' outcomes, so one run shows each one that answers past the failure.
+        let mut outcomes = Vec::new();
+        let packed = eng.recall("billing", ScopeFilter::Ancestors(&scope), &[], 4000, 1);
+        assert!(fault.fired() > 0, "the hydrating read ran");
+        outcomes.push((
+            "packed",
+            packed
+                .map(|items| items.iter().map(|r| r.scope.clone()).collect::<Vec<_>>())
+                .map_err(|e| e.to_string()),
+        ));
+
+        // Top-k: the hydrating read after the ranking fails (the ranking's own reads pass).
+        fault.fail("get_node", usize::MAX);
+        let ok = eng
+            .recall_ranked(
+                "billing",
+                ScopeFilter::Ancestors(&scope),
+                &[],
+                1,
+                1,
+                RecallMode::Hybrid,
+            )
+            .unwrap();
+        assert_eq!(ok.len(), 1);
+        let reads = fault.seen();
+        assert!(reads >= 1, "the top-k recall reads nodes");
+        fault.fail("get_node", reads - 1);
+        let top_k = eng.recall_ranked(
+            "billing",
+            ScopeFilter::Ancestors(&scope),
+            &[],
+            1,
+            1,
+            RecallMode::Hybrid,
+        );
+        assert!(fault.fired() > 0, "the hydrating read ran");
+        outcomes.push((
+            "top-k",
+            top_k
+                .map(|items| items.iter().map(|r| r.scope.clone()).collect::<Vec<_>>())
+                .map_err(|e| e.to_string()),
+        ));
+        assert_eq!(
+            outcomes,
+            vec![("packed", Err(want.clone())), ("top-k", Err(want))]
+        );
+    }
+
     #[test]
     fn with_backend_constructor_is_backend_agnostic() {
         // The M-PG path: construct the engine over an explicit `Box<dyn DomainStore>` (a PostgresStore

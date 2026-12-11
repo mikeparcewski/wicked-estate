@@ -60,7 +60,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "io
 sqlx = { version = "0.8", features = ["postgres", "runtime-tokio-rustls"], optional = true }
 
 [dev-dependencies]
-wicked-estate-store = { workspace = true }
+# `test-support`: the fault-injecting store wrapper (`testing::FaultyStore`), wicked-estate#754.
+wicked-estate-store = { workspace = true, features = ["test-support"] }
 # The knowledge tests' SQLite/Postgres backend switch (C8: `WICKED_TEST_KNOWLEDGE_BACKEND`).
 wicked-estate-knowledge = { path = "../wicked-estate-knowledge", version = "0.40.0", features = ["test-support"] }
 tempfile = "3"

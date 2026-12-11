@@ -8669,6 +8669,93 @@ mod tests {
         assert!(!r.diagnostics.iter().any(|d| d.starts_with("NAME-MISS")));
     }
 
+    /// wicked-estate#754: a name miss whose suggestion read FAILS is that store error, never a
+    /// miss with no suggestions (an answer built past a failed read). A plain miss stays `Ok` (R1).
+    #[test]
+    fn a_failed_suggestion_read_is_the_store_error_not_an_empty_miss() {
+        use wicked_estate_store::testing::{Fault, FaultyStore};
+        let cases: Vec<(&str, Box<dyn RetrievalTool>, Value)> = vec![
+            (
+                "SearchEntity",
+                Box::new(SearchEntity),
+                json!({"name": "caler_fn"}),
+            ),
+            (
+                "TraverseGraph",
+                Box::new(TraverseGraph),
+                json!({"symbol": "caler_fn"}),
+            ),
+            (
+                "Path",
+                Box::new(Path),
+                json!({"from": "caller_fn", "to": "lef_fn"}),
+            ),
+            (
+                "BlastRadius",
+                Box::new(BlastRadius),
+                json!({"symbol": "caler_fn"}),
+            ),
+            ("Lineage", Box::new(Lineage), json!({"symbol": "caler_fn"})),
+            (
+                "ContextPack",
+                Box::new(ContextPack),
+                json!({"name": "midle_fn"}),
+            ),
+            (
+                "ContextBundle query",
+                Box::new(ContextBundle),
+                json!({"query": "caler_fn"}),
+            ),
+            (
+                "ContextBundle symbol",
+                Box::new(ContextBundle),
+                json!({"symbol": "caler_fn"}),
+            ),
+        ];
+        let want = Fault::error("find_symbols_by_name_prefix").to_string();
+        // Every site's outcome, so one run shows each one that answers past the failure.
+        let mut answered_ok = Vec::new();
+        for (name, tool, req) in cases {
+            let (store, fault) = FaultyStore::new(fixture_store());
+            fault.fail("find_symbols_by_name_prefix", 0);
+            let got = tool.invoke(&store, &req);
+            assert!(fault.fired() > 0, "{name}: the suggestion read ran");
+            match got {
+                Err(e) => assert_eq!(e.to_string(), want, "{name}"),
+                Ok(r) => answered_ok.push(format!("{name}: {}", r.content)),
+            }
+        }
+        assert!(
+            answered_ok.is_empty(),
+            "a failed suggestion read answered Ok: {answered_ok:#?}"
+        );
+    }
+
+    /// wicked-estate#754: PageRank is the one enrichment that keeps its answer when its read fails
+    /// (R1), and it says so: `top_by_pagerank` stays absent and a diagnostic names the error.
+    /// NEGATIVE CONTROL: the ranking was dropped with no word of why.
+    #[test]
+    fn a_failed_ranking_read_is_marked_not_silently_absent() {
+        use wicked_estate_store::testing::FaultyStore;
+        let (store, fault) = FaultyStore::new(fixture_store());
+        fault.fail("all_edges", 0);
+        let r = BlastRadius
+            .invoke(&store, &json!({"symbol": "leaf_fn"}))
+            .expect("ranking is an enrichment: the blast radius still answers");
+        assert!(fault.fired() > 0, "the ranking read ran");
+        let summary = &r.content["summary"];
+        assert!(summary.get("top_by_pagerank").is_none(), "{summary}");
+        let want = format!(
+            "RANKING-UNAVAILABLE: {}",
+            wicked_estate_store::testing::Fault::error("all_edges")
+        );
+        assert!(
+            r.diagnostics.iter().any(|d| d == &want),
+            "the diagnostic names the error: {:?}",
+            r.diagnostics
+        );
+    }
+
     /// #358 (codex review of #367): ContextBundle is the context tool MCP exposes; a seed that
     /// resolves to nothing is a labelled miss there too.
     #[test]

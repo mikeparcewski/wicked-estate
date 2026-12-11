@@ -27,6 +27,10 @@ fastembed = { version = "5", optional = true }
 # it at any model2vec model via CI_MODEL2VEC_MODEL. Pulls only safetensors + hf-hub.
 model2vec-rs = { version = "0.2", optional = true }
 
+[dev-dependencies]
+# The fault-injecting store (wicked-estate#754).
+wicked-estate-store = { workspace = true, features = ["test-support"] }
+
 [features]
 # Enable real semantic embeddings. Pick a tier (both may be enabled; FastEmbedder wins at runtime):
 fastembed = ["dep:fastembed"]       # contextual ONNX/BGE — heaviest, highest quality

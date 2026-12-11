@@ -25,3 +25,5 @@ test-support = []
 [dev-dependencies]
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+# The fault-injecting store wrapper (`testing::FaultyStore`), wicked-estate#754.
+wicked-estate-store = { path = "../wicked-estate-store", version = "0.40.0", features = ["pool", "test-support"] }

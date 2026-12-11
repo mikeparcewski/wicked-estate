@@ -40,6 +40,8 @@ pool = ["dep:async-trait", "dep:deadpool", "dep:tokio"]
 #        cargo test  -p wicked-estate-store --features postgres
 # Set TEST_POSTGRES_URL to run the conformance test against a real Postgres instance.
 postgres = ["dep:sqlx", "dep:tokio"]
+# Test support for other crates' tests (`testing::FaultyStore`). Never enabled by a release build.
+test-support = []
 
 [dev-dependencies]
 tempfile = "3"
