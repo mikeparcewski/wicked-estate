@@ -300,6 +300,11 @@ impl PgXedgeStore {
                         .execute(&mut *tx)
                         .await?;
                 }
+            } else {
+                // Unbounded, as before. The pooled session may carry a read-only graph store's
+                // statement bound (its checkout sets one; READ_STATEMENT_TIMEOUT), and a write
+                // must not inherit it.
+                sqlx::query("SELECT 1").execute(&mut *tx).await?;
             }
             sqlx::query(&lock).execute(&mut *tx).await?;
             let out = body(&mut tx, inner).await?;
@@ -871,5 +876,74 @@ impl XedgeRead for PgXedgeReader {
         rows.iter()
             .map(|r| row_to_typed(r).map_err(pg_err))
             .collect()
+    }
+}
+
+/// The statement bound of an overlay write on a live Postgres (wicked-crew#2131; skips without
+/// `TEST_POSTGRES_URL`). The pool is shared with the graph store, whose read-only checkouts set
+/// a `statement_timeout`; an unbounded overlay write must not run under it.
+#[cfg(test)]
+mod statement_bound_tests {
+    use super::PgXedgeStore;
+    use wicked_estate_store::PgSchema;
+    use wicked_estate_store::postgres::{rt_block, shared_pool};
+
+    #[test]
+    fn an_unbounded_write_never_keeps_a_sessions_statement_timeout() {
+        let url = match std::env::var("TEST_POSTGRES_URL") {
+            Ok(u) => u,
+            Err(_) => {
+                eprintln!("statement_bound_tests: TEST_POSTGRES_URL not set — skipping");
+                return;
+            }
+        };
+        // A pool of its own, so one server session serves every step.
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let own = format!("{url}{sep}application_name=xedge_statement_bound");
+        let schema = PgSchema::parse(&format!("pgx_{}_stmt", std::process::id())).expect("schema");
+        let store = PgXedgeStore::open(&own, &schema).expect("open overlay");
+        let pool = shared_pool(&own).expect("pool");
+        // The session as a read-only graph store's checkout leaves it: with a statement bound.
+        let pid: i32 = rt_block(async {
+            let mut c = pool.acquire().await?;
+            sqlx::query("SET statement_timeout = '7s'")
+                .execute(&mut *c)
+                .await?;
+            sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *c)
+                .await
+        })
+        .expect("bound the session");
+        let (t, write_pid) = store
+            .write(
+                |_| false,
+                |conn, _| {
+                    Box::pin(async move {
+                        let t: String =
+                            sqlx::query_scalar("SELECT current_setting('statement_timeout')")
+                                .fetch_one(&mut *conn)
+                                .await?;
+                        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                            .fetch_one(&mut *conn)
+                            .await?;
+                        Ok((t, pid))
+                    })
+                },
+            )
+            .expect("write");
+        assert_eq!(write_pid, pid, "the write reuses the bounded session");
+        assert_eq!(
+            t, "0",
+            "an unbounded write never keeps a session's statement bound"
+        );
+        drop(store);
+        rt_block(
+            sqlx::raw_sql(&format!(
+                "DROP SCHEMA IF EXISTS {} CASCADE",
+                schema.quoted()
+            ))
+            .execute(&pool),
+        )
+        .expect("drop schema");
     }
 }

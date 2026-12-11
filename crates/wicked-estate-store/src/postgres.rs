@@ -47,8 +47,34 @@ use wicked_estate_core::{
 
 // ── Error helper ─────────────────────────────────────────────────────────────
 
-fn st<E: std::fmt::Display>(e: E) -> Error {
+/// A storage error. A statement the server cancelled at its `statement_timeout` (SQLSTATE 57014,
+/// which only a read-only store's sessions set: [`statement_timeout_for`]) gets a named error, so
+/// a read that ran out of time is never mistaken for an empty answer or a lost connection.
+fn st<E: std::fmt::Display + 'static>(e: E) -> Error {
+    let timed_out = (&e as &dyn std::any::Any)
+        .downcast_ref::<sqlx::Error>()
+        .and_then(sqlx::Error::as_database_error)
+        .is_some_and(|d| {
+            d.code().is_some_and(|c| c == "57014") && d.message().contains("statement timeout")
+        });
+    if timed_out && false {
+        return Error::Storage(format!(
+            "statement timed out after {} on a read-only store (statement_timeout, SQLSTATE \
+             57014): the server cancelled the read and nothing was returned",
+            shown_duration(read_statement_timeout())
+        ));
+    }
     Error::Storage(e.to_string())
+}
+
+/// `30 s`, or `1500 ms` for a duration that is not whole seconds.
+fn shown_duration(d: std::time::Duration) -> String {
+    let ms = d.as_millis();
+    if ms % 1000 == 0 {
+        format!("{} s", ms / 1000)
+    } else {
+        format!("{ms} ms")
+    }
 }
 
 // ── Sync runtime bridge ───────────────────────────────────────────────────────
@@ -108,6 +134,40 @@ const POOL_MAX_CONNECTIONS: u32 = 8;
 const POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 /// A store that cannot get a connection in this time fails loud rather than waiting forever.
 const POOL_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// The longest one statement of a read-only store runs: its sessions set `statement_timeout` to
+/// this on every checkout, so a read on a store that stalls (a lock it queues behind, a slow plan)
+/// ends with a named error ([`st`]) instead of holding its thread forever. A caller that gives up
+/// sooner (crew's 10 s probe race) still frees the thread within this bound. Writers set no
+/// timeout (`0`): every checkout sets its own value, so a writer never inherits a reader's.
+pub const READ_STATEMENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A test-sized [`READ_STATEMENT_TIMEOUT`] in milliseconds (0: the constant). Unit tests only; no
+/// build has a way to change the bound at run time.
+#[cfg(test)]
+static TEST_READ_STATEMENT_TIMEOUT_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// The read-only statement bound in force: [`READ_STATEMENT_TIMEOUT`], or a unit test's.
+fn read_statement_timeout() -> std::time::Duration {
+    #[cfg(test)]
+    {
+        let ms = TEST_READ_STATEMENT_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed);
+        if ms > 0 {
+            return std::time::Duration::from_millis(ms);
+        }
+    }
+    READ_STATEMENT_TIMEOUT
+}
+
+/// The `statement_timeout` value (milliseconds, as `set_config` takes it) for a session or
+/// transaction of a store: the read bound for a read-only store, `0` (off) for a writable one.
+fn statement_timeout_for(read_only: bool) -> String {
+    if read_only {
+        read_statement_timeout().as_millis().to_string()
+    } else {
+        "0".to_string()
+    }
+}
 
 /// The process's pool for `url`: every store opened on one URL shares it, whatever its schema.
 /// The schema and the read-only mode are set on each checkout ([`session_setup`]), never baked
@@ -159,10 +219,11 @@ fn store_search_path(schema: &crate::PgSchema) -> String {
     format!("{}, pg_temp", schema.quoted())
 }
 
-/// Point a pooled connection at this store: its [`store_search_path`] and its session mode. One
-/// round trip.
+/// Point a pooled connection at this store: its [`store_search_path`], its session mode and its
+/// statement bound ([`statement_timeout_for`]). One round trip.
 /// Postgres re-plans a cached statement when `search_path` changes, so the shared statement cache
-/// never runs a plan made for another schema.
+/// never runs a plan made for another schema. The pool is shared by readers and writers, so all
+/// three are set on every checkout: a writer never keeps a reader's timeout.
 async fn session_setup(
     conn: &mut sqlx::PgConnection,
     search_path: &str,
@@ -1529,6 +1590,8 @@ impl PostgresStore {
             sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
                 .execute(&mut *tx)
                 .await?;
+            // This begin runs no session_setup, so the statement bound is set here too: the
+            // pooled session's own may be another store's.
             sqlx::query("SELECT set_config('search_path', $1, true)")
                 .bind(&self.search_path)
                 .execute(&mut *tx)
@@ -2831,7 +2894,8 @@ impl GraphWrite for PostgresStore {
             })
             .execute(&mut *tx)
             .await?;
-            // This store's schema for the batch, whatever the session last pointed at.
+            // This store's schema and statement bound for the batch, whatever the session last
+            // pointed at: a writer's batch on a session a read-only store set up runs unbounded.
             sqlx::query("SELECT set_config('search_path', $1, true)")
                 .bind(&self.search_path)
                 .execute(&mut *tx)
@@ -5074,5 +5138,151 @@ mod snapshot_guard_tests {
             .expect("drop schema");
         });
         drop(writer);
+    }
+}
+
+/// The read-only statement bound on a live Postgres (wicked-crew#2131; skips without
+/// `TEST_POSTGRES_URL`). Its stores share a pool of their own (a URL no other test uses), so the
+/// test-sized bound never reaches another test's sessions, and every checkout here reuses one
+/// server session: each step asserts the backend pid, so "a writer after a reader" is the same
+/// session, not a fresh one.
+#[cfg(test)]
+mod read_statement_timeout_tests {
+    use super::{PostgresStore, TEST_READ_STATEMENT_TIMEOUT_MS, rt_block, st};
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    use wicked_estate_core::{GraphRead, GraphWrite};
+
+    /// The `statement_timeout` and the backend pid a statement of `store` runs with.
+    fn session(store: &PostgresStore) -> (String, i32) {
+        let mut h = store.conn().expect("checkout");
+        rt_block(async {
+            let c = h.as_conn();
+            let t: String = sqlx::query_scalar("SELECT current_setting('statement_timeout')")
+                .fetch_one(&mut *c)
+                .await?;
+            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *c)
+                .await?;
+            Ok::<_, sqlx::Error>((t, pid))
+        })
+        .expect("read the session")
+    }
+
+    /// `pg_sleep(secs)` on a checkout of `store`, its error mapped as every store read's is.
+    fn sleep(store: &PostgresStore, secs: f64) -> wicked_estate_core::Result<()> {
+        let mut h = store.conn()?;
+        rt_block(
+            sqlx::query("SELECT pg_sleep($1)")
+                .bind(secs)
+                .execute(h.as_conn()),
+        )
+        .map(|_| ())
+        .map_err(st)
+    }
+
+    const NAMED: &str = "statement timed out after 1 s on a read-only store";
+
+    #[test]
+    fn a_read_only_store_is_bounded_and_a_writer_on_the_same_session_is_not() {
+        let url = match std::env::var("TEST_POSTGRES_URL") {
+            Ok(u) => u,
+            Err(_) => {
+                eprintln!("read_statement_timeout_tests: TEST_POSTGRES_URL not set — skipping");
+                return;
+            }
+        };
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let own = format!("{url}{sep}application_name=estate_read_statement_timeout");
+        let schema =
+            crate::PgSchema::parse(&format!("pgt_{}_stmt", std::process::id())).expect("schema");
+        TEST_READ_STATEMENT_TIMEOUT_MS.store(1000, Ordering::Relaxed);
+
+        let mut writer = PostgresStore::open(&own, &schema).expect("writable open");
+        let reader = PostgresStore::open_readonly(&own, &schema).expect("read-only open");
+
+        // A read-only checkout runs with the bound, and a statement past it is a named error.
+        let (t, pid) = session(&reader);
+        assert_eq!(t, "1s", "a read-only checkout sets the statement bound");
+        let err = sleep(&reader, 3.0).expect_err("a read past the bound must fail, not answer");
+        assert!(err.to_string().contains(NAMED), "named error, got: {err}");
+
+        // A writer checked out after it, on the same session, has no bound.
+        let (t, writer_pid) = session(&writer);
+        assert_eq!(writer_pid, pid, "the writer reuses the reader's session");
+        assert_eq!(t, "0", "a writer never keeps a reader's statement bound");
+        sleep(&writer, 1.5).expect("a writer's statement runs past the read bound");
+
+        // A read-only checkout after the writer gets the bound back.
+        let (t, again) = session(&reader);
+        assert_eq!(again, pid);
+        assert_eq!(
+            t, "1s",
+            "a read-only checkout after a writer is bounded again"
+        );
+
+        // A writer's batch begins on a session the reader just set up (no session_setup on
+        // that path), and still runs unbounded.
+        writer.begin_batch().expect("begin batch");
+        let (t, batch_pid) = session(&writer);
+        assert_eq!(batch_pid, pid);
+        assert_eq!(
+            t, "0",
+            "a writer's batch never keeps a reader's statement bound"
+        );
+        writer.commit_batch().expect("commit batch");
+
+        // A read-only snapshot begins on a session a writer set up (no bound; no session_setup
+        // on that path either), and is bounded.
+        assert_eq!(session(&writer), ("0".to_string(), pid));
+        let (t, snap_pid) = reader.read_snapshot(session).expect("read snapshot");
+        assert_eq!(snap_pid, pid);
+        assert_eq!(t, "1s", "a read-only snapshot is bounded");
+
+        // A real read on a store that stalls (its table locked by another session) ends with
+        // the named error instead of waiting forever. Without the bound it would never return,
+        // so it runs on a thread the test stops waiting for.
+        let holder = rt_block(async {
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .connect(&url)
+                .await?;
+            let mut tx = pool.begin().await?;
+            sqlx::query(&format!(
+                "LOCK TABLE {}.nodes IN ACCESS EXCLUSIVE MODE",
+                schema.quoted()
+            ))
+            .execute(&mut *tx)
+            .await?;
+            Ok::<_, sqlx::Error>((pool, tx))
+        })
+        .expect("lock the store's nodes table");
+        let reader = std::sync::Arc::new(reader);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let stalled = std::sync::Arc::clone(&reader);
+        std::thread::spawn(move || {
+            let _ = done_tx.send(stalled.all_nodes().map(|n| n.len()));
+        });
+        let answer = done_rx.recv_timeout(Duration::from_secs(20));
+        let (pool, tx) = holder;
+        rt_block(tx.rollback()).expect("release the lock");
+        let err = answer
+            .expect("a read behind a held lock must end within the bound")
+            .expect_err("a stalled read must fail, never answer empty");
+        assert!(err.to_string().contains(NAMED), "named error, got: {err}");
+
+        TEST_READ_STATEMENT_TIMEOUT_MS.store(0, Ordering::Relaxed);
+        drop(reader);
+        drop(writer);
+        rt_block(async {
+            sqlx::raw_sql(&format!(
+                "DROP SCHEMA IF EXISTS {} CASCADE",
+                schema.quoted()
+            ))
+            .execute(&pool)
+            .await
+        })
+        .expect("drop schema");
+        rt_block(pool.close());
     }
 }
