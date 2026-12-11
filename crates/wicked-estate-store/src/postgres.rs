@@ -22,7 +22,7 @@
 //!   an f32-epsilon tolerance (see `graph_store_suite`'s annotation block).
 //! - `TEXT` for JSON columns (same round-trip fidelity as SQLite)
 //! - No zstd compression for content — Postgres applies page-level compression internally
-//! - Ranked text search (wicked-estate X1, operator ruling D-5): a generated `search_tsv` column
+//! - Ranked text search (wicked-estate X1, operator ruling D-5): a generated `search_tsv2` column
 //!   over name / signature / doc with a GIN index, ranked by `ts_rank_cd`. That is NOT BM25 (the
 //!   SQLite store's FTS5 ranker): the two agree on the orders `conformance::text_search_suite`
 //!   pins, not on every score. No extension is needed. When an admin has installed `pg_trgm`
@@ -559,20 +559,20 @@ const SCOPE_HEAD_CHARS: usize = 256;
 
 /// The token separators of the text search: every ASCII character that is not a letter or digit
 /// (FTS5's unicode61 separators, ASCII part). Non-ASCII text goes to Postgres' parser as is. The
-/// generated `search_tsv` column in [`SCHEMA`] spells the same class; a unit test pins that.
+/// generated `search_tsv2` column in [`SCHEMA`] spells the same class; a unit test pins that.
 const TOKEN_SPLIT: &str = r"[\x01-\x2f\x3a-\x40\x5b-\x60\x7b-\x7f]+";
 
 /// A text query matches a node when the phrase occurs inside ONE field: the whole vector is
 /// searched first (that uses the GIN index), then each field's weight on its own.
-const TEXT_HIT: &str = "(n.search_tsv @@ q.q AND (ts_filter(n.search_tsv, '{a}') @@ q.q \
-     OR ts_filter(n.search_tsv, '{b}') @@ q.q OR ts_filter(n.search_tsv, '{c}') @@ q.q))";
+const TEXT_HIT: &str = "(n.search_tsv2 @@ q.q AND (ts_filter(n.search_tsv2, '{a}') @@ q.q \
+     OR ts_filter(n.search_tsv2, '{b}') @@ q.q OR ts_filter(n.search_tsv2, '{c}') @@ q.q))";
 
 /// How a [`PostgresStore`] answers a text query (operator ruling D-5). Fixed when the store opens
 /// and reported by [`PostgresStore::search_mode`]: installing or dropping `pg_trgm` changes it
 /// for processes started afterwards, never under a running one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchMode {
-    /// The baseline, on any Postgres with no extension: the `search_tsv` phrase match, ranked by
+    /// The baseline, on any Postgres with no extension: the `search_tsv2` phrase match, ranked by
     /// `ts_rank_cd` (cover density with log-length normalization; not BM25).
     Tsvector,
     /// The baseline plus a fuzzy name leg from `pg_trgm` (installed in `schema`): names that
@@ -625,7 +625,7 @@ async fn pg_trgm_schema<'e, E: sqlx::PgExecutor<'e>>(ex: E) -> sqlx::Result<Opti
 /// test's `EXPLAIN `). One statement
 /// for every query shape: `kinds`, `language`, `scope_prefix` and `limit` are all SQL predicates,
 /// so the limit cuts the filtered, ordered list. A `text` query is the [`TEXT_HIT`] phrase match
-/// over `search_tsv` (name / signature / doc only, never the stored JSON), ordered by
+/// over `search_tsv2` (name / signature / doc only, never the stored JSON), ordered by
 /// `ts_rank_cd` and then symbol; `exact_name` does not apply to it, as on SQLite. In
 /// [`SearchMode::TsvectorTrgm`] the fuzzy name leg's rows follow every phrase match, ordered by
 /// `word_similarity`; an empty text gets no fuzzy leg (its `%%` pattern would match every name).
@@ -703,7 +703,7 @@ fn symbol_query(
     if let Some(text) = &query.text {
         // Equal field weights, as FTS5's bm25() without weights; normalization 1 divides by
         // 1 + log(length), so at one match a short node ranks above a long one.
-        let rank = "ts_rank_cd('{1,1,1,1}', n.search_tsv, q.q, 1)";
+        let rank = "ts_rank_cd('{1,1,1,1}', n.search_tsv2, q.q, 1)";
         qb.push(" ORDER BY ");
         match &trgm {
             None => {
@@ -952,18 +952,25 @@ CREATE INDEX IF NOT EXISTS idx_nodes_scope_head ON nodes ((left(scope, 256)) COL
 -- can be held to one field, as FTS5 holds it to one column. ASCII punctuation (the class is
 -- TOKEN_SPLIT below) becomes a space first, so `prompt_submit.py` is the tokens prompt, submit,
 -- py, as FTS5's unicode61 splits it; Postgres' own parser would keep it as one file-name token.
--- Each field is capped at 10922 characters: at most 5461 tokens each, so the three together stay
--- within tsvector's 16383 positions (a phrase near the end of the doc keeps distinct positions)
--- and far under its 1 MB size, so an oversized doc comment can never fail a node write. The JSON
--- escape \u0000 (a NUL, which the TEXT column holds but jsonb refuses anywhere in a document)
--- is read as \uFFFD; the replacement keeps the JSON valid whatever precedes it. Adding the
--- column rewrites an existing nodes table once, on the first writer open after an upgrade.
-ALTER TABLE nodes ADD COLUMN IF NOT EXISTS search_tsv tsvector GENERATED ALWAYS AS (
-  setweight(to_tsvector('simple'::regconfig, regexp_replace(left(name, 10922), '[\x01-\x2f\x3a-\x40\x5b-\x60\x7b-\x7f]+', ' ', 'g')), 'A')
+-- Each field is capped so no node write can fail on tsvector's 1 MB limit (on its lexemes and
+-- positions: at most 4 bytes per character of input, reached by distinct one-character words).
+-- The name holds a knowledge chunk, note or memory whole, so it is read up to 200000 characters
+-- (#745; 800 KB at worst). Signature and doc are read up to 10922 characters each (88 KB at worst
+-- together), so a code node's three fields stay within tsvector's 16383 positions and a phrase
+-- near the end of its doc keeps distinct positions. The JSON escape \u0000 (a NUL, which the TEXT
+-- column holds but jsonb refuses anywhere in a document) is read as \uFFFD; the replacement keeps
+-- the JSON valid whatever precedes it.
+-- Postgres 16 cannot change a generated column's expression, so the column's name carries its
+-- version: search_tsv (name read to 10922 characters) is dropped, with its GIN index, and
+-- search_tsv2 added. Adding it rewrites an existing nodes table once, on the first writable open
+-- after an upgrade, holding the table's lock until done.
+ALTER TABLE nodes DROP COLUMN IF EXISTS search_tsv;
+ALTER TABLE nodes ADD COLUMN IF NOT EXISTS search_tsv2 tsvector GENERATED ALWAYS AS (
+  setweight(to_tsvector('simple'::regconfig, regexp_replace(left(name, 200000), '[\x01-\x2f\x3a-\x40\x5b-\x60\x7b-\x7f]+', ' ', 'g')), 'A')
   || setweight(to_tsvector('simple'::regconfig, regexp_replace(left(COALESCE(replace(data, '\u0000', '\uFFFD')::jsonb->>'signature', ''), 10922), '[\x01-\x2f\x3a-\x40\x5b-\x60\x7b-\x7f]+', ' ', 'g')), 'B')
   || setweight(to_tsvector('simple'::regconfig, regexp_replace(left(COALESCE(replace(data, '\u0000', '\uFFFD')::jsonb->>'doc', ''), 10922), '[\x01-\x2f\x3a-\x40\x5b-\x60\x7b-\x7f]+', ' ', 'g')), 'C')
 ) STORED;
-CREATE INDEX IF NOT EXISTS idx_nodes_search_tsv ON nodes USING GIN (search_tsv);
+CREATE INDEX IF NOT EXISTS idx_nodes_search_tsv2 ON nodes USING GIN (search_tsv2);
 
 -- Multi-file symbol contributions (M4 / Option A — wicked-estate#152), mirroring the SQLite
 -- node_files table (see schema.sql there for the full rationale). One (symbol, file) row per
@@ -1180,9 +1187,49 @@ pub struct PostgresStore {
     /// the store follows the single-writer contract, so the lock is uncontended. Dropping
     /// the store mid-batch rolls the transaction back (sqlx `Transaction` drop semantics).
     batch: std::sync::Mutex<Option<sqlx::Transaction<'static, sqlx::Postgres>>>,
+    /// The thread whose [`PostgresStore::read_snapshot`] transaction is in the batch slot (`None`
+    /// when the slot holds a batch, which `&mut self` owns). Only that thread's statements ride
+    /// it; another thread sharing the handle reads on pooled connections. Locked after `batch`.
+    snapshot_owner: std::sync::Mutex<Option<std::thread::ThreadId>>,
     history_enabled: bool,
     /// Detected once, at open (D-5); see [`SearchMode`].
     search_mode: SearchMode,
+}
+
+/// One thread's read snapshot in a store's batch slot ([`PostgresStore::read_snapshot`]). It
+/// takes the transaction out on every exit; an unwinding exit drops it, which rolls it back and
+/// returns the connection inside the process runtime. It takes only a transaction its own thread
+/// still owns: once this snapshot has left the slot, another thread may begin one there, and that
+/// one is not this guard's to end.
+struct SnapshotSlot<'a>(&'a PostgresStore);
+
+impl SnapshotSlot<'_> {
+    fn take(&mut self) -> Option<sqlx::Transaction<'static, sqlx::Postgres>> {
+        let mut slot = self
+            .0
+            .batch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut owner = self
+            .0
+            .snapshot_owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *owner != Some(std::thread::current().id()) {
+            return None;
+        }
+        *owner = None;
+        slot.take()
+    }
+}
+
+impl Drop for SnapshotSlot<'_> {
+    fn drop(&mut self) {
+        if let Some(tx) = self.take() {
+            let _rt = global_rt().enter();
+            drop(tx);
+        }
+    }
 }
 
 /// Connection handle resolved per method call: the open batch transaction when one exists,
@@ -1319,7 +1366,7 @@ impl PostgresStore {
     /// write, and every session and batch is a read-only transaction, so a write fails at the
     /// server. A schema that lacks any store table is refused; it is never created here. So is a
     /// store not at this build's DDL ([`ddl_version`] of [`SCHEMA`] in `meta`, absent or different):
-    /// this build's statements may read a column it lacks (X1's `search_tsv`), and a read-only
+    /// this build's statements may read a column it lacks (X1's `search_tsv2`), and a read-only
     /// open cannot add it. One writable open by this build brings the store up to date. The
     /// session flag is the app's own guard; a read-only database role is the deployment's.
     pub fn open_readonly(url: &str, schema: &crate::PgSchema) -> Result<Self> {
@@ -1391,6 +1438,7 @@ impl PostgresStore {
             read_only,
             redaction_guard: std::sync::Mutex::new(None),
             batch: std::sync::Mutex::new(None),
+            snapshot_owner: std::sync::Mutex::new(None),
             history_enabled: false,
             search_mode: SearchMode::Tsvector,
         }
@@ -1431,6 +1479,71 @@ impl PostgresStore {
         pending
     }
 
+    /// Run `f` on ONE read snapshot (A4, wicked-garden#1652): a `REPEATABLE READ, READ ONLY`
+    /// transaction placed in the batch slot, so every statement `f`'s reads make on this thread
+    /// rides it and sees the store as of its first statement, whatever another connection commits
+    /// meanwhile. The slot's lock is never held while `f` runs (each method takes it per statement:
+    /// acquire late, drop early), and the transaction leaves the slot when `f` returns or unwinds,
+    /// so the store never keeps reading an old snapshot.
+    ///
+    /// Inside an open batch, or inside this thread's own snapshot, `f` simply runs in it; a batch
+    /// is `READ COMMITTED`, so there `f` sees what other connections commit. While another thread
+    /// sharing this handle holds a snapshot, the call is refused (give each thread its own handle)
+    /// and that thread's plain reads use pooled connections, never the snapshot.
+    pub fn read_snapshot<R>(&self, f: impl FnOnce(&Self) -> R) -> Result<R> {
+        let Some(mut slot) = self.begin_snapshot()? else {
+            return Ok(f(self));
+        };
+        let r = f(self);
+        if let Some(tx) = slot.take() {
+            rt_block(tx.commit()).map_err(st)?;
+        }
+        Ok(r)
+    }
+
+    /// Begin this thread's snapshot in the batch slot, or `None` when `f` runs in the slot's
+    /// open batch or this thread's own snapshot; refused while another thread holds one.
+    fn begin_snapshot(&self) -> Result<Option<SnapshotSlot<'_>>> {
+        let me = std::thread::current().id();
+        let mut slot = self
+            .batch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_some() {
+            let owner = *self
+                .snapshot_owner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if owner.is_some_and(|t| t != me) {
+                return Err(Error::Invalid(
+                    "this store handle's read snapshot is held by another thread; give each \
+                     thread its own handle"
+                        .into(),
+                ));
+            }
+            return Ok(None);
+        }
+        // Begun under the slot lock, so two threads never both find it empty.
+        let tx = rt_block(async {
+            let mut tx = self.pool.begin().await?;
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("SELECT set_config('search_path', $1, true)")
+                .bind(&self.search_path)
+                .execute(&mut *tx)
+                .await?;
+            Ok::<_, sqlx::Error>(tx)
+        })
+        .map_err(st)?;
+        *slot = Some(tx);
+        *self
+            .snapshot_owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(me);
+        Ok(Some(SnapshotSlot(self)))
+    }
+
     /// The text search mode this store detected when it opened (D-5).
     pub fn search_mode(&self) -> &SearchMode {
         &self.search_mode
@@ -1447,7 +1560,15 @@ impl PostgresStore {
             .batch
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.is_some() {
+        // A batch (no snapshot owner) or this thread's own snapshot; another thread's snapshot is
+        // not this statement's.
+        let mine = || {
+            self.snapshot_owner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none_or(|t| t == std::thread::current().id())
+        };
+        if guard.is_some() && mine() {
             return Ok(ConnHandle::Tx(guard));
         }
         drop(guard);
@@ -1538,6 +1659,11 @@ impl PostgresStore {
 
     /// Return the cached value for `key` only if stored at the current graph version.
     pub fn cache_get(&self, key: &str) -> Result<Option<String>> {
+        // #405: a cached answer of a store pending redaction may carry secret text (as
+        // `SqliteStore::cache_get`). Takes and releases its own handles, like graph_version.
+        if self.redaction_pending() {
+            return Ok(None);
+        }
         // graph_version acquires (and releases) its own handle — must complete before ours.
         let ver = self.graph_version()?;
         let mut h = self.conn()?;
@@ -2348,6 +2474,64 @@ impl PostgresStore {
         }
         Ok(())
     }
+
+    /// [`crate::DomainStore::begin_serialized_write`] on Postgres: open the batch transaction
+    /// (refused when one is already open), then take the `writer` lock of this store for it
+    /// (B2/C6). The lock is
+    /// transaction-scoped, so `commit_batch`/`rollback_batch` (or a dropped connection) releases
+    /// it. Its wait is bounded like SQLite's `busy_timeout` (30 s): `lock_timeout` is set for the
+    /// rest of this transaction, and a writer still waiting then is refused as `WRITER-BUSY`.
+    pub fn begin_serialized_write(&mut self, writer: &str) -> Result<()> {
+        // It starts the write: inside an open batch the caller's later commit would end an outer
+        // write early, releasing its lock mid-way, so a nested call is refused.
+        if self.batch_open() {
+            return Err(Error::Invalid(format!(
+                "begin_serialized_write({writer}) inside an open batch: a serialized write \
+                 must start its own transaction"
+            )));
+        }
+        self.begin_batch()?;
+        // The key names this store's own schema (its search_path), not `current_schema()`,
+        // which a session could leave NULL and so lock nothing.
+        let key = format!("wicked-estate:writer:{writer}:{}", self.search_path);
+        let locked = self.conn().and_then(|mut h| {
+            rt_block(async {
+                let c = h.as_conn();
+                sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+                    .bind(WRITER_LOCK_TIMEOUT)
+                    .execute(&mut *c)
+                    .await?;
+                sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                    .bind(&key)
+                    .execute(&mut *c)
+                    .await
+            })
+            .map_err(|e| {
+                // WRITER-BUSY is a refusal, like the SQLite writer lock's (writer_lock.rs).
+                if e.as_database_error()
+                    .and_then(|d| d.code())
+                    .is_some_and(|c| c == "55P03")
+                {
+                    Error::Invalid(format!(
+                        "WRITER-BUSY: another {writer} writer held this store for \
+                         {WRITER_LOCK_TIMEOUT}; refused instead of interleaving writes"
+                    ))
+                } else {
+                    st(e)
+                }
+            })
+        });
+        // A failed lock leaves the batch aborted: end it here, so the store stays usable.
+        if let Err(e) = locked {
+            if let Err(rollback) = self.rollback_batch() {
+                return Err(Error::Storage(format!(
+                    "{e}; rolling the batch back also failed ({rollback})"
+                )));
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
 }
 
 /// The one `data_version` counter of every Postgres store kind (C4 for the graph, memory and
@@ -2362,6 +2546,10 @@ pub fn bump_data_version_sql(meta: &str) -> String {
          ON CONFLICT (k) DO UPDATE SET v = (m.v::BIGINT + 1)::TEXT"
     )
 }
+
+/// How long [`PostgresStore::begin_serialized_write`] waits for the writer lock: SQLite's
+/// `busy_timeout` (30 000 ms).
+const WRITER_LOCK_TIMEOUT: &str = "30s";
 
 impl GraphWrite for PostgresStore {
     fn begin_batch(&mut self) -> Result<()> {
@@ -4184,7 +4372,7 @@ mod ddl_tests {
         split_ddl,
     };
 
-    /// The generated `search_tsv` column splits each of its three fields on the class the query
+    /// The generated `search_tsv2` column splits each of its three fields on the class the query
     /// splits on, so a query token and a stored token are cut the same way.
     #[test]
     fn search_tsv_splits_on_the_query_token_class() {
@@ -4259,12 +4447,12 @@ mod ddl_tests {
 
 /// X1 on a live Postgres (skips without `TEST_POSTGRES_URL`; holds the conformance suite's
 /// advisory lock): the statement `find_symbols` runs for a text query is answered from
-/// `idx_nodes_search_tsv`, not a scan of `nodes`.
+/// `idx_nodes_search_tsv2`, not a scan of `nodes`.
 #[cfg(test)]
 mod text_query_plan_tests {
     use super::{PostgresStore, SearchMode, symbol_query};
     use sqlx::Row;
-    use wicked_estate_core::SymbolQuery;
+    use wicked_estate_core::{NodeKind, SymbolQuery};
 
     /// The plans of `queries` on a fresh store in `schema`, with sequential scans off (so a
     /// `Seq Scan` means no index can answer); `None` without `TEST_POSTGRES_URL`.
@@ -4347,12 +4535,36 @@ mod text_query_plan_tests {
         let Some(plans) = plans("pgt_text_query_plan", &[query]) else {
             return;
         };
-        assert!(plans[0].contains("idx_nodes_search_tsv"), "{}", plans[0]);
+        assert!(plans[0].contains("idx_nodes_search_tsv2"), "{}", plans[0]);
+    }
+
+    /// An exact-name lookup searches `idx_nodes_name_hash`, for a short name and for one longer
+    /// than any B-tree entry could hold.
+    #[test]
+    fn the_exact_name_lookup_searches_the_name_hash_index() {
+        let exact = |name: String| SymbolQuery {
+            exact_name: Some(name),
+            limit: Some(10),
+            ..Default::default()
+        };
+        let Some(plans) = plans(
+            "pgt_exact_name_plan",
+            &[exact("alpha".into()), exact("a".repeat(10_000))],
+        ) else {
+            return;
+        };
+        for (shape, plan) in [("short", &plans[0]), ("long", &plans[1])] {
+            assert!(!plan.contains("Seq Scan"), "{shape}: {plan}");
+            assert!(
+                plan.contains("idx_nodes_name_hash"),
+                "{shape}: the lookup searches the name hash index: {plan}"
+            );
+        }
     }
 
     /// A scope-prefix lookup searches `idx_nodes_scope_head` in both of its arms (the scope
     /// itself, and its descendants as a byte-order range), for a prefix inside the 256-character
-    /// head and for one past it. Knowledge recall's statement (its text plus a scope prefix)
+    /// head and for one past it. Knowledge recall's statement (its text, kinds and scope prefix)
     /// scans no table either.
     #[test]
     fn the_scope_prefix_lookup_searches_the_scope_head_index() {
@@ -4363,12 +4575,24 @@ mod text_query_plan_tests {
             ..Default::default()
         };
         let long = format!("wiki:{}", "a".repeat(300));
+        // Knowledge recall's statement (`fts_list`, crates/wicked-estate-knowledge/src/engine.rs):
+        // the query text, recall's three kinds (`recall_kinds`: chunk, section, concept, in that
+        // order) and a canonical scope prefix. Memory recall sends no scope prefix to the store
+        // (it filters scope in Rust).
+        let recall = SymbolQuery {
+            kinds: ["kchunk", "ksection", "kconcept"]
+                .into_iter()
+                .map(|k| NodeKind::Other(k.into()))
+                .collect(),
+            limit: None,
+            ..scoped("wiki:architecture".into(), Some("billing"))
+        };
         let Some(plans) = plans(
             "pgt_scope_query_plan",
             &[
                 scoped("org:acme".into(), None),
                 scoped(long.clone(), None),
-                scoped("org:acme".into(), Some("billing")),
+                recall,
             ],
         ) else {
             return;
@@ -4513,5 +4737,89 @@ mod name_prefix_plan_tests {
             cond.contains(&format!(">= '{head}'")) && cond.contains(&format!("< '{head_hi}'")),
             "a long prefix's head bounds are index conditions: {long_plan}"
         );
+    }
+}
+
+/// The read-snapshot guard on a live Postgres (skips without `TEST_POSTGRES_URL`; its own
+/// per-process schema, dropped at the end).
+#[cfg(test)]
+mod snapshot_guard_tests {
+    use super::{PostgresStore, rt_block};
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    /// A ends its snapshot (the transaction leaves the slot and commits), B begins one on the
+    /// same handle, and only then does A's guard drop. The guard must leave B's transaction
+    /// alone: before the owner check it took it, so B's next read ran outside its snapshot and
+    /// saw a write committed after the snapshot began.
+    #[test]
+    fn a_finished_snapshot_guard_never_ends_another_threads_snapshot() {
+        let url = match std::env::var("TEST_POSTGRES_URL") {
+            Ok(u) => u,
+            Err(_) => {
+                eprintln!("snapshot_guard_tests: TEST_POSTGRES_URL not set — skipping");
+                return;
+            }
+        };
+        let schema =
+            crate::PgSchema::parse(&format!("pgg_{}_guard", std::process::id())).expect("schema");
+        let mut writer = PostgresStore::open(&url, &schema).expect("open writer");
+        writer.meta_set("guard", "before").expect("seed");
+        let store = Arc::new(PostgresStore::open(&url, &schema).expect("open shared handle"));
+
+        let mut a = store
+            .begin_snapshot()
+            .expect("begin A")
+            .expect("A is a new snapshot");
+        let tx = a.take().expect("A's transaction");
+        rt_block(tx.commit()).expect("commit A");
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let b_store = Arc::clone(&store);
+        let b = std::thread::spawn(move || {
+            b_store.read_snapshot(|s| {
+                let first = s.meta_get("guard").expect("B first read");
+                ready_tx.send(()).expect("ready");
+                go_rx
+                    .recv_timeout(Duration::from_secs(60))
+                    .expect("go signal");
+                let second = s.meta_get("guard").expect("B second read");
+                (first, second)
+            })
+        });
+        ready_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("B began its snapshot");
+        drop(a);
+        writer
+            .meta_set("guard", "after")
+            .expect("write after B's snapshot began");
+        go_tx.send(()).expect("go");
+        let (first, second) = b.join().expect("B").expect("B's snapshot");
+        assert_eq!(first.as_deref(), Some("before"));
+        assert_eq!(
+            second.as_deref(),
+            Some("before"),
+            "A's guard ended B's snapshot: B read a write committed after it began"
+        );
+
+        drop(store);
+        let rt = tokio::runtime::Runtime::new().expect("tokio");
+        rt.block_on(async {
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .connect(&url)
+                .await
+                .expect("connect");
+            sqlx::raw_sql(&format!(
+                "DROP SCHEMA IF EXISTS {} CASCADE",
+                schema.quoted()
+            ))
+            .execute(&pool)
+            .await
+            .expect("drop schema");
+        });
+        drop(writer);
     }
 }

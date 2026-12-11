@@ -24,6 +24,22 @@ pub trait DomainStore: GraphStore {
     /// A value that changes whenever ANOTHER connection commits to this store (SQLite's
     /// `PRAGMA data_version`). A reader compares it before and after a multi-step read.
     fn data_version(&self) -> Result<u64>;
+    /// Serialize a read-modify-write against every other `writer` of this store, in any process
+    /// (scope items B2/C6). Call it before the reads the write depends on; the serialization holds
+    /// until the batch ends, so the caller ends it with `commit_batch` or, on any error,
+    /// `rollback_batch`. `writer` names the engine (`memory`, `knowledge`): one lock per store
+    /// and engine.
+    ///
+    /// Postgres opens the batch (refused inside an already open one, so a nested serialized
+    /// write never commits its outer write early) and takes a transaction-scoped advisory lock
+    /// (waits at most 30 s, then fails `WRITER-BUSY`, leaving no batch open). A waiting writer
+    /// holds one connection of its process's pool, so a process runs its writes to one store
+    /// through one engine (the MCP server holds one `&mut` engine per store): many engines
+    /// waiting in one process could take the connections the lock holder still needs, and the
+    /// holder would then fail on the pool's acquire timeout. SQLite does nothing: a SQLite batch
+    /// already holds the database write lock from `BEGIN IMMEDIATE`, and outside a batch SQLite
+    /// keeps its existing behaviour unchanged.
+    fn begin_serialized_write(&mut self, writer: &str) -> Result<()>;
     /// TRUNCATE-checkpoint the backend's WAL (busy-tolerant, never blocking). Backends without a
     /// SQLite WAL keep this default: a no-op returning the `-1` no-WAL sentinel stats.
     fn checkpoint_truncate(&mut self) -> Result<WalCheckpointStats> {
@@ -50,6 +66,10 @@ impl DomainStore for SqliteStore {
     fn data_version(&self) -> Result<u64> {
         SqliteStore::data_version(self)
     }
+    fn begin_serialized_write(&mut self, _writer: &str) -> Result<()> {
+        // A batch holds the write lock from BEGIN IMMEDIATE; outside one, unchanged behaviour.
+        Ok(())
+    }
     fn checkpoint_truncate(&mut self) -> Result<WalCheckpointStats> {
         SqliteStore::checkpoint_truncate(self)
     }
@@ -75,6 +95,9 @@ impl DomainStore for crate::PostgresStore {
     }
     fn meta_get(&self, key: &str) -> Result<Option<String>> {
         crate::PostgresStore::meta_get(self, key)
+    }
+    fn begin_serialized_write(&mut self, writer: &str) -> Result<()> {
+        crate::PostgresStore::begin_serialized_write(self, writer)
     }
     fn data_version(&self) -> Result<u64> {
         crate::PostgresStore::data_version(self)

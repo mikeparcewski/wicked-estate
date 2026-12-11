@@ -102,9 +102,13 @@ These are stated in every answer that returns stored source text (a `PRIVACY:` d
    before cleaning remain outside estate's reach.
 5. **Non-SQLite backends.** The released binaries include Postgres; `cargo install wicked-estate`
    does not unless given `--features postgres`. It gets the write
-   backstop and redacted text from the indexer, but has no migration and no read guard: a
-   Postgres store written before 0.33.0 must be re-created to be clean, and `redact-store` on one
-   fails with that message instead of reporting it clean.
+   backstop and redacted text from the indexer, but has no migration and no masking on read: the
+   MCP server and the CLI's graph read commands refuse a Postgres store written before 0.33.0
+   (its redaction epoch is older than the build's), it must be re-created to be clean, and
+   `redact-store` on one fails with that message instead of reporting it clean. Not refused:
+   `context`, `clusters` and `drift`, which print symbol or resource names and locations only
+   (a secret inside an identifier is the only exposure, as on SQLite, whose reads withhold text,
+   signatures and docs but not names); `semantic` and `correspond` open a SQLite store only.
 6. **File types with no redaction rule** get token shapes and secret-named `name=value` values
    masked, not default-deny (see the table above).
 7. **Drop-in extra-edge rules** (`.wicked-estate-extractors/*.toml`) read their target files as

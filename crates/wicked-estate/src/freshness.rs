@@ -627,20 +627,6 @@ impl FreshnessProbe {
         Self::with_store(db, store)
     }
 
-    /// [`Self::open`] for a read-only server over an on-disk SQLite path (already parsed: no
-    /// scheme): the probe's handle is opened `SQLITE_OPEN_READONLY`, so measuring freshness never
-    /// writes the graph (wicked-crew#1497).
-    pub fn open_readonly(db: &str) -> Self {
-        let store = if db == ":memory:" {
-            None
-        } else {
-            wicked_estate_store::SqliteStore::open_readonly(db)
-                .ok()
-                .map(|s| Box::new(s) as Box<dyn GraphStoreMutExt>)
-        };
-        Self::with_store(db, store)
-    }
-
     /// A probe over an already-open handle (the CLI bridge reuses its own).
     pub fn with_store(db: &str, store: Option<Box<dyn GraphStoreMutExt>>) -> Self {
         Self {
@@ -725,7 +711,10 @@ impl FreshnessProbe {
         let Some(store) = self.store.as_deref() else {
             return (
                 StalenessReport {
-                    unknown: vec![format!("{} (no readable graph)", self.db)],
+                    unknown: vec![format!(
+                        "{} (no readable graph)",
+                        wicked_estate_store::display_spec(&self.db)
+                    )],
                     ..Default::default()
                 },
                 vec![],
@@ -896,7 +885,14 @@ impl FreshnessProbe {
         };
         let meta = match std::fs::metadata(&abs) {
             Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Drift::Deleted,
+            // A root this machine does not have (a shared team graph indexed from another
+            // checkout, or a moved repo) says nothing about the file: unknown, never "deleted".
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return match owning_root(graph_path, roots) {
+                    Some(root) if !root.path.is_dir() => Drift::Unknown,
+                    _ => Drift::Deleted,
+                };
+            }
             Err(_) => return Drift::Unknown,
         };
         let stamp = FileStamp::of(&meta);
@@ -1255,6 +1251,44 @@ fn mark_rows(v: &mut Value, marks: &HashMap<&str, &str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A team graph spec carries its password; no freshness statement repeats it.
+    #[test]
+    fn a_probe_without_a_store_never_repeats_the_spec_credential() {
+        // ggignore: a made-up test credential.
+        let spec = "postgres://u:pr0be-s3cret@db.invalid/estate?schema=estate_graph";
+        let mut probe = FreshnessProbe::with_store(spec, None);
+        let mut content = json!({});
+        let mut diags = vec![];
+        probe.annotate(&mut content, &mut diags);
+        let all = format!("{content} {diags:?}");
+        assert!(all.contains("no readable graph"), "{all}");
+        assert!(
+            !all.contains("pr0be-s3cret") && !all.contains("db.invalid"),
+            "{all}"
+        );
+    }
+
+    /// Team mode: a shared graph records the indexer's root. On a machine without that checkout
+    /// its files are unknown, not "deleted"; a file missing under a root that IS here still is.
+    #[test]
+    fn a_root_this_machine_does_not_have_marks_no_file_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.ts"), "export function f() {}\n").unwrap();
+        std::fs::write(root.join("b.ts"), "export function g() {}\n").unwrap();
+        let mut store = wicked_estate_store::SqliteStore::in_memory().unwrap();
+        crate::index_path_as(&mut store, &root, None).unwrap();
+        let mut probe = FreshnessProbe::with_store(":memory:", Some(Box::new(store)));
+        let rs = roots(probe.store.as_deref().unwrap(), ":memory:");
+        assert_eq!(rs.len(), 1, "fixture: one recorded root");
+        assert_eq!(probe.drift("a.ts", &rs), Drift::Fresh);
+        std::fs::remove_file(root.join("a.ts")).unwrap();
+        assert_eq!(probe.drift("a.ts", &rs), Drift::Deleted);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(probe.drift("b.ts", &rs), Drift::Unknown);
+    }
 
     #[test]
     fn annotate_reports_skipped_documents_until_record_is_cleared() {

@@ -26,6 +26,8 @@ tempfile = { version = "3", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
+# multi_writer_pg races memory approvals that call the knowledge writer.
+wicked-estate-memory = { path = "../wicked-estate-memory", version = "0.40.0" }
 
 [features]
 default = []

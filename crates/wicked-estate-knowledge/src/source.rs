@@ -591,49 +591,55 @@ impl KnowledgeEngine {
             m.insert(crate::engine::meta_keys::DEPS.into(), json!(deps));
         }
 
-        // 2. Refuse an older generation, or the same one with other content, before any link row
-        // is touched.
-        let committed = check_order(self.manifest(sid)?.as_ref(), g, &manifest)?;
-        // The committed generation again (same content, links included) is a retry: its rows are
-        // already the live ones, so they are neither re-resolved nor rewritten (a re-stamp would
-        // rebind a link to a knowledge end deleted and re-added since; review r1).
-        let restage = g.generation > committed;
-        // 1b. Resolve the links (reads only).
-        let edges = if restage {
-            self.plan_links(g, links)?
-        } else {
-            Vec::new()
-        };
-        let mut stale_removed = 0u64;
-        if restage && self.xedge.is_some() {
-            // 3. An interrupted attempt's rows above the committed generation can never be live:
-            // delete them, so that generation number commits only its own links.
-            stale_removed += self.delete_link_owners(sid, |n| n > committed)?;
-            // 4. The new rows, hidden until the flip (their owner is still at the old generation).
-            if let Some(xedge) = self.xedge.as_ref() {
-                xedge.put_typed_batch(&edges)?;
-            }
-        }
-        #[cfg(test)]
-        if self.fail_links_before_flip {
-            return Err(bad("injected crash before the flip".into()));
-        }
+        // Embed before the writer lock: a semantic embedder on a large source can take longer
+        // than the lock's 30 s timeout, and every other knowledge writer of the store would wait.
+        let to_write: Vec<(Node, Vec<f32>)> = to_write
+            .into_iter()
+            .map(|(node, text)| {
+                let vec = self.embed(&text);
+                (node, vec)
+            })
+            .collect();
 
-        // 5. The flip. Everything below is ONE transaction: all of it lands, or none of it does.
-        self.store.begin_batch()?;
-        let written =
-            self.replace_source_in_batch(g, &scope, &to_write, &derived, &new_ids, &manifest);
-        let outcome = match written {
-            Ok(report) => self.store.commit_batch().map(|_| report),
-            Err(e) => Err(e),
-        };
-        let mut report = match outcome {
-            Ok(report) => report,
-            Err(e) => {
-                self.store.rollback_batch()?;
-                return Err(e);
+        // 2-5 run serialized against every other knowledge writer of the store (C6): no other
+        // generation's order check, staging or flip interleaves with this one's.
+        let (mut report, mut stale_removed) = self.serialized(|eng| {
+            // 2. Refuse an older generation, or the same one with other content, before any link
+            // row is touched.
+            let committed = check_order(eng.manifest(sid)?.as_ref(), g, &manifest)?;
+            // The committed generation again (same content, links included) is a retry: its rows
+            // are already the live ones, so they are neither re-resolved nor rewritten (a re-stamp
+            // would rebind a link to a knowledge end deleted and re-added since; review r1).
+            let restage = g.generation > committed;
+            // 1b. Resolve the links (reads only).
+            let edges = if restage {
+                eng.plan_links(g, links)?
+            } else {
+                Vec::new()
+            };
+            let mut stale_removed = 0u64;
+            if restage && eng.xedge.is_some() {
+                // 3. An interrupted attempt's rows above the committed generation can never be
+                // live: delete them, so that generation number commits only its own links.
+                stale_removed += eng.delete_link_owners(sid, |n| n > committed)?;
+                // 4. The new rows, hidden until the flip (their owner is still at the old
+                // generation).
+                if let Some(xedge) = eng.xedge.as_ref() {
+                    xedge.put_typed_batch(&edges)?;
+                }
             }
-        };
+            #[cfg(test)]
+            if eng.fail_links_before_flip {
+                return Err(bad("injected crash before the flip".into()));
+            }
+
+            // 5. The flip. Everything below is ONE transaction: all of it lands, or none of it
+            // does.
+            eng.store.begin_batch()?;
+            let report =
+                eng.replace_source_in_batch(g, &scope, &to_write, &derived, &new_ids, &manifest)?;
+            Ok::<_, wicked_estate_core::Error>((report, stale_removed))
+        })?;
         report.docs = docs.len();
         report.sections = section_count;
         #[cfg(test)]
@@ -652,7 +658,21 @@ impl KnowledgeEngine {
             let cleaned = if injected {
                 Err(bad("injected cleanup failure".into()))
             } else {
-                self.delete_link_owners(sid, |n| n != g.generation)
+                // Serialized, and against the generation committed NOW: another writer may have
+                // flipped a newer one since, whose rows are the live ones (C6).
+                self.serialized(|eng| match eng.manifest(sid)? {
+                    // Every row of a generation other than the live one is stale.
+                    Some(m) => {
+                        let live = m
+                            .metadata
+                            .get(meta::GENERATION)
+                            .and_then(Value::as_u64)
+                            .unwrap_or(g.generation);
+                        eng.delete_link_owners(sid, |n| n != live)
+                    }
+                    // No live generation at all: every row is stale.
+                    None => eng.delete_link_owners(sid, |_| true),
+                })
             };
             match cleaned {
                 Ok(n) => stale_removed += n,
@@ -671,7 +691,7 @@ impl KnowledgeEngine {
         &mut self,
         g: &SourceGeneration,
         scope: &str,
-        to_write: &[(Node, String)],
+        to_write: &[(Node, Vec<f32>)],
         derived: &[wicked_estate_core::Edge],
         new_ids: &std::collections::BTreeSet<SymbolId>,
         manifest: &Node,
@@ -761,7 +781,7 @@ impl KnowledgeEngine {
             })
             .collect();
 
-        for (node, text) in to_write {
+        for (node, vec) in to_write {
             #[cfg(test)]
             if let Some(left) = self.fail_replace_after.as_mut() {
                 if *left == 0 {
@@ -772,8 +792,7 @@ impl KnowledgeEngine {
             let redacted = wicked_estate_core::redact::redact_text_node(node);
             let node = redacted.as_ref().unwrap_or(node);
             self.store.upsert_nodes(std::slice::from_ref(node))?;
-            let vec = self.embed(text);
-            self.store.set_embedding(&node.symbol, &vec)?;
+            self.store.set_embedding(&node.symbol, vec)?;
         }
         self.store.upsert_edges(derived)?;
         let absent_ids: Vec<SymbolId> = absent.iter().map(|n| n.symbol.clone()).collect();

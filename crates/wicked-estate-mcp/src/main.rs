@@ -23,7 +23,7 @@ use wicked_estate_memory::MemoryEngine;
 use wicked_estate_memory_core::MemoryApi;
 use wicked_estate_overlay::{XedgeStore, XedgeWrite};
 use wicked_estate_retrieve::Embedder as _;
-use wicked_estate_store::SqliteStore;
+use wicked_estate_store::{GraphStoreMutExt, SqliteStore, StoreBackend};
 
 #[global_allocator]
 static ALLOC: BudgetAlloc = BudgetAlloc::new();
@@ -52,21 +52,11 @@ fn resolve_db_path() -> Result<(String, Option<String>)> {
     let wicked_estate_store::ResolvedStore { spec, warning } =
         wicked_estate_store::resolve_store_spec(explicit.as_deref(), DEFAULT_DB)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-    // HONEST GAP (team profile): the MCP server cannot serve a Postgres graph store yet —
-    // its async read path is the SqlitePool (open_async_store) and the memory / knowledge /
-    // embedding stores open SqliteStore directly. Failing loudly here beats a confusing
-    // "unable to open database file" from five init sites below. Team mode today covers the
-    // `wicked-estate` CLI + the store layer; an AsyncGraphStore-for-Postgres (+ PG homes for
-    // memory/knowledge) is the named follow-up in docs/team-runtime.md.
-    if spec.starts_with("postgres://") || spec.starts_with("postgresql://") {
-        anyhow::bail!(
-            "WICKED_RUNTIME=team: wicked-estate-mcp cannot serve a Postgres store yet — the \
-             MCP async graph path and the memory/knowledge stores are SQLite-only today. Team \
-             mode currently covers the `wicked-estate` CLI and the store layer (see \
-             docs/team-runtime.md, 'MCP on Postgres' follow-up). Unset WICKED_RUNTIME (or set \
-             WICKED_RUNTIME=local) to serve the local store."
-        );
-    }
+    // A Postgres graph spec (`postgres://…?schema=<name>`, from --db, the team profile or
+    // WICKED_ESTATE_DB) is served like a local graph: every graph handle opens through the store
+    // factory (`open_graph`), and a spec that cannot open refuses the graph tools with its reason.
+    // The memory, knowledge and xedge stores stay local SQLite files until their Postgres homes
+    // land (docs/team-runtime.md).
     if let Some(w) = &warning {
         eprintln!("[wicked-estate] WARNING: {w}");
     }
@@ -145,58 +135,63 @@ fn ensure_store_dir(spec: &str) -> std::io::Result<()> {
     builder.create(parent)
 }
 
-/// `scheme:` = two or more scheme chars before the colon (`sqlite:`, `postgres://`), so a
-/// Windows drive letter (`C:\…`) is still a path.
-/// wicked-crew#1497: how a `--readonly` server opens its graph.
-enum ReadonlyGraph {
-    /// Not a read-only server, or not an on-disk SQLite graph: opened as before.
-    AsBefore,
-    /// Served `SQLITE_OPEN_READONLY` from this path; the store is the checked handle itself, used
-    /// for the sync dispatch (no second open that could fail into an empty stand-in).
-    Serve(String, SqliteStore),
-    /// Not served: every graph tool is refused with this reason, and the graph is never touched.
-    Refuse(String),
-}
-
-/// wicked-crew#1497: a `--readonly` server opens EVERY on-disk SQLite graph read-only, and never
-/// writes one. A graph it cannot serve that way (its schema is older than this build's, or it
-/// cannot be opened read-only: a hot journal, a WAL graph whose `-shm` cannot be created) is
-/// refused with the reason; whoever owns the graph migrates it on its next write. The path comes
-/// from the store factory's own parser (`sqlite://<path>` or a bare path), so every handle opens
-/// the same file. `:memory:` (the stand-in for a missing store) and other schemes open as before.
-fn readonly_graph(read_only: bool, spec: &str) -> ReadonlyGraph {
-    if !read_only {
-        return ReadonlyGraph::AsBefore;
-    }
+/// Open the graph `spec` through the store factory: [`wicked_estate_store::open_store_readonly`] for
+/// a `--readonly` server, [`wicked_estate_store::open_store_ext`] otherwise. `Err` is the reason
+/// every graph tool is refused with; the caller never answers from an empty stand-in in its place
+/// (wicked-estate#491: an empty answer reads as "no such code").
+///
+/// wicked-crew#1497: a `--readonly` server opens every graph read-only and never writes one. A
+/// SQLite graph it cannot serve that way (its schema is older than this build's, or it cannot be
+/// opened read-only: a hot journal, a WAL graph whose `-shm` cannot be created) is refused with the
+/// reason; whoever owns the graph migrates it on its next write. A Postgres graph is opened with
+/// no DDL and no write, and a schema that holds no store is refused, never created.
+///
+/// A Postgres graph that holds text written before secret redaction (#405) is refused too:
+/// unlike SQLite, its reads do not withhold that text, so serving it could disclose a secret.
+fn open_graph(
+    spec: &str,
+    read_only: bool,
+) -> std::result::Result<Box<dyn GraphStoreMutExt>, String> {
     // SQLite opens a `file:` URI itself, so the writer opens would reach the graph (codex r2 #5).
-    if spec.starts_with("file:") {
-        return ReadonlyGraph::Refuse(format!(
+    if read_only && spec.starts_with("file:") {
+        return Err(format!(
             "a read-only server does not open a `file:` URI graph ('{}'); pass its path. \
              Nothing was opened",
             wicked_estate_store::display_spec(spec)
         ));
     }
-    if is_scheme_spec(spec) && !spec.starts_with("sqlite://") {
-        return ReadonlyGraph::AsBefore;
-    }
-    let wicked_estate_store::StoreBackend::Sqlite { path } =
-        wicked_estate_store::StoreBackend::parse(spec)
-    else {
-        return ReadonlyGraph::AsBefore;
+    let opened = if read_only {
+        wicked_estate_store::open_store_readonly(spec)
+    } else {
+        wicked_estate_store::open_store_ext(spec)
     };
-    if path == ":memory:" {
-        return ReadonlyGraph::AsBefore;
+    let store = opened.map_err(|e| {
+        let shown = wicked_estate_store::display_spec(spec);
+        let err = wicked_estate_store::scrub_spec(&e.to_string(), spec);
+        if read_only {
+            format!(
+                "the graph at '{shown}' is not served read-only ({err}). If its schema is older, \
+                 a writer must re-index or migrate it (its owner does on its next write). Nothing \
+                 was written"
+            )
+        } else {
+            format!(
+                "the graph at '{shown}' could not be opened ({err}). Nothing is answered from \
+                 it until it opens"
+            )
+        }
+    })?;
+    if matches!(StoreBackend::parse(spec), StoreBackend::Postgres { .. })
+        && store.redaction_pending()
+    {
+        return Err(format!(
+            "the Postgres graph at '{}' holds text written before secret redaction (#405), and a \
+             Postgres graph cannot withhold it on read. Re-index the repo into a new schema; \
+             nothing is answered from this one",
+            wicked_estate_store::display_spec(spec)
+        ));
     }
-    match SqliteStore::open_readonly_current(&path) {
-        Ok(store) => ReadonlyGraph::Serve(path, store),
-        Err(e) => ReadonlyGraph::Refuse(format!(
-            "the graph at '{}' is not served read-only ({}). If its schema is older, a \
-             writer must re-index or migrate it (its owner does on its next write). Nothing was \
-             written",
-            wicked_estate_store::display_spec(&path),
-            wicked_estate_store::scrub_spec(&e.to_string(), &path)
-        )),
-    }
+    Ok(store)
 }
 
 /// The Postgres store a domain spec names: `None` when `spec` is not a `postgres://` spec (the
@@ -274,6 +269,8 @@ fn postgres_xedge(_url: &str, _read_only: bool) -> anyhow::Result<std::sync::Arc
     )
 }
 
+/// `scheme:` = two or more scheme chars before the colon (`sqlite:`, `postgres://`), so a
+/// Windows drive letter (`C:\…`) is still a path.
 fn is_scheme_spec(spec: &str) -> bool {
     spec.split_once(':').is_some_and(|(head, _)| {
         head.len() > 1
@@ -404,32 +401,35 @@ async fn serve() -> Result<()> {
     let read_only = resolve_read_only();
     let (db_path, store_profile_warning) = resolve_db_path()?;
     let db_path = read_only_store(db_path, read_only, "graph");
-    // wicked-crew#1497: a refused graph is never opened; the server serves an empty stand-in that
-    // every graph tool refuses to answer from (`ServerStatus::graph_unavailable`).
     // The collision guard checks the configured graph, refused or not (codex r2 #6).
     let graph_spec = db_path.clone();
-    let (graph_ro, graph_refused, db_path, ro_sync) = match readonly_graph(read_only, &db_path) {
-        ReadonlyGraph::AsBefore => (None, None, db_path, None),
-        ReadonlyGraph::Serve(path, store) => (Some(path), None, db_path, Some(store)),
-        ReadonlyGraph::Refuse(reason) => {
-            eprintln!("[wicked-estate] read-only: {reason}");
-            (None, Some(reason), ":memory:".to_string(), None)
+
+    // 2. The graph: ONE handle, opened through the store factory, serves the dispatch, the L2
+    // response cache and the embedder metadata. A graph that does not open is never replaced by
+    // an empty store that answers "nothing found" (wicked-estate#491): the server serves an empty
+    // stand-in that every graph tool refuses to answer from (`ServerStatus::graph_unavailable`).
+    let (mut sync_store, graph_refused) = match open_graph(&db_path, read_only) {
+        Ok(store) => (store, None),
+        Err(reason) => {
+            eprintln!("[wicked-estate] graph unavailable: {reason}");
+            (
+                Box::new(wicked_estate_store::MemStore::new()) as Box<dyn GraphStoreMutExt>,
+                Some(reason),
+            )
         }
     };
-
-    // 2. Open async connection pool instead of a single connection.
-    let store = if let Some(path) = graph_ro.as_deref() {
-        wicked_estate::open_async_store_readonly(path)
-    } else {
-        wicked_estate::open_async_store(&db_path)
-    }
-    .map_err(|e| anyhow::anyhow!(wicked_estate_store::scrub_spec(&e.to_string(), &db_path)))
-    .with_context(|| {
-        format!(
-            "failed to open async store at '{}'",
-            wicked_estate_store::display_spec(&db_path)
-        )
-    })?;
+    // The graph's file when it is a SQLite graph on disk: the mtime watch and the vector store
+    // read it. `None` for `:memory:`, a refused graph and a server-side store.
+    let graph_in_memory = matches!(
+        StoreBackend::parse(&db_path),
+        StoreBackend::Sqlite { ref path } if path == ":memory:"
+    );
+    let graph_file: Option<String> = match StoreBackend::parse(&db_path) {
+        StoreBackend::Sqlite { path } if graph_refused.is_none() && path != ":memory:" => {
+            Some(path)
+        }
+        _ => None,
+    };
 
     let otel_sink = wicked_estate_observe::init_sink_from_env();
     let otel_resource = wicked_estate_core::observability::Resource::service(
@@ -442,32 +442,33 @@ async fn serve() -> Result<()> {
     );
 
     // (#351) Freshness is measured per call, after the response cache, by one probe that owns
-    // its own store handle (the dispatch path holds only `&dyn GraphRead`). Best-effort: a probe
-    // with no readable graph states "unknown".
-    let mut freshness = if let Some(path) = graph_ro.as_deref() {
-        wicked_estate::freshness::FreshnessProbe::open_readonly(path)
+    // its own store handle (the dispatch path holds only `&dyn GraphRead`), opened the way the
+    // graph was. Best-effort: a probe with no readable graph states "unknown".
+    let freshness_store = if graph_refused.is_some() || graph_in_memory {
+        None
     } else {
-        wicked_estate::freshness::FreshnessProbe::open(&db_path)
+        match open_graph(&db_path, read_only) {
+            Ok(store) => Some(store),
+            Err(reason) => {
+                eprintln!("[wicked-estate] WARN: freshness is unknown: {reason}");
+                None
+            }
+        }
     };
+    let mut freshness = wicked_estate::freshness::FreshnessProbe::with_store(
+        graph_file.as_deref().unwrap_or(&db_path),
+        freshness_store,
+    );
 
     // Dim-guard (DoD-A6a): read the store's recorded embedder identity + dim, and compute the
     // runtime embedder's. SemanticSearch is advertised/dispatched only when they match.
-    let (embedder_meta_id, embedder_meta_dim) = if db_path != ":memory:" {
-        let meta_store = if let Some(path) = graph_ro.as_deref() {
-            SqliteStore::open_readonly(path)
-                .map(|s| Box::new(s) as Box<dyn wicked_estate_store::GraphStoreMutExt>)
-        } else {
-            wicked_estate_store::open_store_ext(&db_path)
-        };
-        meta_store
-            .ok()
-            .map(|s| {
-                (
-                    s.meta_get_key("embedder_id"),
-                    s.meta_get_key("embedder_dim").and_then(|d| d.parse().ok()),
-                )
-            })
-            .unwrap_or((None, None))
+    let (embedder_meta_id, embedder_meta_dim) = if graph_refused.is_none() {
+        (
+            sync_store.meta_get_key("embedder_id"),
+            sync_store
+                .meta_get_key("embedder_dim")
+                .and_then(|d| d.parse().ok()),
+        )
     } else {
         (None, None)
     };
@@ -482,16 +483,43 @@ async fn serve() -> Result<()> {
     let embedder_runtime_dim = Some(runtime_embedder.dim());
     drop(runtime_embedder);
 
+    // A8: a graph store without vector search (Postgres today) has no vector store to open, and
+    // the server says so rather than leaving SemanticSearch silently absent. A vector store that
+    // fails to open is reported the same way, never swallowed.
+    let mut semantic_unavailable: Option<String> = None;
     let semantic: Option<std::sync::Arc<wicked_estate_retrieve::SemanticSearch>> =
-        if db_path != ":memory:" {
-            let vec_store = if let Some(path) = graph_ro.as_deref() {
+        if graph_refused.is_some() || graph_in_memory {
+            None
+        } else if !wicked_estate_core::GraphRead::capabilities(sync_store.as_ref()).vector_search {
+            semantic_unavailable = Some(
+                "this graph store reports no vector search (a Postgres team graph has no \
+                 SemanticSearch path yet), so SemanticSearch is not served; the lexical and graph \
+                 tools are"
+                    .to_string(),
+            );
+            None
+        } else if let Some(path) = graph_file.as_deref() {
+            let vec_store = if read_only {
                 SqliteStore::open_readonly(path)
             } else {
-                SqliteStore::open(&db_path)
+                SqliteStore::open(path)
             };
-            vec_store.ok().map(|vec_store| {
-                std::sync::Arc::new(wicked_estate_mcp::live_semantic_search(vec_store))
-            })
+            match vec_store {
+                Ok(vec_store) => Some(std::sync::Arc::new(
+                    wicked_estate_mcp::live_semantic_search(vec_store),
+                )),
+                Err(e) => {
+                    let reason = format!(
+                        "the vector store at '{}' could not be opened ({}), so SemanticSearch is \
+                         not served",
+                        wicked_estate_store::display_spec(path),
+                        wicked_estate_store::scrub_spec(&e.to_string(), path)
+                    );
+                    eprintln!("[wicked-estate] WARN: {reason}");
+                    semantic_unavailable = Some(reason);
+                    None
+                }
+            }
         } else {
             None
         };
@@ -510,6 +538,16 @@ async fn serve() -> Result<()> {
     }
     if let Some(reason) = &graph_refused {
         status = status.with_graph_unavailable(reason.clone());
+    }
+    // D-5: report the search the served graph runs (`fts5` SQLite, `tsvector` or
+    // `tsvector+pg_trgm` Postgres). A refused graph serves nothing to search.
+    if graph_refused.is_none() {
+        if let Some(mode) = sync_store.text_search_mode() {
+            status = status.with_search_mode(mode);
+        }
+    }
+    if let Some(reason) = semantic_unavailable {
+        status = status.with_semantic_unavailable(reason);
     }
 
     // 3b. Open domain stores (fail-soft: if any fails, all domains = None).
@@ -644,25 +682,10 @@ async fn serve() -> Result<()> {
         }
     }
 
-    // 3c. Sync SqliteStore for the unified dispatch (estate read path for epoch lookups).
-    // A read-only server dispatches from the handle its currency check opened (codex r2 #3).
-    let sync_open = match ro_sync {
-        Some(checked) => Ok(checked),
-        None => SqliteStore::open(&db_path),
-    };
-    let mut sync_store =
-        sync_open.unwrap_or_else(|_| SqliteStore::in_memory().expect("in-memory fallback"));
-    // D-5: report the search the served graph runs. A refused graph serves nothing to search.
-    // The server serves SQLite today (`fts5`); a Postgres graph reports through the same method.
-    if graph_refused.is_none() {
-        if let Some(mode) = wicked_estate_store::GraphStoreMutExt::text_search_mode(&sync_store) {
-            status = status.with_search_mode(mode);
-        }
-    }
-
     // (#358) Name misses are logged to `search_misses` under this server's session id (one stdio
     // process = one MCP session). Best-effort: a failed write never touches the response, and a
-    // read-only server logs nothing.
+    // read-only server logs nothing. A Postgres graph keeps no miss log (the trait's no-op; A7,
+    // docs/team-runtime.md), so a team server logs none.
     let mcp_session = format!(
         "mcp-{}-{}",
         std::process::id(),
@@ -671,7 +694,7 @@ async fn serve() -> Result<()> {
             .map(|d| d.as_millis())
             .unwrap_or(0)
     );
-    let log_miss = |store: &mut SqliteStore, resp: &serde_json::Value| {
+    let log_miss = |store: &mut dyn GraphStoreMutExt, resp: &serde_json::Value| {
         if read_only {
             return;
         }
@@ -680,12 +703,7 @@ async fn serve() -> Result<()> {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0);
-            let _ = wicked_estate_core::GraphWrite::record_search_miss(
-                store,
-                &query,
-                now_ms,
-                Some(&mcp_session),
-            );
+            let _ = store.record_search_miss(&query, now_ms, Some(&mcp_session));
         }
     };
 
@@ -705,13 +723,10 @@ async fn serve() -> Result<()> {
     let mut request_cache: HashMap<String, serde_json::Value> = HashMap::new();
     // The graph version the L1 entries were answered at.
     let mut cache_graph_version: Option<String> = None;
-    let mut cache_db_mtime: Option<std::time::SystemTime> = if db_path != ":memory:" {
-        std::fs::metadata(&db_path)
-            .ok()
-            .and_then(|m| m.modified().ok())
-    } else {
-        None
-    };
+    let mut cache_db_mtime: Option<std::time::SystemTime> = graph_file
+        .as_deref()
+        .and_then(|path| std::fs::metadata(path).ok())
+        .and_then(|m| m.modified().ok());
 
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
     let mut lines = stdin.lines();
@@ -747,7 +762,10 @@ async fn serve() -> Result<()> {
 
         // Invalidate cache if the DB file was modified since last check (external re-index).
         if let Some(ref mut baseline) = cache_db_mtime {
-            if let Ok(current) = std::fs::metadata(&db_path).and_then(|m| m.modified()) {
+            if let Some(Ok(current)) = graph_file
+                .as_deref()
+                .map(|path| std::fs::metadata(path).and_then(|m| m.modified()))
+            {
                 if current != *baseline {
                     request_cache.clear();
                     *baseline = current;
@@ -757,8 +775,7 @@ async fn serve() -> Result<()> {
         // ...and whenever the graph version moved (#351 review): a re-index committed through the
         // WAL can leave the main file's mtime unchanged, and an L1 hit would then be annotated
         // against the NEW graph's digests and certified fresh. L2 already keys on the version.
-        let version_now =
-            wicked_estate_store::GraphStoreMutExt::meta_get_key(&sync_store, "graph_version");
+        let version_now = sync_store.meta_get_key("graph_version");
         if version_now != cache_graph_version {
             request_cache.clear();
             cache_graph_version = version_now;
@@ -787,7 +804,7 @@ async fn serve() -> Result<()> {
             == Some("tools/call"))
         .then(|| req["params"]["name"].as_str().unwrap_or("").to_string());
 
-        // Cache hit: L1 (HashMap) then L2 (SQLite).
+        // Cache hit: L1 (HashMap) then L2 (the graph store's own `cache` table).
         if let Some(ref key) = cache_key {
             // L1 — fast in-memory hit.
             if let Some(cached) = request_cache.get(key) {
@@ -804,7 +821,7 @@ async fn serve() -> Result<()> {
                     true,
                 );
                 hit["id"] = req["id"].clone();
-                log_miss(&mut sync_store, &hit);
+                log_miss(sync_store.as_mut(), &hit);
                 let bytes =
                     serde_json::to_vec(&hit).context("failed to serialise cached response")?;
                 let mut out = stdout.lock();
@@ -813,8 +830,9 @@ async fn serve() -> Result<()> {
                 out.flush()?;
                 continue;
             }
-            // L2 — SQLite persistent cache.
-            if let Ok(Some(raw)) = store.cache_get(key).await {
+            // L2 — the graph store's persistent cache, through the dispatch's own handle (it
+            // answers None for a store pending redaction, #405).
+            if let Some(raw) = sync_store.cache_get_key(key) {
                 if let Ok(cached) = serde_json::from_str::<serde_json::Value>(&raw) {
                     // Warm L1 so subsequent hits stay in-memory.
                     request_cache.insert(key.clone(), cached.clone());
@@ -827,7 +845,7 @@ async fn serve() -> Result<()> {
                     );
                     let mut hit = cached;
                     hit["id"] = req["id"].clone();
-                    log_miss(&mut sync_store, &hit);
+                    log_miss(sync_store.as_mut(), &hit);
                     if let Some(tool) = &call_tool {
                         wicked_estate_mcp::annotate_tool_response(&mut hit, tool, &mut freshness);
                     }
@@ -866,7 +884,7 @@ async fn serve() -> Result<()> {
                 memory: m as &mut dyn MemoryApi<Error = anyhow::Error>,
                 knowledge: k as &mut dyn KnowledgeApi,
             });
-            let mut call = |s: &SqliteStore| {
+            let mut call = |s: &dyn GraphStoreMutExt| {
                 handle_request_unified_status(
                     s,
                     &req,
@@ -878,10 +896,10 @@ async fn serve() -> Result<()> {
                 )
             };
             if !export_scope {
-                return call(&sync_store);
+                return call(sync_store.as_ref());
             }
             // wicked-garden#1652: the export and the markers it is checked against, in ONE snapshot.
-            wicked_estate_mcp::export_in_snapshot(&sync_store, &req["id"], call)
+            wicked_estate_mcp::export_in_snapshot(sync_store.as_ref(), &req["id"], call)
         });
         emit_tool_duration(
             std::sync::Arc::clone(&otel_sink),
@@ -931,13 +949,21 @@ async fn serve() -> Result<()> {
             });
         }
 
-        // Store in cache (tools/call only; skip notifications which return null).
-        if let Some(key) = cache_key {
+        // Store in cache (tools/call only; skip notifications which return null). An error or a
+        // refusal is never cached: it may be transient (a pool timeout), and on a team store the
+        // L2 row would serve it to every session until the next index.
+        let failed = resp.get("error").is_some()
+            || resp
+                .pointer("/result/isError")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        if let Some(key) = cache_key.filter(|_| !failed) {
             request_cache.insert(key.clone(), resp.clone());
-            // L2 — persist to SQLite for cross-restart reuse; best-effort, ignore errors.
-            if !resp.is_null() {
+            // L2 — persist to the graph store for cross-restart reuse; best-effort. A read-only
+            // server writes nothing, its cache included.
+            if !read_only && !resp.is_null() {
                 if let Ok(raw) = serde_json::to_string(&resp) {
-                    let _ = store.cache_put(&key, &raw).await;
+                    sync_store.cache_put_key(&key, &raw);
                 }
             }
         }
@@ -946,7 +972,7 @@ async fn serve() -> Result<()> {
         if resp.is_null() {
             continue;
         }
-        log_miss(&mut sync_store, &resp);
+        log_miss(sync_store.as_mut(), &resp);
         if let Some(tool) = &call_tool {
             wicked_estate_mcp::annotate_tool_response(&mut resp, tool, &mut freshness);
         }

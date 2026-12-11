@@ -216,13 +216,6 @@ mod postgres {
         );
     }
 
-    /// A schema of its own, for tests that count `data_version` exactly (the shared one moves
-    /// with every other test's writes). Left behind: the CI database is a throwaway.
-    fn fresh(url: &str) -> (PostgresStore, wicked_estate_store::PgSchema) {
-        let schema = wicked_estate_store::PgSchema::parse(&format!("conf_dv_{}", tag())).unwrap();
-        (PostgresStore::open(url, &schema).unwrap(), schema)
-    }
-
     /// C4: on a fresh store `data_version` starts at 0 (opening, DDL included, writes no count),
     /// and every unbatched write through each write method moves it by exactly one commit.
     #[test]
@@ -346,6 +339,13 @@ mod postgres {
         });
         let reader = PostgresStore::open(&url, &schema).unwrap();
         assert_eq!(reader.data_version().unwrap(), (WRITERS * EACH) as u64);
+    }
+
+    /// A schema of its own, for tests that need an empty store (the shared one holds every other
+    /// test's rows). Left behind: the CI database is a throwaway.
+    fn fresh(url: &str) -> (PostgresStore, wicked_estate_store::PgSchema) {
+        let schema = wicked_estate_store::PgSchema::parse(&format!("conf_dv_{}", tag())).unwrap();
+        (PostgresStore::open(url, &schema).unwrap(), schema)
     }
 
     /// `len` base64 characters that do not compress: Postgres compresses a long value before it
@@ -569,5 +569,47 @@ mod postgres {
                 .any(|(id, _)| id == &sym(&t)),
             "the removed node's vector is gone"
         );
+    }
+    /// The serialized-write lock (B2/C6): a second writer of the same store and engine waits,
+    /// then is refused as WRITER-BUSY with no batch left open (the same store writes again right
+    /// after); another engine's writer is not held up; a nested call is refused.
+    #[test]
+    fn postgres_serialized_write_is_exclusive_bounded_and_recoverable() {
+        let Some(url) = url() else { return };
+        let _g = LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A writer name of this run's own: other runs on the database never contend with it.
+        let writer = format!("probe{}", tag());
+        let mut holder: Box<dyn DomainStore> = Box::new(open(&url).unwrap());
+        let mut other: Box<dyn DomainStore> = Box::new(open(&url).unwrap());
+        holder.begin_serialized_write(&writer).unwrap();
+
+        let nested = holder
+            .begin_serialized_write(&writer)
+            .unwrap_err()
+            .to_string();
+        assert!(nested.contains("inside an open batch"), "{nested}");
+
+        other
+            .begin_serialized_write(&format!("{writer}b"))
+            .expect("another engine's writer is not held up");
+        other.rollback_batch().unwrap();
+
+        let started = std::time::Instant::now();
+        let busy = other
+            .begin_serialized_write(&writer)
+            .unwrap_err()
+            .to_string();
+        assert!(busy.contains("WRITER-BUSY"), "{busy}");
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(25),
+            "it waited"
+        );
+        // Nothing is left open: the store reads, and once the holder ends, takes the lock.
+        assert_eq!(other.meta_get(&format!("{writer}_absent")).unwrap(), None);
+        holder.rollback_batch().unwrap();
+        other.begin_serialized_write(&writer).unwrap();
+        other.commit_batch().unwrap();
     }
 }
