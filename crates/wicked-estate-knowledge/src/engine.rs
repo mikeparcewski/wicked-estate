@@ -557,7 +557,7 @@ impl KnowledgeEngine {
             eng.store.begin_batch()?;
             eng.forget_in_batch(target, None)
         })?;
-        self.unlink_forgotten(&gone)?;
+        self.unlink_forgotten(&gone, "")?;
         Ok(report)
     }
 
@@ -662,30 +662,67 @@ impl KnowledgeEngine {
 
     /// Delete the cross-store links of `ids`, which a knowledge write removed and COMMITTED
     /// (#744). The overlay is another store whose deletes commit on their own, so they wait for
-    /// the knowledge commit: a write that fails keeps its nodes and their links. Ids are uuid-v7
-    /// (live-source ids are never forgotten), so none of these is a node written since.
-    fn unlink_forgotten(&self, ids: &[SymbolId]) -> Result<()> {
-        let Some(xedge) = &self.xedge else {
+    /// the knowledge commit: a write that fails keeps its nodes and their links. They run under
+    /// the knowledge writer lock, and only for an id still absent: an id written again since the
+    /// commit (an approval completed from its journal re-puts `proposal:<id>` and its links under
+    /// that lock) keeps its links. Every id is tried. A failure says the write committed
+    /// (`committed` names what it wrote) and names the ids whose links may remain; readers skip
+    /// a link whose knowledge node is gone.
+    fn unlink_forgotten(&mut self, ids: &[SymbolId], committed: &str) -> Result<()> {
+        if ids.is_empty() || self.xedge.is_none() {
             return Ok(());
-        };
-        let unlink = || -> Result<()> {
+        }
+        let outcome = self.serialized(|eng| {
+            // SQLite takes its write lock here (`BEGIN IMMEDIATE`); Postgres joins the open one.
+            eng.store.begin_batch()?;
+            let mut gone = Vec::new();
             for id in ids {
-                // XEdge::about (the existing knowledge writer) uses the memory engine label.
-                for engine in ["knowledge", "memory"] {
-                    xedge.delete_by_src_id(engine, &id.0)?;
+                if eng.store.get_node(id)?.is_none() {
+                    gone.push(id.0.clone());
                 }
             }
-            let owners: Vec<String> = ids.iter().map(|id| id.0.clone()).collect();
-            xedge.delete_typed_by_owners(&owners)?;
-            Ok(())
+            let Some(xedge) = eng.xedge.as_ref() else {
+                return Ok((Vec::new(), None));
+            };
+            let mut failed = std::collections::BTreeSet::new();
+            let mut first: Option<String> = None;
+            for id in &gone {
+                // XEdge::about (the existing knowledge writer) uses the memory engine label.
+                for engine in ["knowledge", "memory"] {
+                    if let Err(e) = xedge.delete_by_src_id(engine, id) {
+                        failed.insert(id.clone());
+                        first.get_or_insert(e.to_string());
+                    }
+                }
+            }
+            if let Err(e) = xedge.delete_typed_by_owners(&gone) {
+                failed.extend(gone.iter().cloned());
+                first.get_or_insert(e.to_string());
+            }
+            Ok::<_, wicked_estate_core::Error>((failed.into_iter().collect::<Vec<_>>(), first))
+        });
+        let (failed, cause) = match outcome {
+            Ok((_, None)) => return Ok(()),
+            Ok((failed, Some(cause))) => (failed, cause),
+            Err(e) => (ids.iter().map(|id| id.0.clone()).collect(), e.to_string()),
         };
-        unlink().map_err(|e| {
-            wicked_estate_core::Error::Storage(format!(
-                "the knowledge write committed, but deleting the cross-store links of its {} \
-                 removed node(s) failed: {e}",
-                ids.len()
-            ))
-        })
+        const SHOWN: usize = 10;
+        let more = failed.len().saturating_sub(SHOWN);
+        let mut named = failed
+            .iter()
+            .take(SHOWN)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        if more > 0 {
+            named.push_str(&format!(" and {more} more"));
+        }
+        Err(wicked_estate_core::Error::Storage(format!(
+            "the knowledge write committed{committed}, but deleting the cross-store links of \
+             {} of its {} removed node(s) failed ({named}): {cause}",
+            failed.len(),
+            ids.len()
+        )))
     }
 
     /// Replace citation-sourced knowledge atomically with a newly ingested document. SQLite's
@@ -722,7 +759,7 @@ impl KnowledgeEngine {
             let (doc, _) = eng.write_ingest(&doc, &chunks)?;
             Ok::<_, wicked_estate_core::Error>((doc.0, report, gone))
         })?;
-        self.unlink_forgotten(&gone)?;
+        self.unlink_forgotten(&gone, &format!(" (new document {doc})"))?;
         Ok((doc, report))
     }
 
@@ -1319,13 +1356,48 @@ mod tests {
         );
     }
 
+    /// #744: three links on `id`: a memory-labelled about-edge (the legacy writer's), a
+    /// knowledge-labelled edge, and a typed link it owns.
+    fn link3(xedge: &std::sync::Arc<dyn wicked_estate_overlay::XedgeWrite>, id: &str) {
+        use wicked_estate_overlay::{Endpoint, TypedXEdge, XEdge};
+        xedge.put_edge(&XEdge::about(id, "code", 0)).unwrap();
+        xedge
+            .put_edge(&XEdge {
+                source: Endpoint::new("knowledge", id, 0),
+                target: Endpoint::new("estate", "code", 0),
+                rel: "about".into(),
+                confidence: 1.0,
+                provenance: "test".into(),
+            })
+            .unwrap();
+        xedge
+            .put_typed(&TypedXEdge {
+                source: Endpoint::new("knowledge", id, 0),
+                target: Endpoint::new("estate", "code", 0),
+                rel: "describes".into(),
+                owner: id.to_string(),
+                confidence: 1.0,
+                meta: "{}".into(),
+            })
+            .unwrap();
+    }
+
+    /// The links [`link3`] writes that are still there.
+    fn links(xedge: &std::sync::Arc<dyn wicked_estate_overlay::XedgeWrite>, id: &str) -> usize {
+        let r = xedge.reader();
+        let plain: usize = ["memory", "knowledge"]
+            .iter()
+            .map(|e| r.out_edges(e, id, &[]).unwrap().len())
+            .sum();
+        plain + r.typed_by_owner(id).unwrap().len()
+    }
+
     /// #744: a replacement whose new write fails rolls the knowledge batch back; the old
     /// document, its chunk and every cross-store link of both are still there. The overlay is on
     /// the suite's backend (a Postgres schema of its own under WICKED_TEST_KNOWLEDGE_BACKEND).
+    /// Another source's document keeps its links throughout.
     #[test]
     fn a_failed_replacement_keeps_the_old_document_and_its_links() {
-        use wicked_estate_overlay::{Endpoint, TypedXEdge, XEdge, XedgeWrite};
-
         let xedge = crate::testing::xedge();
         let mut eng = crate::testing::engine()
             .unwrap()
@@ -1334,40 +1406,18 @@ mod tests {
         let (doc, chunks) = eng
             .ingest("refunds", &["refunds within 30 days".into()], "", source, 1)
             .unwrap();
+        let (other, _) = eng
+            .ingest(
+                "returns",
+                &["returns need a receipt".into()],
+                "",
+                "cite:returns",
+                1,
+            )
+            .unwrap();
         let ids = [doc.0.clone(), chunks[0].0.clone()];
-        for id in &ids {
-            xedge
-                .put_edge(&XEdge::about(id.as_str(), "code", 0))
-                .unwrap();
-            xedge
-                .put_edge(&XEdge {
-                    source: Endpoint::new("knowledge", id.as_str(), 0),
-                    target: Endpoint::new("estate", "code", 0),
-                    rel: "about".into(),
-                    confidence: 1.0,
-                    provenance: "test".into(),
-                })
-                .unwrap();
-            xedge
-                .put_typed(&TypedXEdge {
-                    source: Endpoint::new("knowledge", id.as_str(), 0),
-                    target: Endpoint::new("estate", "code", 0),
-                    rel: "describes".into(),
-                    owner: id.clone(),
-                    confidence: 1.0,
-                    meta: "{}".into(),
-                })
-                .unwrap();
-        }
-        let links = |x: &std::sync::Arc<dyn XedgeWrite>, id: &str| {
-            let r = x.reader();
-            let plain: usize = ["memory", "knowledge"]
-                .iter()
-                .map(|e| r.out_edges(e, id, &[]).unwrap().len())
-                .sum();
-            plain + r.typed_by_owner(id).unwrap().len()
-        };
-        for id in &ids {
+        for id in ids.iter().chain([&other.0]) {
+            link3(&xedge, id);
             assert_eq!(links(&xedge, id), 3, "{id} starts with its links");
         }
 
@@ -1389,7 +1439,7 @@ mod tests {
             "the old document is back"
         );
         assert!(eng.node(&chunks[0]).unwrap().is_some(), "and its chunk");
-        for id in &ids {
+        for id in ids.iter().chain([&other.0]) {
             assert_eq!(links(&xedge, id), 3, "{id} keeps every link");
         }
 
@@ -1405,10 +1455,137 @@ mod tests {
             .unwrap();
         assert_eq!(report.forgotten, 2);
         assert!(eng.node(&doc).unwrap().is_none());
+        assert!(eng.node(&chunks[0]).unwrap().is_none());
         assert!(eng.node(&SymbolId(new_doc)).unwrap().is_some());
         for id in &ids {
             assert_eq!(links(&xedge, id), 0, "{id}'s links go with it");
         }
+        assert_eq!(
+            links(&xedge, &other.0),
+            3,
+            "another source's document keeps its links"
+        );
+    }
+
+    /// #744: the links are deleted after the commit, under the writer lock, and only for an id
+    /// still absent then: an id written again since (an approval completed from its journal
+    /// re-puts `proposal:<id>` with its links) keeps them.
+    #[test]
+    fn links_of_an_id_written_again_since_the_commit_are_kept() {
+        let xedge = crate::testing::xedge();
+        let mut eng = crate::testing::engine()
+            .unwrap()
+            .with_xedge_store(xedge.clone());
+        let id = eng
+            .write(&KNode::new(KClass::Concept, "refunds", "", "s", 1))
+            .unwrap();
+        link3(&xedge, &id.0);
+        eng.unlink_forgotten(std::slice::from_ref(&id), "").unwrap();
+        assert_eq!(links(&xedge, &id.0), 3, "a live id keeps its links");
+        eng.store.remove_nodes(std::slice::from_ref(&id)).unwrap();
+        eng.unlink_forgotten(std::slice::from_ref(&id), "").unwrap();
+        assert_eq!(links(&xedge, &id.0), 0, "an absent one's go");
+    }
+
+    /// An overlay whose deletes fail while `fail` is set: a link delete after the commit.
+    struct FailingDeletes {
+        inner: std::sync::Arc<dyn wicked_estate_overlay::XedgeWrite>,
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    impl FailingDeletes {
+        fn check(&self) -> Result<()> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(wicked_estate_core::Error::Storage(
+                    "injected delete failure".into(),
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    impl wicked_estate_overlay::XedgeWrite for FailingDeletes {
+        fn schema_version(&self) -> Result<i64> {
+            self.inner.schema_version()
+        }
+        fn put_edge(&self, edge: &wicked_estate_overlay::XEdge) -> Result<()> {
+            self.inner.put_edge(edge)
+        }
+        fn len(&self) -> Result<u64> {
+            self.inner.len()
+        }
+        fn delete_by_src_id(&self, src_engine: &str, src_id: &str) -> Result<u64> {
+            self.check()?;
+            self.inner.delete_by_src_id(src_engine, src_id)
+        }
+        fn put_typed(&self, e: &wicked_estate_overlay::TypedXEdge) -> Result<()> {
+            self.inner.put_typed(e)
+        }
+        fn put_typed_batch(&self, edges: &[wicked_estate_overlay::TypedXEdge]) -> Result<()> {
+            self.inner.put_typed_batch(edges)
+        }
+        fn delete_typed_by_owners(&self, owners: &[String]) -> Result<u64> {
+            self.check()?;
+            self.inner.delete_typed_by_owners(owners)
+        }
+        fn delete_typed_by_owner(&self, owner: &str) -> Result<u64> {
+            self.check()?;
+            self.inner.delete_typed_by_owner(owner)
+        }
+        fn typed_len(&self) -> Result<u64> {
+            self.inner.typed_len()
+        }
+        fn reader(&self) -> std::sync::Arc<dyn wicked_estate_overlay::XedgeRead> {
+            self.inner.reader()
+        }
+    }
+
+    /// #744: a link delete that fails after the knowledge commit is an error that says the
+    /// write committed and names the ids whose links remain; the write stays committed.
+    #[test]
+    fn a_failed_unlink_after_the_commit_names_the_ids_and_the_write_stays() {
+        let inner = crate::testing::xedge();
+        let failing = std::sync::Arc::new(FailingDeletes {
+            inner: inner.clone(),
+            fail: std::sync::atomic::AtomicBool::new(true),
+        });
+        let mut eng = crate::testing::engine()
+            .unwrap()
+            .with_xedge_store(failing.clone());
+        let (doc, chunks) = eng
+            .ingest(
+                "refunds",
+                &["refunds within 30 days".into()],
+                "",
+                "cite:r",
+                1,
+            )
+            .unwrap();
+        link3(&inner, &doc.0);
+        let err = eng
+            .ingest_replacing("refunds v2", &["14 days".into()], "", "cite:r", 2)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("the knowledge write committed (new document "),
+            "{err}"
+        );
+        assert!(err.contains("2 of its 2 removed node(s)"), "{err}");
+        assert!(err.contains(&doc.0) && err.contains(&chunks[0].0), "{err}");
+        assert!(
+            eng.node(&doc).unwrap().is_none(),
+            "the replacement stays committed"
+        );
+        assert_eq!(
+            links(&inner, &doc.0),
+            3,
+            "its links remain, as the error says"
+        );
+        // Nothing removed: no link delete is attempted, so no error.
+        let report = eng
+            .forget(&ForgetTarget::Source("cite:none".into()))
+            .unwrap();
+        assert_eq!(report.forgotten, 0);
     }
 
     #[test]
