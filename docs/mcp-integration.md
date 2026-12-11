@@ -100,8 +100,10 @@ store set, every recipe on this page serves the local graph it names and warns (
 `initialize` instructions and in the `tools/list` `_meta`). `WICKED_ESTATE_DB` is a local pin too.
 To have the team store win, launch the server with no local graph, for example
 `claude mcp add wicked-estate -s project -- wicked-estate-mcp` with `WICKED_STORE_URL` set.
-That launch then serves the shared Postgres graph (its memory and knowledge stores stay local for
-now; [team-runtime.md](team-runtime.md)).
+That launch then serves the shared Postgres graph. Memory and knowledge move to the team Postgres
+when `WICKED_MEMORY_DB` and `WICKED_KNOWLEDGE_DB` (and `WICKED_XEDGE_DB` for cross-edges) name it,
+each with its own schema (`?schema=estate_memory`, `estate_knowledge`, `estate_xedge`); unset, they
+stay in local SQLite ([team-runtime.md](team-runtime.md)).
 
 **Or a project `.mcp.json`** (repo root):
 

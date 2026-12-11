@@ -43,11 +43,15 @@ import type { CSSProperties, ReactNode, KeyboardEvent as ReactKeyboardEvent } fr
      (wicked-estate-mcp): the [[bin]] entries in crates/wicked-estate/Cargo.toml
      and crates/wicked-estate-mcp/Cargo.toml, shipped by
      .github/workflows/binaries.yml. Never "one binary".
-   - Storage: memory and knowledge use local SQLite; a shared PostgreSQL code
-     graph (the team store, WICKED_STORE_URL) is served by the CLI and the MCP
-     server on a postgres build (the release binaries, or --features postgres).
-     A local --db or WICKED_ESTATE_DB outranks the team store: the binary then
-     warns and serves the local store (docs/team-runtime.md). Estate reads no
+   - Storage: the graph, memory and knowledge use local SQLite by default. On a
+     postgres build (the release binaries, or --features postgres) a team shares
+     them on one PostgreSQL: the code graph through the team store
+     (WICKED_STORE_URL), served by the CLI and the MCP server; memory and
+     knowledge (and cross-edges) through WICKED_MEMORY_DB / WICKED_KNOWLEDGE_DB /
+     WICKED_XEDGE_DB naming it (schemas estate_memory, estate_knowledge,
+     estate_xedge), served by the MCP server. A local --db or WICKED_ESTATE_DB
+     outranks the team store: the binary then warns and serves the local store
+     (docs/team-runtime.md, "What team mode covers today"). Estate reads no
      WICKED_RUNTIME.
    - The playground is scripted: it shows the shape of real answers, it never
      runs a query. Every datum below (BLAST, WHY, STACK, the order.paid edges,
@@ -1127,13 +1131,13 @@ function Storage() {
     ['Writers', 'one writer, no daemon', 'the whole team, concurrently'],
     ['Setup', 'nothing to run', 'WICKED_STORE_URL=postgres://…?schema=…, on a --features postgres build'],
     ['MCP server', 'serves it', 'serves the team graph; a local --db or WICKED_ESTATE_DB outranks it, with a warning'],
-    ['Memory and knowledge', 'local SQLite', 'still local SQLite; not shared yet'],
+    ['Memory and knowledge', 'local SQLite', 'the MCP server serves them from the team Postgres when WICKED_MEMORY_DB and WICKED_KNOWLEDGE_DB name it'],
   ]
   const mode = shared ? 'team' : 'solo'
   return (
     <Section id="storage">
       <Head n="04" label="Where it lives" title="Local by default." wide
-        sub={<>The CLI and the MCP server keep the graph, memory and knowledge in local SQLite, with no database server to run. <span className="sub-fine">A shared PostgreSQL code graph for a team is optional; the CLI and the MCP server serve it, while memory and knowledge stay local. Given a local --db in team mode, either warns and serves it.</span></>} />
+        sub={<>The CLI and the MCP server keep the graph, memory and knowledge in local SQLite, with no database server to run. <span className="sub-fine">A team can share all three on one PostgreSQL instead, each store opting in. Given a local --db in team mode, either warns and serves it.</span></>} />
       <div className="seg-row" role="group" aria-label="Storage">
         <button type="button" className="seg" aria-pressed={!shared} data-on={!shared} onClick={() => setShared(false)}>SQLite · solo</button>
         <button type="button" className="seg" aria-pressed={shared} data-on={shared} onClick={() => setShared(true)}>PostgreSQL · team</button>
@@ -1142,7 +1146,7 @@ function Storage() {
       <div className="sd-grid">
         <div className="rock-panel sd" data-mode={mode} role="img"
           aria-label={shared
-            ? 'Team: the code graph moves to a shared PostgreSQL that the CLI and the MCP server both serve; memory and knowledge stay local'
+            ? 'Team: the code graph moves to a shared PostgreSQL that the CLI and the MCP server serve; memory and knowledge join it, served by the MCP server, when WICKED_MEMORY_DB and WICKED_KNOWLEDGE_DB name it'
             : 'Solo: one machine holds graph.db, memory and knowledge in SQLite, with the CLI and the MCP server attached'}>
           <div className="sd-box sd-box--local">
             <p className="sd-label">Your machine</p>
@@ -1151,19 +1155,23 @@ function Storage() {
               <span className="sd-proc sd-proc--mcp"><code>wicked-estate-mcp</code><small>MCP server</small><em className="sd-team">serves team mode</em></span>
             </div>
             <div className="sd-dbs">
-              <span className="cyl cyl--graph sd-local-graph"><i />graph.db</span>
+              <span className="cyl cyl--graph"><i />graph.db</span>
               <span className="cyl cyl--memory"><i />memory</span>
               <span className="cyl cyl--knowledge"><i />knowledge</span>
             </div>
             <p className="sd-foot">SQLite · nothing to run</p>
           </div>
-          {/* the code graph travels the connector to the shared Postgres; in team mode its writes keep flowing */}
+          {/* the stores travel the connector to the shared Postgres; in team mode their writes keep flowing */}
           <div className="sd-link" aria-hidden><span><b className="sd-trip" key={mode} /><b className="sd-flow" /></span></div>
           <div className="sd-box sd-box--shared">
             <p className="sd-label">Shared PostgreSQL</p>
             <div className="sd-dbs sd-dbs--shared">
               {/* solo shows the team picture as a dimmed outline */}
-              <span className="cyl cyl--graph sd-shared-graph"><i />code graph</span>
+              <span className="sd-shared-cyls">
+                <span className="cyl cyl--graph sd-shared-db"><i />graph</span>
+                <span className="cyl cyl--memory sd-shared-db"><i />memory</span>
+                <span className="cyl cyl--knowledge sd-shared-db"><i />knowledge</span>
+              </span>
               <span className="sd-empty"><span className="stk"><span data-off={shared ? 'true' : undefined}>not used solo</span><span data-off={!shared ? 'true' : undefined}>the whole team, concurrently</span></span></span>
             </div>
             <p className="sd-foot">built with <code>--features postgres</code></p>
