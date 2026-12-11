@@ -400,6 +400,7 @@ jobs:
         run: |
           docker exec ${{ job.services.postgres.id }} createdb -U wicked estate_xedge
           cargo test -p wicked-estate-overlay --features postgres --test xedge_conformance
+          cargo test -p wicked-estate-overlay --features postgres --lib
           cargo test -p wicked-estate-memory --features postgres --test xedge_backend
       # B1/B5/B6: the memory engine on a live Postgres: the round trip (capture, recall,
       # reinforce, consolidate, approve, erase), consolidation seeing another host's captures (no

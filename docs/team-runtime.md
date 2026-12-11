@@ -163,6 +163,13 @@ A process keeps one connection pool per team URL (at most 8 connections, idle
 ones closed after 60 s), shared by every store it opens there. Statements see
 their store's schema only: `search_path` is that schema, then `pg_temp`, without
 `public`.
+A read-only store's statements run under a `statement_timeout` of 30 s
+(`READ_STATEMENT_TIMEOUT`), or the connection's own lower default (for example a
+pool URL's `options[statement_timeout]`): a statement on a store that stalls ends
+with the error "statement timed out ..." instead of waiting. The bound is per
+statement, not per call. Writers go back to the connection's default (none unless
+it sets one). Each checkout sets its own value, so a writer never keeps a
+reader's.
 
 ## Moving local stores into the team store (`wicked-estate migrate`)
 
