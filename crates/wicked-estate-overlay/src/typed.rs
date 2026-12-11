@@ -202,6 +202,111 @@ impl XedgeStore {
         Ok(n)
     }
 
+    /// [`XedgeWrite::delete_links`](crate::XedgeWrite::delete_links): the plain rows of `src_ids`
+    /// under `src_engines` and the typed rows they own, in one `BEGIN IMMEDIATE` transaction (one
+    /// id at a time inside it). `bound` covers the whole call: taking this store's connection
+    /// mutex (another call of this process may hold it), the SQLite write lock (the connection's
+    /// busy timeout is the time left, then back to [`BUSY_TIMEOUT`](crate::xedge::BUSY_TIMEOUT)),
+    /// and executing (a watchdog interrupts the connection at the deadline, which rolls the
+    /// transaction back). Past the deadline the call fails and every row stays.
+    pub fn delete_links(
+        &self,
+        src_engines: &[&str],
+        src_ids: &[String],
+        bound: std::time::Duration,
+    ) -> Result<u64> {
+        if src_ids.is_empty() {
+            return Ok(0);
+        }
+        let deadline = std::time::Instant::now() + bound;
+        let timed_out = || {
+            wicked_estate_core::Error::Storage(format!(
+                "xedge: deleting the links of {} node(s) gave up after {bound:?}",
+                src_ids.len()
+            ))
+        };
+        let mut conn = loop {
+            match self.conn.try_lock() {
+                Ok(c) => break c,
+                Err(std::sync::TryLockError::Poisoned(_)) => panic!("xedge mutex poisoned"),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(timed_out());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+        };
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(timed_out());
+        }
+        conn.busy_timeout(left).map_err(map_err)?;
+        // Two checks, because SQLite drops an interrupt that lands between statements (it clears
+        // the flag when the next one starts): the watchdog stops a statement that runs past the
+        // deadline, and the deadline is checked before every statement and the commit. The
+        // watchdog is joined before the mutex guard drops, so it never touches another call.
+        let interrupt = conn.get_interrupt_handle();
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(left) {
+                interrupt.interrupt();
+            }
+        });
+        let in_time = || {
+            if std::time::Instant::now() >= deadline {
+                Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
+                    None,
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        let deleted = (|| -> rusqlite::Result<u64> {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let mut n = 0u64;
+            for engine in src_engines {
+                for id in src_ids {
+                    in_time()?;
+                    n += tx.execute(
+                        "DELETE FROM xedges WHERE src_engine = ?1 AND src_id = ?2",
+                        params![engine, id],
+                    )? as u64;
+                }
+            }
+            let typed: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'typed_xedges'",
+                [],
+                |r| r.get(0),
+            )?;
+            if typed > 0 {
+                for owner in src_ids {
+                    in_time()?;
+                    n += tx.execute("DELETE FROM typed_xedges WHERE owner = ?1", params![owner])?
+                        as u64;
+                }
+            }
+            in_time()?;
+            tx.commit()?;
+            Ok(n)
+        })();
+        drop(done);
+        let _ = watchdog.join();
+        conn.busy_timeout(crate::xedge::BUSY_TIMEOUT)
+            .map_err(map_err)?;
+        match deleted {
+            Ok(n) => Ok(n),
+            Err(rusqlite::Error::SqliteFailure(f, _))
+                if f.code == rusqlite::ErrorCode::OperationInterrupted
+                    || f.code == rusqlite::ErrorCode::DatabaseBusy =>
+            {
+                Err(timed_out())
+            }
+            Err(e) => Err(map_err(e)),
+        }
+    }
+
     /// Delete every typed edge `owner` asserted. Returns the number of rows removed.
     pub fn delete_typed_by_owner(&self, owner: &str) -> Result<u64> {
         let conn = self.conn.lock().expect("xedge mutex poisoned");
@@ -669,5 +774,52 @@ mod limit_tests {
         let some = r.typed_out("knowledge", "hub", &[], 10).unwrap();
         assert_eq!(some.len(), 10);
         assert_eq!(some[0].target.stable_id, "n00", "a stable order");
+    }
+
+    /// #744 r3: `delete_links`' bound covers waiting for this store's connection mutex, which
+    /// another call of the process holds (here for 2 s), and the connection's busy timeout is
+    /// back to [`BUSY_TIMEOUT`](crate::xedge::BUSY_TIMEOUT) afterwards. Before r3 the call waited
+    /// for the mutex, then deleted.
+    #[test]
+    fn delete_links_gives_up_waiting_for_the_connection_mutex() {
+        let store = XedgeStore::in_memory().unwrap();
+        store
+            .put_typed(&TypedXEdge {
+                source: Endpoint::new("knowledge", "doc:a", 0),
+                target: Endpoint::new("estate", "T", 0),
+                rel: "describes".into(),
+                owner: "shape:a".into(),
+                confidence: 1.0,
+                meta: "{}".into(),
+            })
+            .unwrap();
+        let conn = store.conn.clone();
+        let (held, ready) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _guard = conn.lock().unwrap();
+            held.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        });
+        ready.recv().unwrap();
+        let bound = std::time::Duration::from_millis(200);
+        let t0 = std::time::Instant::now();
+        let r = store.delete_links(&["knowledge"], &["shape:a".to_string()], bound);
+        let took = t0.elapsed();
+        assert!(r.is_err(), "{r:?}");
+        assert!(took < std::time::Duration::from_millis(1500), "{took:?}");
+        holder.join().unwrap();
+        assert_eq!(store.typed_len().unwrap(), 1, "nothing deleted");
+        // A call that runs restores the connection's busy timeout.
+        store
+            .delete_links(&["knowledge"], &["shape:a".to_string()], bound)
+            .unwrap();
+        assert_eq!(store.typed_len().unwrap(), 0);
+        let busy: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+            .unwrap();
+        assert_eq!(busy, crate::xedge::BUSY_TIMEOUT.as_millis() as i64);
     }
 }

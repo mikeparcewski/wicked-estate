@@ -310,10 +310,71 @@ fn data_version_moves_on_other_commits(open: &dyn Fn() -> Arc<dyn XedgeWrite>) {
     assert_eq!(ra.data_version().unwrap(), v4, "no change, no move");
 }
 
+/// `delete_links` (#744): the plain rows of the ids under the named engines and the typed rows
+/// the ids own go in one call; a row of another engine or id, or one the id only touches (another
+/// owner asserted it), stays.
+fn delete_links_rows(s: &dyn XedgeWrite) {
+    let bound = std::time::Duration::from_secs(5);
+    assert_eq!(
+        s.delete_links(&["knowledge", "memory"], &[], bound)
+            .unwrap(),
+        0
+    );
+    let row = |engine: &str, src: &str, tgt: &str| XEdge {
+        source: Endpoint::new(engine, src, 0),
+        target: Endpoint::new("estate", tgt, 0),
+        rel: "about".into(),
+        confidence: 1.0,
+        provenance: "t".into(),
+    };
+    for e in [
+        row("knowledge", "dl:a", "c1"),
+        row("memory", "dl:a", "c2"),
+        row("other", "dl:a", "c3"),
+        row("knowledge", "dl:b", "c4"),
+    ] {
+        s.put_edge(&e).unwrap();
+    }
+    s.put_typed_batch(&[
+        typed("dl:x", "T", "describes", "dl:a"),
+        typed("dl:a", "T", "describes", "dl:other"),
+    ])
+    .unwrap();
+    let (plain0, typed0) = (s.len().unwrap(), s.typed_len().unwrap());
+    let ids = ["dl:a".to_string()];
+    assert_eq!(
+        s.delete_links(&["knowledge", "memory"], &ids, bound)
+            .unwrap(),
+        3
+    );
+    assert_eq!(s.len().unwrap(), plain0 - 2);
+    assert_eq!(s.typed_len().unwrap(), typed0 - 1);
+    let r = s.reader();
+    assert_eq!(
+        r.out_edges("other", "dl:a", &[]).unwrap().len(),
+        1,
+        "another engine's row"
+    );
+    assert_eq!(
+        r.out_edges("knowledge", "dl:b", &[]).unwrap().len(),
+        1,
+        "another id's row"
+    );
+    let touched = r.typed_out("knowledge", "dl:a", &[], 10).unwrap();
+    assert_eq!(touched.len(), 1, "a row another owner asserted");
+    assert_eq!(touched[0].owner, "dl:other");
+    assert_eq!(
+        s.delete_links(&["knowledge", "memory"], &ids, bound)
+            .unwrap(),
+        0
+    );
+}
+
 fn suite(open: &dyn Fn() -> Arc<dyn XedgeWrite>) {
     let s = open();
     untyped_rows(s.as_ref());
     typed_rows(s.as_ref());
+    delete_links_rows(s.as_ref());
     data_version_moves_on_other_commits(open);
 }
 
@@ -355,6 +416,89 @@ fn sqlite_read_snapshot_does_not_see_a_write_committed_inside_it() {
     );
     assert_eq!(r.all_edges().unwrap().len(), 2, "the snapshot ended");
     assert_eq!(r.all_typed().unwrap().len(), 2);
+}
+
+/// A row of `id`'s links: one plain row under `knowledge` and one typed row it owns.
+fn seed_links(s: &dyn XedgeWrite, id: &str) {
+    s.put_edge(&XEdge {
+        source: Endpoint::new("knowledge", id, 0),
+        target: Endpoint::new("estate", "code", 0),
+        rel: "about".into(),
+        confidence: 1.0,
+        provenance: "t".into(),
+    })
+    .unwrap();
+    s.put_typed(&typed("doc:s", "T", "describes", id)).unwrap();
+}
+
+/// #744 r3: `delete_links` gives up within its bound (here shorter than the connection's
+/// 5 s busy timeout) while another connection holds the write lock, and deletes nothing.
+#[test]
+fn sqlite_delete_links_gives_up_within_its_bound_on_a_held_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("xedge.db").to_str().unwrap().to_string();
+    let s = XedgeStore::open(&path).unwrap();
+    seed_links(&s, "k:1");
+    let holder = rusqlite::Connection::open(&path).unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let t0 = std::time::Instant::now();
+    let r = XedgeWrite::delete_links(
+        &s,
+        &["knowledge"],
+        &["k:1".to_string()],
+        std::time::Duration::from_millis(300),
+    );
+    let took = t0.elapsed();
+    assert!(r.is_err(), "{r:?}");
+    assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+    holder.execute_batch("ROLLBACK").unwrap();
+    assert_eq!((s.len().unwrap(), s.typed_len().unwrap()), (1, 1));
+}
+
+/// #744 r3: a delete that fails after the plain rows went (a trigger refuses the typed delete)
+/// leaves every row: the call is one transaction.
+#[test]
+fn sqlite_delete_links_rolls_back_when_a_later_delete_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("xedge.db").to_str().unwrap().to_string();
+    let s = XedgeStore::open(&path).unwrap();
+    seed_links(&s, "k:1");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER boom BEFORE DELETE ON typed_xedges BEGIN SELECT RAISE(ABORT, 'boom'); END",
+        )
+        .unwrap();
+    let r = XedgeWrite::delete_links(
+        &s,
+        &["knowledge"],
+        &["k:1".to_string()],
+        std::time::Duration::from_secs(5),
+    );
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!((s.len().unwrap(), s.typed_len().unwrap()), (1, 1));
+}
+
+/// #744 r3: the bound covers running the deletes too: a call over many ids stops at its
+/// deadline, rolls back, and deletes nothing. Without the bound it runs every delete.
+#[test]
+fn sqlite_delete_links_stops_running_at_its_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("xedge.db").to_str().unwrap().to_string();
+    let s = XedgeStore::open(&path).unwrap();
+    seed_links(&s, "k:0");
+    let ids: Vec<String> = (0..200_000).map(|i| format!("k:{i}")).collect();
+    let t0 = std::time::Instant::now();
+    let r = XedgeWrite::delete_links(
+        &s,
+        &["knowledge", "memory"],
+        &ids,
+        std::time::Duration::from_millis(100),
+    );
+    let took = t0.elapsed();
+    assert!(r.is_err(), "{r:?} after {took:?}");
+    assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+    assert_eq!((s.len().unwrap(), s.typed_len().unwrap()), (1, 1));
 }
 
 /// The SQLite reader handle is the same database as its store (an in-memory store included).
@@ -464,6 +608,106 @@ mod postgres {
             .is_err()
         );
         assert_eq!(s.typed_len().unwrap(), 0, "the first row rolled back");
+        assert_eq!(r.data_version().unwrap(), v0, "no bump without a commit");
+    }
+
+    /// #744 r3: `delete_links` gives up within its bound while another transaction holds the
+    /// overlay's writer row, and deletes nothing.
+    #[test]
+    fn postgres_delete_links_gives_up_within_its_bound_on_a_held_writer_row() {
+        let Some(url) = url() else { return };
+        let scratch = Scratch::new(&url);
+        let s = PgXedgeStore::open(&url, &scratch.schema()).unwrap();
+        seed_links(&s, "k:1");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let pool = rt.block_on(sqlx::PgPool::connect(&url)).unwrap();
+        let mut holder = rt.block_on(pool.begin()).unwrap();
+        let lock = format!(
+            "SELECT v FROM \"{}\".meta WHERE k = 'data_version' FOR UPDATE",
+            scratch.name
+        );
+        rt.block_on(sqlx::query(&lock).execute(&mut *holder))
+            .unwrap();
+        let t0 = std::time::Instant::now();
+        let r = s.delete_links(
+            &["knowledge"],
+            &["k:1".to_string()],
+            std::time::Duration::from_millis(300),
+        );
+        let took = t0.elapsed();
+        assert!(r.is_err(), "{r:?}");
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+        rt.block_on(holder.rollback()).unwrap();
+        assert_eq!((s.len().unwrap(), s.typed_len().unwrap()), (1, 1));
+    }
+
+    /// #744 r3: the bound covers getting a connection: with every connection of the process's
+    /// pool taken, the call gives up within its bound (the pool's own wait is 30 s). The URL
+    /// carries its own `application_name`, so this test has a pool no other test uses.
+    #[test]
+    fn postgres_delete_links_gives_up_when_the_pool_has_no_connection() {
+        let Some(base) = url() else { return };
+        let sep = if base.contains('?') { '&' } else { '?' };
+        let url = format!("{base}{sep}application_name=xedge_pool_bound");
+        let scratch = Scratch::new(&url);
+        let s = PgXedgeStore::open(&url, &scratch.schema()).unwrap();
+        seed_links(&s, "k:1");
+        let pool = wicked_estate_store::postgres::shared_pool(&url).unwrap();
+        let mut taken = Vec::new();
+        while let Ok(Some(c)) = wicked_estate_store::postgres::rt_block(async {
+            tokio::time::timeout(std::time::Duration::from_secs(2), pool.acquire())
+                .await
+                .map(Result::ok)
+        }) {
+            taken.push(c);
+        }
+        assert!(!taken.is_empty());
+        let t0 = std::time::Instant::now();
+        let r = s.delete_links(
+            &["knowledge"],
+            &["k:1".to_string()],
+            std::time::Duration::from_millis(300),
+        );
+        let took = t0.elapsed();
+        // A pooled connection is returned on the runtime (dropping one outside it panics).
+        wicked_estate_store::postgres::rt_block(async move { drop(taken) });
+        assert!(r.is_err(), "{r:?}");
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+        assert_eq!((s.len().unwrap(), s.typed_len().unwrap()), (1, 1));
+    }
+
+    /// #744 r3: a delete that fails after the plain rows went (a trigger refuses the typed
+    /// delete) leaves every row and `data_version` where it was.
+    #[test]
+    fn postgres_delete_links_rolls_back_when_a_later_delete_fails() {
+        let Some(url) = url() else { return };
+        let scratch = Scratch::new(&url);
+        let s = PgXedgeStore::open(&url, &scratch.schema()).unwrap();
+        seed_links(&s, "k:1");
+        let q = format!("\"{}\"", scratch.name);
+        exec(
+            &url,
+            &format!(
+                "CREATE FUNCTION {q}.no_delete() RETURNS trigger LANGUAGE plpgsql AS $$ \
+                 BEGIN RAISE EXCEPTION 'boom'; END $$"
+            ),
+        );
+        exec(
+            &url,
+            &format!(
+                "CREATE TRIGGER no_delete BEFORE DELETE ON {q}.typed_xedges \
+                 FOR EACH ROW EXECUTE FUNCTION {q}.no_delete()"
+            ),
+        );
+        let r = s.reader();
+        let v0 = r.data_version().unwrap();
+        let out = s.delete_links(
+            &["knowledge"],
+            &["k:1".to_string()],
+            std::time::Duration::from_secs(5),
+        );
+        assert!(out.is_err(), "{out:?}");
+        assert_eq!((s.len().unwrap(), s.typed_len().unwrap()), (1, 1));
         assert_eq!(r.data_version().unwrap(), v0, "no bump without a commit");
     }
 

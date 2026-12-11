@@ -44,8 +44,12 @@ pub mod typed;
 pub mod xedge;
 
 pub use overlay::{CrossBudget, ESTATE_ENGINE, ForeignEngine, ForeignPools, OverlayReader};
+#[cfg(all(feature = "postgres", feature = "test-support"))]
+pub use pg::PgWriterLockHold;
 #[cfg(feature = "postgres")]
 pub use pg::{PgXedgeReader, PgXedgeStore};
 pub use seam::{XedgeRead, XedgeWrite};
 pub use typed::{TYPED_RELS, TypedXEdge, is_typed_rel};
+#[cfg(feature = "test-support")]
+pub use xedge::SqliteWriterLockHold;
 pub use xedge::{Endpoint, MEMORY_EPOCH, XEDGE_SCHEMA_VERSION, XEdge, XedgeReader, XedgeStore};

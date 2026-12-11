@@ -149,7 +149,38 @@ fn overlay_ddl() -> SchemaDdl {
 /// The tables a read-only open requires.
 const TABLES: [&str; 3] = ["meta", "xedges", "typed_xedges"];
 
+/// Test support (feature `test-support`): another transaction holding this store's writer row, as
+/// a concurrent writer does, until [`PgWriterLockHold`] is dropped.
+#[cfg(feature = "test-support")]
+pub struct PgWriterLockHold(Option<sqlx::Transaction<'static, sqlx::Postgres>>);
+
+#[cfg(feature = "test-support")]
+impl Drop for PgWriterLockHold {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = rt_block(tx.rollback());
+        }
+    }
+}
+
 impl PgXedgeStore {
+    /// Test support (feature `test-support`): take this store's writer row in another
+    /// transaction and keep it until the returned guard is dropped.
+    #[cfg(feature = "test-support")]
+    pub fn hold_writer_lock(&self) -> Result<PgWriterLockHold> {
+        let inner = &*self.inner;
+        let lock = format!(
+            "SELECT v FROM {} WHERE k = 'data_version' FOR UPDATE",
+            inner.t("meta")
+        );
+        rt_block(async {
+            let mut tx = inner.pool.begin().await?;
+            sqlx::query(&lock).execute(&mut *tx).await?;
+            Ok::<_, sqlx::Error>(PgWriterLockHold(Some(tx)))
+        })
+        .map_err(pg_err)
+    }
+
     /// Open the overlay in `schema` on the team database at `url`, bringing the schema up to
     /// [`OVERLAY_DDL`] through the store crate's gated-DDL path ([`bring_up`]: the schema is
     /// created only when missing, the DDL runs once per version under a per-schema advisory lock
@@ -223,6 +254,28 @@ impl PgXedgeStore {
             Box<dyn std::future::Future<Output = std::result::Result<T, sqlx::Error>> + Send + 'c>,
         >,
     {
+        self.write_within(None, changed, body)
+    }
+
+    /// [`Self::write`], and with a `bound` the whole call gives up after that long: getting a
+    /// connection from the pool, every statement and the commit run under one client-side
+    /// deadline, and dropping the unfinished transaction rolls it back. `SET LOCAL lock_timeout`
+    /// and `statement_timeout` (set before the writer row is taken) are the server's own
+    /// backstop, so a transaction the client gave up on stops waiting there too.
+    fn write_within<T, F>(
+        &self,
+        bound: Option<std::time::Duration>,
+        changed: fn(&T) -> bool,
+        body: F,
+    ) -> Result<T>
+    where
+        F: for<'c> FnOnce(
+            &'c mut sqlx::PgConnection,
+            &'c Inner,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = std::result::Result<T, sqlx::Error>> + Send + 'c>,
+        >,
+    {
         let inner = &*self.inner;
         if inner.read_only {
             return Err(Error::Invalid(
@@ -235,11 +288,19 @@ impl PgXedgeStore {
         );
         // The store's one data_version bump (C4 shares it), run last before COMMIT.
         let bump = bump_data_version_sql(&inner.t("meta"));
-        rt_block(async {
+        let work = async {
             let mut tx = inner.pool.begin().await?;
             sqlx::query("SET TRANSACTION READ WRITE")
                 .execute(&mut *tx)
                 .await?;
+            if let Some(bound) = bound {
+                let ms = bound.as_millis().clamp(1, i32::MAX as u128);
+                for setting in ["lock_timeout", "statement_timeout"] {
+                    sqlx::query(&format!("SET LOCAL {setting} = {ms}"))
+                        .execute(&mut *tx)
+                        .await?;
+                }
+            }
             sqlx::query(&lock).execute(&mut *tx).await?;
             let out = body(&mut tx, inner).await?;
             if changed(&out) {
@@ -247,8 +308,17 @@ impl PgXedgeStore {
             }
             tx.commit().await?;
             Ok(out)
-        })
-        .map_err(pg_err)
+        };
+        match bound {
+            None => rt_block(work).map_err(pg_err),
+            // The timer is made inside the runtime (a tokio timer needs one).
+            Some(b) => match rt_block(async move { tokio::time::timeout(b, work).await }) {
+                Ok(r) => r.map_err(pg_err),
+                Err(_) => Err(Error::Storage(format!(
+                    "xedge (postgres): the write gave up after {b:?} and was rolled back"
+                ))),
+            },
+        }
     }
 
     fn count(&self, table: &str) -> Result<u64> {
@@ -528,6 +598,47 @@ impl XedgeWrite for PgXedgeStore {
 
     fn delete_typed_by_owner(&self, owner: &str) -> Result<u64> {
         self.delete_typed_by_owners(&[owner.to_string()])
+    }
+
+    fn delete_links(
+        &self,
+        src_engines: &[&str],
+        src_ids: &[String],
+        bound: std::time::Duration,
+    ) -> Result<u64> {
+        if src_ids.is_empty() {
+            return Ok(0);
+        }
+        let engines: Vec<String> = src_engines.iter().map(|e| e.to_string()).collect();
+        let ids = src_ids.to_vec();
+        self.write_within(
+            Some(bound),
+            |n| *n > 0,
+            move |c, inner| {
+                Box::pin(async move {
+                    let plain = format!(
+                        "DELETE FROM {} WHERE src_engine = ANY($1) AND src_id = ANY($2)",
+                        inner.t("xedges")
+                    );
+                    let typed = format!(
+                        "DELETE FROM {} WHERE owner = ANY($1)",
+                        inner.t("typed_xedges")
+                    );
+                    let a = sqlx::query(&plain)
+                        .bind(&engines)
+                        .bind(&ids)
+                        .execute(&mut *c)
+                        .await?
+                        .rows_affected();
+                    let b = sqlx::query(&typed)
+                        .bind(&ids)
+                        .execute(&mut *c)
+                        .await?
+                        .rows_affected();
+                    Ok(a + b)
+                })
+            },
+        )
     }
 
     fn typed_len(&self) -> Result<u64> {

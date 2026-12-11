@@ -123,6 +123,102 @@ pub fn engine() -> wicked_estate_core::Result<KnowledgeEngine> {
     }
 }
 
+/// A cross-edge (xedge) store on the selected backend: SQLite in memory, or a fresh Postgres
+/// schema of its own (left behind, like [`engine`]'s).
+pub fn xedge() -> std::sync::Arc<dyn wicked_estate_overlay::XedgeWrite> {
+    match backend() {
+        Backend::Sqlite => std::sync::Arc::new(
+            wicked_estate_overlay::XedgeStore::in_memory().expect("in-memory xedge store"),
+        ),
+        Backend::Postgres(url) => open_postgres_xedge(&url),
+    }
+}
+
+/// An overlay on the selected backend that a test can lock from another transaction, as a
+/// concurrent overlay writer does: a SQLite file (a second connection takes its write lock), or
+/// a fresh Postgres schema (another transaction takes its writer row).
+pub struct LockableXedge {
+    pub xedge: std::sync::Arc<dyn wicked_estate_overlay::XedgeWrite>,
+    hold: Box<dyn Fn() -> Box<dyn Send> + Send + Sync>,
+    _dir: Option<tempfile::TempDir>,
+}
+
+impl LockableXedge {
+    pub fn new() -> Self {
+        match backend() {
+            Backend::Sqlite => {
+                let dir = tempfile::tempdir().expect("temp dir");
+                let path = dir.path().join("xedge.db").to_string_lossy().into_owned();
+                let xedge = std::sync::Arc::new(
+                    wicked_estate_overlay::XedgeStore::open(&path).expect("xedge file"),
+                );
+                Self {
+                    xedge,
+                    hold: Box::new(move || {
+                        Box::new(
+                            wicked_estate_overlay::XedgeStore::hold_writer_lock(&path)
+                                .expect("hold the xedge write lock"),
+                        )
+                    }),
+                    _dir: Some(dir),
+                }
+            }
+            Backend::Postgres(url) => lockable_postgres_xedge(&url),
+        }
+    }
+
+    /// Take the overlay's writer lock in another transaction until the guard is dropped.
+    pub fn hold_writer_lock(&self) -> Box<dyn Send> {
+        (self.hold)()
+    }
+}
+
+impl Default for LockableXedge {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "postgres")]
+fn lockable_postgres_xedge(url: &str) -> LockableXedge {
+    let schema = wicked_estate_store::PgSchema::parse(&fresh_schema()).expect("a test schema");
+    let store = std::sync::Arc::new(
+        wicked_estate_overlay::PgXedgeStore::open(url, &schema)
+            .unwrap_or_else(|e| panic!("open the Postgres test xedge store {schema}: {e}")),
+    );
+    let holder = std::sync::Arc::clone(&store);
+    LockableXedge {
+        xedge: store,
+        hold: Box::new(move || {
+            Box::new(
+                holder
+                    .hold_writer_lock()
+                    .expect("hold the xedge writer row"),
+            )
+        }),
+        _dir: None,
+    }
+}
+
+#[cfg(not(feature = "postgres"))]
+fn lockable_postgres_xedge(_url: &str) -> LockableXedge {
+    unreachable!("backend() refuses postgres without the `postgres` feature")
+}
+
+#[cfg(feature = "postgres")]
+fn open_postgres_xedge(url: &str) -> std::sync::Arc<dyn wicked_estate_overlay::XedgeWrite> {
+    let schema = wicked_estate_store::PgSchema::parse(&fresh_schema()).expect("a test schema");
+    std::sync::Arc::new(
+        wicked_estate_overlay::PgXedgeStore::open(url, &schema)
+            .unwrap_or_else(|e| panic!("open the Postgres test xedge store {schema}: {e}")),
+    )
+}
+
+#[cfg(not(feature = "postgres"))]
+fn open_postgres_xedge(_url: &str) -> std::sync::Arc<dyn wicked_estate_overlay::XedgeWrite> {
+    unreachable!("backend() refuses postgres without the `postgres` feature")
+}
+
 /// The backend's choice, never the spec's shape, decides the store: a Postgres `Durable` opens
 /// only through here.
 #[cfg(feature = "postgres")]

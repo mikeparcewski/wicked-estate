@@ -72,6 +72,10 @@ pub const MAX_NEIGHBOR_DEPTH: usize = 3;
 pub const MAX_NEIGHBOR_NODES: usize = 100;
 pub const MAX_NEIGHBOR_EDGES: usize = 200;
 pub(crate) const ADJACENCY_LIMIT: usize = 5_000;
+/// The walk reads up to this many adjacency rows per node and side, so rows whose owner is gone
+/// or hidden (a removed node's leftover links, #744) never displace live ones: only rows that pass
+/// the owner check count against [`ADJACENCY_LIMIT`].
+pub(crate) const ADJACENCY_SCAN_CAP: usize = 10 * ADJACENCY_LIMIT;
 const NEIGHBOR_OUTPUT_BYTES: usize = 22_000;
 /// An approval journal younger than this is in flight in another process and is never rolled
 /// back by a sweep (an approve takes milliseconds; crew's estate call deadline is 30 s).
@@ -590,7 +594,9 @@ impl KnowledgeEngine {
     /// Write a plan's edges, then its node (the flip). Edges first: until the node exists their
     /// owner is not live, so no reader keeps them. Both run under the knowledge writer lock
     /// (C6), and only while `attempt` is still the journal's: an attempt a rollback (or a newer
-    /// attempt) has replaced writes nothing.
+    /// attempt) has replaced writes nothing. The batch opens first, so on SQLite too (whose
+    /// writer lock is the batch's `BEGIN IMMEDIATE`) the edges are written under the lock that
+    /// a removal's link cleanup holds (#744).
     fn put_plan(
         &mut self,
         plan: &ApprovalPlan,
@@ -601,6 +607,7 @@ impl KnowledgeEngine {
         let redacted = wicked_estate_core::redact::redact_text_node(&plan.node);
         let node = redacted.as_ref().unwrap_or(&plan.node);
         self.serialized(|eng| {
+            eng.store.begin_batch()?;
             let journal = eng.store.get_node(&journal_symbol(proposal_id))?;
             let current = journal
                 .as_ref()
@@ -616,16 +623,15 @@ impl KnowledgeEngine {
                     .xedge
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("xedge store not available"))?;
-                for e in &plan.edges {
-                    xedge.put_typed(e)?;
-                }
+                // One overlay transaction for the whole plan (all edges or none), so the
+                // knowledge lock this runs under waits on at most one overlay commit.
+                xedge.put_typed_batch(&plan.edges)?;
             }
             #[cfg(test)]
             if eng.fail_apply_before_node {
                 anyhow::bail!("injected crash between the edges and the node");
             }
             // The flip: node and vector together.
-            eng.store.begin_batch()?;
             eng.store.upsert_nodes(std::slice::from_ref(node))?;
             eng.store.set_embedding(&plan.node.symbol, &vec)?;
             Ok(())
@@ -1240,101 +1246,122 @@ impl KnowledgeEngine {
         'walk: for _ in 0..depth {
             let mut next = Vec::new();
             for (store, id) in &frontier {
-                let out = reader.typed_out(store, id, &rels, ADJACENCY_LIMIT)?;
-                let inn = reader.typed_in(store, id, &rels, ADJACENCY_LIMIT)?;
-                if out.len() >= ADJACENCY_LIMIT || inn.len() >= ADJACENCY_LIMIT {
-                    truncated = true;
-                }
-                for e in out.into_iter().chain(inn) {
-                    let meta: Value = serde_json::from_str(&e.meta).unwrap_or_else(|_| json!({}));
-                    // The owner must be live (an approval in flight is hidden) and visible, and
-                    // so must every dep the edge carries (a malformed one never is).
-                    let owner_ok = match owners.get(&e.owner) {
-                        Some(ok) => *ok,
-                        None => {
-                            let ok = self.owner_visible(&e.owner, &q.visible, &mut pins)?;
-                            self.walk_hook("owner");
-                            owners.insert(e.owner.clone(), ok);
-                            ok
+                // Up to ADJACENCY_SCAN_CAP rows per side are read, plus one to tell a full side
+                // from a cut one. A row whose owner is not live (an approval in flight is hidden)
+                // and visible is skipped and never counts, so leftover rows of a removed owner do
+                // not crowd live ones out (#744); at most ADJACENCY_LIMIT live rows a side are
+                // used. Owners are checked in row order, as the rows are used, so a walk that
+                // stops on its output budget checks no more owners than it needs. `truncated`
+                // only when a cap cuts something.
+                for side in [
+                    reader.typed_out(store, id, &rels, ADJACENCY_SCAN_CAP + 1)?,
+                    reader.typed_in(store, id, &rels, ADJACENCY_SCAN_CAP + 1)?,
+                ] {
+                    if side.len() > ADJACENCY_SCAN_CAP {
+                        truncated = true;
+                    }
+                    let mut live = 0;
+                    for e in side.into_iter().take(ADJACENCY_SCAN_CAP) {
+                        let owner_ok = match owners.get(&e.owner) {
+                            Some(ok) => *ok,
+                            None => {
+                                let ok = self.owner_visible(&e.owner, &q.visible, &mut pins)?;
+                                self.walk_hook("owner");
+                                owners.insert(e.owner.clone(), ok);
+                                ok
+                            }
+                        };
+                        if !owner_ok {
+                            continue;
                         }
-                    };
-                    let deps_ok = match meta.get("deps") {
-                        None => true,
-                        Some(v) => v.as_array().is_some_and(|xs| {
-                            xs.iter()
-                                .all(|x| x.as_str().is_some_and(|d| q.visible.contains(d)))
-                        }),
-                    };
-                    if !owner_ok || !deps_ok {
-                        continue;
-                    }
-                    if !self.epoch_ok(&e.source, &e.owner, graph)
-                        || !self.epoch_ok(&e.target, &e.owner, graph)
-                    {
-                        continue;
-                    }
-                    let here = (store.clone(), id.clone());
-                    let src = (e.source.engine.clone(), e.source.stable_id.clone());
-                    let tgt = (e.target.engine.clone(), e.target.stable_id.clone());
-                    let other = if src == here {
-                        tgt.clone()
-                    } else {
-                        src.clone()
-                    };
-                    if !index.contains(&other) {
-                        let node = if other.0 == KNOWLEDGE_STORE {
-                            self.knowledge_neighbor(&other.1, &q.visible)?
-                        } else if other.0 == CONTROL_STORE {
-                            // The far end's own deps (from its id, or a run's resolved filing),
-                            // never from this row's `deps` alone.
-                            self.control_node(&other.1, reader, &mut pins)?
-                                .filter(|n| q.visible.allows(&n.deps))
+                        if live == ADJACENCY_LIMIT {
+                            truncated = true;
+                            break;
+                        }
+                        live += 1;
+                        let meta: Value =
+                            serde_json::from_str(&e.meta).unwrap_or_else(|_| json!({}));
+                        // Every dep the edge carries must be visible too (a malformed one never is).
+                        let deps_ok = match meta.get("deps") {
+                            None => true,
+                            Some(v) => v.as_array().is_some_and(|xs| {
+                                xs.iter()
+                                    .all(|x| x.as_str().is_some_and(|d| q.visible.contains(d)))
+                            }),
+                        };
+                        if !deps_ok {
+                            continue;
+                        }
+                        if !self.epoch_ok(&e.source, &e.owner, graph)
+                            || !self.epoch_ok(&e.target, &e.owner, graph)
+                        {
+                            continue;
+                        }
+                        let here = (store.clone(), id.clone());
+                        let src = (e.source.engine.clone(), e.source.stable_id.clone());
+                        let tgt = (e.target.engine.clone(), e.target.stable_id.clone());
+                        let other = if src == here {
+                            tgt.clone()
                         } else {
-                            let repo = meta.get("repo").and_then(Value::as_str);
-                            let n = self.code_neighbor(&other.1, repo, graph);
-                            q.visible.allows(&n.deps).then_some(n)
+                            src.clone()
                         };
-                        let Some(node) = node else {
-                            continue; // hidden or gone: the walk never passes through it
+                        if !index.contains(&other) {
+                            let node = if other.0 == KNOWLEDGE_STORE {
+                                self.knowledge_neighbor(&other.1, &q.visible)?
+                            } else if other.0 == CONTROL_STORE {
+                                // The far end's own deps (from its id, or a run's resolved filing),
+                                // never from this row's `deps` alone.
+                                self.control_node(&other.1, reader, &mut pins)?
+                                    .filter(|n| q.visible.allows(&n.deps))
+                            } else {
+                                let repo = meta.get("repo").and_then(Value::as_str);
+                                let n = self.code_neighbor(&other.1, repo, graph);
+                                q.visible.allows(&n.deps).then_some(n)
+                            };
+                            let Some(node) = node else {
+                                continue; // hidden or gone: the walk never passes through it
+                            };
+                            let cost = node_bytes(&node);
+                            if nodes.len() >= MAX_NEIGHBOR_NODES
+                                || used + cost > NEIGHBOR_OUTPUT_BYTES
+                            {
+                                truncated = true;
+                                break 'walk;
+                            }
+                            used += cost;
+                            index.insert(other.clone());
+                            nodes.push(node);
+                            next.push(other.clone());
+                        }
+                        let key = (
+                            e.rel.clone(),
+                            src.0.clone(),
+                            src.1.clone(),
+                            tgt.0.clone(),
+                            tgt.1.clone(),
+                            e.owner.clone(),
+                        );
+                        if edge_keys.contains(&key) {
+                            continue;
+                        }
+                        let edge = NeighborEdge {
+                            rel: e.rel,
+                            from: src,
+                            to: tgt,
+                            owner: e.owner,
+                            confidence: e.confidence,
+                            meta,
                         };
-                        let cost = node_bytes(&node);
-                        if nodes.len() >= MAX_NEIGHBOR_NODES || used + cost > NEIGHBOR_OUTPUT_BYTES
+                        let cost = edge.to_json().to_string().len() + 1;
+                        if edges.len() >= MAX_NEIGHBOR_EDGES || used + cost > NEIGHBOR_OUTPUT_BYTES
                         {
                             truncated = true;
                             break 'walk;
                         }
                         used += cost;
-                        index.insert(other.clone());
-                        nodes.push(node);
-                        next.push(other.clone());
+                        edge_keys.insert(key);
+                        edges.push(edge);
                     }
-                    let key = (
-                        e.rel.clone(),
-                        src.0.clone(),
-                        src.1.clone(),
-                        tgt.0.clone(),
-                        tgt.1.clone(),
-                        e.owner.clone(),
-                    );
-                    if edge_keys.contains(&key) {
-                        continue;
-                    }
-                    let edge = NeighborEdge {
-                        rel: e.rel,
-                        from: src,
-                        to: tgt,
-                        owner: e.owner,
-                        confidence: e.confidence,
-                        meta,
-                    };
-                    let cost = edge.to_json().to_string().len() + 1;
-                    if edges.len() >= MAX_NEIGHBOR_EDGES || used + cost > NEIGHBOR_OUTPUT_BYTES {
-                        truncated = true;
-                        break 'walk;
-                    }
-                    used += cost;
-                    edge_keys.insert(key);
-                    edges.push(edge);
                 }
             }
             if next.is_empty() {
@@ -1375,6 +1402,12 @@ mod tests {
         let mut e = crate::testing::engine()
             .unwrap()
             .with_xedge_store(Arc::new(XedgeStore::in_memory().unwrap()));
+        seed_catalog(&mut e);
+        e
+    }
+
+    /// The two catalog sources the shape proposals relate (s1 tickets, s2 customers).
+    fn seed_catalog(e: &mut KnowledgeEngine) {
         let doc = |key: &str| SourceDoc {
             key: key.into(),
             title: None,
@@ -1406,7 +1439,6 @@ mod tests {
             1,
         )
         .unwrap();
-        e
     }
 
     fn tickets() -> String {
@@ -1478,6 +1510,100 @@ mod tests {
             "repo:other"
         ]))));
         assert!(e.apply_proposal(&p, &HashMap::new(), 2).is_err());
+    }
+
+    /// #744 r2: more than ADJACENCY_LIMIT rows whose owner is gone (a removed node's leftover
+    /// links) around a node do not hide its live links, and the answer is not truncated. On the
+    /// suite's backend, the knowledge store and the overlay both. NEGATIVE CONTROL: the limit
+    /// applied to the rows read, before the owner check.
+    #[test]
+    fn dead_owner_rows_never_displace_live_links() {
+        let mut e = crate::testing::engine()
+            .unwrap()
+            .with_xedge_store(crate::testing::xedge());
+        seed_catalog(&mut e);
+        let exact = json!(["repo:support-app", "source:s2", "source:s1"]);
+        let mut epochs = HashMap::new();
+        epochs.insert("rust::support::Ticket".to_string(), 0u64);
+        e.apply_proposal(&proposal(shape_payload(Some(exact))), &epochs, 2)
+            .unwrap();
+        e.finish_proposal("p1").unwrap();
+        let graph = SqliteStore::in_memory().unwrap();
+        let q = NeighborsQuery {
+            store: KNOWLEDGE_STORE.into(),
+            id: shape_id(),
+            rels: vec![],
+            depth: 1,
+            visible: all_visible(),
+        };
+        let before = e.neighbors(&q, &graph).unwrap().unwrap();
+        assert!(!before.edges.is_empty(), "the shape has live links");
+        assert!(!before.truncated);
+        // Rows a removed owner left, ordered before every live row (rel, then target).
+        let dead: Vec<TypedXEdge> = (0..=ADJACENCY_LIMIT)
+            .map(|i| TypedXEdge {
+                source: Endpoint::new(KNOWLEDGE_STORE, shape_id(), 0),
+                target: Endpoint::new(ESTATE_STORE, format!("!{i:05}"), 0),
+                rel: "derived_from".into(),
+                owner: "removed-owner".into(),
+                confidence: 1.0,
+                meta: "{}".into(),
+            })
+            .collect();
+        e.xedge.as_ref().unwrap().put_typed_batch(&dead).unwrap();
+        let after = e.neighbors(&q, &graph).unwrap().unwrap();
+        assert_eq!(after.edges, before.edges, "every live link is still there");
+        assert_eq!(after.nodes.len(), before.nodes.len());
+        assert!(!after.truncated, "no bound bit");
+    }
+
+    /// #744 r3: a side holding exactly ADJACENCY_SCAN_CAP rows is read whole and the answer is
+    /// not truncated; one row more is cut, and then it is. NEGATIVE CONTROL: `truncated` set when
+    /// the rows read reach the cap (without the one-row lookahead).
+    #[test]
+    fn the_scan_cap_marks_truncated_only_when_it_cuts() {
+        let mut e = crate::testing::engine()
+            .unwrap()
+            .with_xedge_store(crate::testing::xedge());
+        seed_catalog(&mut e);
+        let exact = json!(["repo:support-app", "source:s2", "source:s1"]);
+        let mut epochs = HashMap::new();
+        epochs.insert("rust::support::Ticket".to_string(), 0u64);
+        e.apply_proposal(&proposal(shape_payload(Some(exact))), &epochs, 2)
+            .unwrap();
+        e.finish_proposal("p1").unwrap();
+        let graph = SqliteStore::in_memory().unwrap();
+        let q = NeighborsQuery {
+            store: KNOWLEDGE_STORE.into(),
+            id: shape_id(),
+            rels: vec![],
+            depth: 1,
+            visible: all_visible(),
+        };
+        let before = e.neighbors(&q, &graph).unwrap().unwrap();
+        assert!(!before.truncated);
+        let xedge = e.xedge.clone().unwrap();
+        let live_out = xedge
+            .reader()
+            .typed_out(KNOWLEDGE_STORE, &shape_id(), &[], ADJACENCY_SCAN_CAP)
+            .unwrap()
+            .len();
+        let dead = |i: usize| TypedXEdge {
+            source: Endpoint::new(KNOWLEDGE_STORE, shape_id(), 0),
+            target: Endpoint::new(ESTATE_STORE, format!("!{i:06}"), 0),
+            rel: "derived_from".into(),
+            owner: "removed-owner".into(),
+            confidence: 1.0,
+            meta: "{}".into(),
+        };
+        let fill: Vec<TypedXEdge> = (0..ADJACENCY_SCAN_CAP - live_out).map(dead).collect();
+        xedge.put_typed_batch(&fill).unwrap();
+        let full = e.neighbors(&q, &graph).unwrap().unwrap();
+        assert_eq!(full.edges, before.edges, "a full side is read whole");
+        assert!(!full.truncated, "nothing was cut");
+        xedge.put_typed_batch(&[dead(ADJACENCY_SCAN_CAP)]).unwrap();
+        let over = e.neighbors(&q, &graph).unwrap().unwrap();
+        assert!(over.truncated, "one row more is cut");
     }
 
     #[test]
@@ -1664,6 +1790,74 @@ mod tests {
         // A completed approval is never rolled back (no journal).
         assert!(!e.rollback_proposal("p1", "any").unwrap());
         assert!(e.live_knowledge(&shape_id()).unwrap().is_some());
+    }
+
+    /// #744 r2 (codex): an approval recovered while a removal's link cleanup runs keeps its links.
+    /// The cleanup holds the knowledge writer lock from its absence check to its deletes, and
+    /// the recovery writes its links only under that lock, so they land after the deletes.
+    /// NEGATIVE CONTROL: with `put_plan` opening its SQLite batch only at the flip, the
+    /// recovery's links land in between and the cleanup deletes them (Postgres's advisory lock
+    /// already covered the whole of `put_plan`).
+    #[test]
+    fn an_approval_recovered_during_a_removals_link_cleanup_keeps_its_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let knowledge = Arc::new(crate::testing::Durable::new());
+        let x = dir.path().join("xedge.db").to_string_lossy().to_string();
+        let open = {
+            let (knowledge, x) = (Arc::clone(&knowledge), x.clone());
+            move || {
+                knowledge
+                    .open()
+                    .with_xedge_store(Arc::new(XedgeStore::open(&x).unwrap()))
+            }
+        };
+        let mut a = open();
+        seed_catalog(&mut a);
+        // Applied, not finished: the node and its edges are written, the journal is still there.
+        a.apply_proposal(&proposal(shape_payload(None)), &HashMap::new(), 2)
+            .unwrap();
+        let edges = a.xedge.as_ref().unwrap().typed_len().unwrap();
+        assert!(edges > 0, "the plan has typed edges");
+
+        // Another engine, opened before the removal takes the lock (a SQLite open waits for
+        // it), recovers the approval while the removal's cleanup holds the lock.
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (opened, ready) = std::sync::mpsc::channel::<()>();
+        let open_b = open.clone();
+        let b = std::thread::spawn(move || {
+            let mut b = open_b();
+            opened.send(()).unwrap();
+            wait.recv().unwrap();
+            b.complete_proposal("p1")
+        });
+        ready.recv().unwrap();
+        a.unlink_hook = Some(Box::new(move || {
+            go.send(()).unwrap();
+            // Long enough for the recovery to reach its lock (and, without the fix, to write
+            // its edges first).
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }));
+        a.forget(&crate::engine::ForgetTarget::Id(shape_id()))
+            .unwrap();
+        // A hook never taken still holds `go`: dropping it here ends thread b's wait, so a
+        // cleanup that never ran fails the test instead of hanging it.
+        assert!(
+            a.unlink_hook.take().is_none(),
+            "the removal's cleanup reached its hook"
+        );
+        b.join().unwrap().unwrap();
+
+        let c = open();
+        assert!(
+            c.store.get_node(&SymbolId(shape_id())).unwrap().is_some(),
+            "recovered"
+        );
+        assert!(c.applying_proposals().unwrap().is_empty(), "and finished");
+        assert_eq!(
+            c.xedge.as_ref().unwrap().typed_len().unwrap(),
+            edges,
+            "the recovered node keeps every edge"
+        );
     }
 
     #[test]
