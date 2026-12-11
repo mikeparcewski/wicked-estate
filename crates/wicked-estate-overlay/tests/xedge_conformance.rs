@@ -7,7 +7,8 @@
 use std::sync::Arc;
 
 use wicked_estate_overlay::{
-    Endpoint, TypedXEdge, XEDGE_SCHEMA_VERSION, XEdge, XedgeRead, XedgeStore, XedgeWrite,
+    Endpoint, TypedXEdge, XEDGE_SCHEMA_VERSION, XEdge, XedgeRead, XedgeReader, XedgeStore,
+    XedgeWrite,
 };
 
 fn plain(src: &str, tgt: &str, rel: &str, tgt_epoch: u64, conf: f32, prov: &str) -> XEdge {
@@ -322,6 +323,38 @@ fn sqlite_xedge_conforms() {
     let path = dir.path().join("xedge.db");
     let path = path.to_str().unwrap().to_string();
     suite(&|| Arc::new(XedgeStore::open(&path).unwrap()) as Arc<dyn XedgeWrite>);
+}
+
+/// A whole-store copy (`wicked-estate migrate`) reads plain and typed rows in one snapshot: rows
+/// another writer commits between the two reads are in neither list, never in one only.
+#[test]
+fn sqlite_read_snapshot_does_not_see_a_write_committed_inside_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("xedge.db").to_str().unwrap().to_string();
+    let w = XedgeStore::open(&path).unwrap();
+    w.put_edge(&plain("m1", "c1", "about", 0, 1.0, "t"))
+        .unwrap();
+    w.put_typed(&typed("doc:a", "T", "describes", "shape:a"))
+        .unwrap();
+    let r = XedgeReader::open_read_only(&path).unwrap();
+    let (plain_rows, typed_rows) = r
+        .read_snapshot(|r| {
+            let plain_rows = r.all_edges().unwrap();
+            w.put_edge(&plain("m2", "c2", "about", 0, 1.0, "t"))
+                .unwrap();
+            w.put_typed(&typed("doc:b", "T", "describes", "shape:b"))
+                .unwrap();
+            (plain_rows, r.all_typed().unwrap())
+        })
+        .unwrap();
+    assert_eq!(plain_rows.len(), 1);
+    assert_eq!(
+        typed_rows.len(),
+        1,
+        "the typed read sees the plain read's state"
+    );
+    assert_eq!(r.all_edges().unwrap().len(), 2, "the snapshot ended");
+    assert_eq!(r.all_typed().unwrap().len(), 2);
 }
 
 /// The SQLite reader handle is the same database as its store (an in-memory store included).

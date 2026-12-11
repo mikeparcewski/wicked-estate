@@ -2047,6 +2047,259 @@ impl PostgresStore {
         }
         Ok(out)
     }
+
+    // ── Symbol epochs for `wicked-estate migrate` (D1) ────────────────────────────────────────
+
+    /// The `symbol_gen` row of each of `ids` that has one, live node or not: `(gen, had_node)`.
+    /// A row with `had_node` and no live node is an id this store held before; a copy that wrote
+    /// a node under it would revive cross-edges stamped for the old node.
+    pub fn symbol_gens(
+        &self,
+        ids: &[SymbolId],
+    ) -> Result<std::collections::HashMap<SymbolId, (u64, bool)>> {
+        let syms: Vec<String> = ids.iter().map(|i| i.0.clone()).collect();
+        let mut h = self.conn()?;
+        let rows = rt_block(
+            sqlx::query("SELECT symbol, gen, had_node FROM symbol_gen WHERE symbol = ANY($1)")
+                .bind(&syms)
+                .fetch_all(h.as_conn()),
+        )
+        .map_err(st)?;
+        let mut out = std::collections::HashMap::with_capacity(rows.len());
+        for r in &rows {
+            let symbol: String = r.try_get("symbol").map_err(st)?;
+            let gen_: i64 = r.try_get("gen").map_err(st)?;
+            let had: i64 = r.try_get("had_node").map_err(st)?;
+            out.insert(SymbolId(symbol), (gen_ as u64, had == 1));
+        }
+        Ok(out)
+    }
+
+    /// Raise each symbol's epoch to at least the given value and mark it as having had a node: a
+    /// node another store wrote under it, copied with the epoch its cross-edges are stamped with,
+    /// or an id that store deleted (so a node re-created under it here starts past every epoch
+    /// either store gave out). Never lowers an epoch. Rides the open batch.
+    pub fn set_symbol_gens(&mut self, gens: &[(SymbolId, u64)]) -> Result<()> {
+        if gens.is_empty() {
+            return Ok(());
+        }
+        let syms: Vec<String> = gens.iter().map(|(s, _)| s.0.clone()).collect();
+        let values: Vec<i64> = gens.iter().map(|(_, g)| *g as i64).collect();
+        let mut h = self.conn()?;
+        rt_block(
+            sqlx::query(
+                "INSERT INTO symbol_gen(symbol, gen, had_node) \
+                 SELECT s, g, 1 FROM unnest($1::text[], $2::bigint[]) AS u(s, g) \
+                 ON CONFLICT(symbol) DO UPDATE \
+                 SET gen = GREATEST(symbol_gen.gen, EXCLUDED.gen), had_node = 1",
+            )
+            .bind(&syms)
+            .bind(&values)
+            .execute(h.as_conn()),
+        )
+        .map_err(st)?;
+        Ok(())
+    }
+
+    /// Insert `edges` the store does not hold yet (`wicked-estate migrate`), [`MIGRATE_CHUNK`]
+    /// rows per statement. Insert only: a key the store already holds (another writer added it
+    /// since the copy was planned) fails the call, and the caller's batch, which this rides, rolls
+    /// back. Never replaces a row, unlike [`GraphWrite::upsert_edges`]'s confidence rule. For a
+    /// memory or knowledge store, which keeps no edge contributions or supports.
+    pub fn insert_new_edges(&mut self, edges: &[Edge]) -> Result<()> {
+        let edges =
+            &*wicked_estate_core::redact::scrub_all(edges, wicked_estate_core::redact::scrub_edge);
+        let mut h = self.conn()?;
+        for chunk in edges.chunks(MIGRATE_CHUNK) {
+            let mut cols: [Vec<String>; 5] = Default::default();
+            let mut confidence = Vec::with_capacity(chunk.len());
+            for e in chunk {
+                cols[0].push(e.source.0.clone());
+                cols[1].push(e.target.0.clone());
+                cols[2].push(serde_json::to_string(&e.kind)?);
+                cols[3].push(
+                    e.location
+                        .as_ref()
+                        .map_or_else(String::new, |l| l.file.clone()),
+                );
+                cols[4].push(serde_json::to_string(e)?);
+                confidence.push(e.confidence.get());
+            }
+            let done = rt_block(
+                sqlx::query(
+                    "INSERT INTO edges(source, target, kind, confidence, file, data) \
+                     SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::real[], \
+                                          $5::text[], $6::text[]) \
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(&cols[0])
+                .bind(&cols[1])
+                .bind(&cols[2])
+                .bind(&confidence)
+                .bind(&cols[3])
+                .bind(&cols[4])
+                .execute(h.as_conn()),
+            )
+            .map_err(st)?;
+            held_since_plan("edge", chunk.len(), done.rows_affected())?;
+        }
+        Ok(())
+    }
+
+    /// Insert embeddings for symbols that have none yet (`wicked-estate migrate`), stored as
+    /// [`set_embedding`](Self::set_embedding) stores them, [`MIGRATE_CHUNK`] rows per statement.
+    /// Insert only, as [`insert_new_edges`](Self::insert_new_edges): a symbol that already has
+    /// one fails the call. Rides the open batch.
+    pub fn insert_new_embeddings(&mut self, vectors: &[&(SymbolId, Vec<f32>)]) -> Result<()> {
+        if vectors.iter().any(|(_, v)| v.is_empty()) {
+            return Err(Error::Invalid("embedding vector must be non-empty".into()));
+        }
+        let mut h = self.conn()?;
+        for chunk in vectors.chunks(MIGRATE_CHUNK) {
+            let symbols: Vec<&str> = chunk.iter().map(|(s, _)| s.0.as_str()).collect();
+            let dims: Vec<i64> = chunk.iter().map(|(_, v)| v.len() as i64).collect();
+            let blobs: Vec<Vec<u8>> = chunk
+                .iter()
+                .map(|(_, v)| v.iter().flat_map(|f| f.to_le_bytes()).collect())
+                .collect();
+            let done = rt_block(
+                sqlx::query(
+                    "INSERT INTO embeddings(symbol, dim, vec) \
+                     SELECT * FROM unnest($1::text[], $2::bigint[], $3::bytea[]) \
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(&symbols)
+                .bind(&dims)
+                .bind(&blobs)
+                .execute(h.as_conn()),
+            )
+            .map_err(st)?;
+            held_since_plan("embedding", chunk.len(), done.rows_affected())?;
+        }
+        Ok(())
+    }
+
+    /// Insert `nodes` the store has never held (`wicked-estate migrate`), [`MIGRATE_CHUNK`] nodes
+    /// per statement, leaving the store as [`GraphWrite::upsert_nodes`] would for a symbol it never
+    /// held: a `symbol_gen` marker (gen 0, `had_node`), the node's one contribution in
+    /// `node_files` (so it is the preferred one), and the `nodes` row projected from it. Insert
+    /// only: a symbol the store holds or held (a live node, a contribution, or a `had_node`
+    /// marker, written since the copy was planned) fails the call, and the caller's batch, which
+    /// this rides, rolls back. Never replaces a node or bumps an epoch. Four statements per chunk,
+    /// where `upsert_nodes` makes five round trips per node.
+    pub fn insert_new_nodes(&mut self, nodes: &[Node]) -> Result<()> {
+        let nodes =
+            &*wicked_estate_core::redact::scrub_all(nodes, wicked_estate_core::redact::scrub_node);
+        let mut seen = std::collections::HashSet::with_capacity(nodes.len());
+        if let Some(n) = nodes.iter().find(|n| !seen.insert(&n.symbol.0)) {
+            return Err(Error::Invalid(format!(
+                "insert_new_nodes: symbol {} is listed twice",
+                n.symbol.0
+            )));
+        }
+        let mut h = self.conn()?;
+        for chunk in nodes.chunks(MIGRATE_CHUNK) {
+            let mut cols: [Vec<String>; 7] = Default::default();
+            let mut is_def = Vec::with_capacity(chunk.len());
+            for n in chunk {
+                cols[0].push(n.symbol.0.clone());
+                cols[1].push(n.name.clone());
+                cols[2].push(serde_json::to_string(&n.kind)?);
+                cols[3].push(n.language.0.clone());
+                cols[4].push(n.location.file.clone());
+                cols[5].push(serde_json::to_string(n)?);
+                cols[6].push(n.scope.as_path());
+                // As upsert_nodes: 0 for a declaration contribution, 1 otherwise.
+                is_def.push(if n.is_declaration() { 0i64 } else { 1 });
+            }
+            let held = rt_block(async {
+                // A first sight, or a marker with no node ever (upsert_nodes sets had_node
+                // and keeps gen); a had_node marker is not affected, so the count catches it.
+                let marked = sqlx::query(
+                    "INSERT INTO symbol_gen(symbol, gen, had_node) \
+                     SELECT s, 0, 1 FROM unnest($1::text[]) AS u(s) \
+                     ON CONFLICT(symbol) DO UPDATE SET had_node = 1 \
+                     WHERE symbol_gen.had_node = 0",
+                )
+                .bind(&cols[0])
+                .execute(h.as_conn())
+                .await?
+                .rows_affected();
+                let contributed: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM node_files WHERE symbol = ANY($1::text[])",
+                )
+                .bind(&cols[0])
+                .fetch_one(h.as_conn())
+                .await?;
+                let filed = sqlx::query(
+                    "INSERT INTO node_files(symbol, file, is_def, data) \
+                     SELECT * FROM unnest($1::text[], $2::text[], $3::bigint[], $4::text[]) \
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(&cols[0])
+                .bind(&cols[4])
+                .bind(&is_def)
+                .bind(&cols[5])
+                .execute(h.as_conn())
+                .await?
+                .rows_affected();
+                let inserted = sqlx::query(
+                    "INSERT INTO nodes(symbol, name, kind, language, file, data, scope) \
+                     SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], \
+                                          $5::text[], $6::text[], $7::text[]) \
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(&cols[0])
+                .bind(&cols[1])
+                .bind(&cols[2])
+                .bind(&cols[3])
+                .bind(&cols[4])
+                .bind(&cols[5])
+                .bind(&cols[6])
+                .execute(h.as_conn())
+                .await?
+                .rows_affected();
+                // The fewest inserted at any step: a symbol held at any one of them is held.
+                let fresh = (chunk.len() as u64).saturating_sub(contributed as u64);
+                Ok::<u64, sqlx::Error>(marked.min(fresh).min(filed).min(inserted))
+            })
+            .map_err(st)?;
+            held_since_plan("node", chunk.len(), held)?;
+        }
+        Ok(())
+    }
+}
+
+/// Rows per statement of a whole-store copy's batch inserts (`wicked-estate migrate`): one round
+/// trip per chunk, so the writer lock is held for the copy's data, not its row count.
+pub const MIGRATE_CHUNK: usize = 500;
+
+/// An insert-only chunk that did not insert every row: another writer added some since the copy
+/// was planned.
+fn held_since_plan(what: &str, rows: usize, inserted: u64) -> Result<()> {
+    if inserted == rows as u64 {
+        return Ok(());
+    }
+    Err(Error::Invalid(format!(
+        "{} {what} row(s) to copy are already in the store (written since the copy was \
+         planned); nothing was written, re-run to plan again",
+        rows as u64 - inserted
+    )))
+}
+
+/// Whether `schema` on the team database at `url` holds any table. A dry run (`wicked-estate
+/// migrate --dry-run`) asks before its read-only open, so an absent target, or a schema created
+/// ahead and still empty, reads as empty instead of being created or refused.
+pub fn schema_has_tables(url: &str, schema: &crate::PgSchema) -> Result<bool> {
+    let pool = shared_pool(url)?;
+    rt_block(
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_tables WHERE schemaname = $1)",
+        )
+        .bind(schema.name())
+        .fetch_one(&pool),
+    )
+    .map_err(st)
 }
 
 /// `blob` as `dim` little-endian f32s, or `None` when its length is not `dim * 4` (a corrupt

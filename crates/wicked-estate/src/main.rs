@@ -47,6 +47,9 @@
 //!   wicked-estate graph-view [--limit N] [--include-tests] [--include-trivial] [--ignore <pat>] [--db ...]
 //!   wicked-estate convert <file>         [--max-bytes N] [--deadline-ms N]
 //!                                     one document to Markdown on stdout; stores nothing (#556)
+//!   wicked-estate migrate <memory|knowledge|xedge> --from <local store file> --to-env
+//!                                        [--dry-run] [--on-conflict fail|skip] [--json]
+//!                                     copy one local store into the team Postgres (D1/D2)
 //!
 //! RetrievalTool-backed commands (see `tool_bridge::COMMANDS`; strict flags, `--help` per command):
 //!   wicked-estate traverse <symbol>      [--depth N] [--direction D] [--edge-kinds a,b] [--max-nodes N] [--json] [--db ...]
@@ -59,6 +62,7 @@ mod cli_flags;
 mod convert;
 mod cutoff;
 mod emit;
+mod migrate;
 mod scip_auto;
 mod source_bundle;
 mod tool_bridge;
@@ -977,6 +981,19 @@ fn main() -> Result<()> {
             _ => {
                 println!("usage:");
                 convert::print_usage();
+                return Ok(());
+            }
+        }
+    }
+
+    // D1/D2: copy a local store into the team Postgres WICKED_STORE_URL names. Before the store
+    // resolves: it opens no graph, and its target is that URL alone (no --db, no WICKED_ESTATE_DB).
+    if cmd == "migrate" {
+        match cli_flags::parse("migrate", rest, "").map_err(migrate::parse_error)? {
+            cli_flags::Parsed::Args(a) => std::process::exit(migrate::run(&a)?),
+            _ => {
+                println!("usage:");
+                migrate::print_usage();
                 return Ok(());
             }
         }
@@ -4740,6 +4757,7 @@ fn main() -> Result<()> {
                 "    Evidence-envelope freshness read: \"what needs re-verification?\". A date is 00:00:00 UTC. Never-verified rows (last_verified=0) are always stale."
             );
             convert::print_usage();
+            migrate::print_usage();
             println!(
                 "  wicked-estate fingerprint <name>   [--db ...]  # stable hex fingerprint for symbol"
             );
