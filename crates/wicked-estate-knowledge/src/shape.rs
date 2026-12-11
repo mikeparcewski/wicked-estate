@@ -1141,28 +1141,29 @@ impl KnowledgeEngine {
 
     /// Is the endpoint's stamped epoch its live one? An owner endpoint (a shape's node, or the
     /// document that owns a link) is checked by the owner's liveness instead (its own epoch is not
-    /// known before the flip). A `control` endpoint has no epoch in estate.
-    fn epoch_ok(&self, ep: &Endpoint, owner: &str, graph: &dyn GraphRead) -> bool {
+    /// known before the flip). A `control` endpoint has no epoch in estate. A failed read is the
+    /// store's error, never a kept or dropped link (#754).
+    fn epoch_ok(&self, ep: &Endpoint, owner: &str, graph: &dyn GraphRead) -> anyhow::Result<bool> {
         if ep.engine == CONTROL_STORE {
-            return true;
+            return Ok(true);
         }
         if ep.engine == KNOWLEDGE_STORE
             && (ep.stable_id == owner
                 || parse_link_owner(owner).is_some_and(|(doc, _)| doc.0 == ep.stable_id))
         {
-            return true;
+            return Ok(true);
         }
         let sym = SymbolId(ep.stable_id.clone());
         let live = if ep.engine == KNOWLEDGE_STORE {
-            self.store.symbol_epoch(&sym).ok().flatten()
+            self.store.symbol_epoch(&sym)?
         } else {
-            match graph.get_node(&sym) {
-                Ok(Some(_)) => graph.symbol_epoch(&sym).ok().flatten(),
+            match graph.get_node(&sym)? {
+                Some(_) => graph.symbol_epoch(&sym)?,
                 // A code id the attached graph does not hold cannot be checked: keep it, unhydrated.
-                _ => return true,
+                None => return Ok(true),
             }
         };
-        live.unwrap_or(0) == ep.epoch
+        Ok(live.unwrap_or(0) == ep.epoch)
     }
 
     /// The typed neighbourhood of a node, filtered by `q.visible`, or `None` when the start node is
@@ -1292,8 +1293,8 @@ impl KnowledgeEngine {
                         if !deps_ok {
                             continue;
                         }
-                        if !self.epoch_ok(&e.source, &e.owner, graph)
-                            || !self.epoch_ok(&e.target, &e.owner, graph)
+                        if !self.epoch_ok(&e.source, &e.owner, graph)?
+                            || !self.epoch_ok(&e.target, &e.owner, graph)?
                         {
                             continue;
                         }
@@ -1555,6 +1556,65 @@ mod tests {
         assert_eq!(after.edges, before.edges, "every live link is still there");
         assert_eq!(after.nodes.len(), before.nodes.len());
         assert!(!after.truncated, "no bound bit");
+    }
+
+    /// #754: a failed epoch read on a link endpoint ends the walk with the store error. NEGATIVE
+    /// CONTROL: the epoch check read a failed `get_node` as "not in this graph, keep it" and a
+    /// failed `symbol_epoch` as epoch 0, so the walk answered as if the read had worked.
+    #[test]
+    fn a_failed_epoch_read_is_the_store_error_not_a_kept_link() {
+        use wicked_estate_core::{GraphWrite, Language, Location, Span};
+        use wicked_estate_store::testing::{Fault, FaultyStore};
+        // The faulty read sits on the attached graph (`true`) or on the knowledge store. Every
+        // case's outcome is kept, so one run shows each one that answers past the failure.
+        let mut outcomes = Vec::new();
+        for (on_graph, method) in [
+            (true, "get_node"),
+            (true, "symbol_epoch"),
+            (false, "symbol_epoch"),
+        ] {
+            let (kstore, kfault) = FaultyStore::new(SqliteStore::in_memory().unwrap());
+            let mut e = KnowledgeEngine::with_backend(Box::new(kstore), ":memory:")
+                .unwrap()
+                .with_xedge_store(Arc::new(XedgeStore::in_memory().unwrap()));
+            seed_catalog(&mut e);
+            let exact = json!(["repo:support-app", "source:s2", "source:s1"]);
+            let mut epochs = HashMap::new();
+            epochs.insert("rust::support::Ticket".to_string(), 0u64);
+            e.apply_proposal(&proposal(shape_payload(Some(exact))), &epochs, 2)
+                .unwrap();
+            e.finish_proposal("p1").unwrap();
+            let (mut graph, gfault) = FaultyStore::new(SqliteStore::in_memory().unwrap());
+            graph
+                .inner
+                .upsert_nodes(&[Node::new(
+                    SymbolId("rust::support::Ticket".into()),
+                    NodeKind::Struct,
+                    "Ticket",
+                    Language::new("rust"),
+                    Location::new("src/ticket.rs", Span::ZERO),
+                )])
+                .unwrap();
+            let q = NeighborsQuery {
+                store: KNOWLEDGE_STORE.into(),
+                id: shape_id(),
+                rels: vec![],
+                depth: 1,
+                visible: all_visible(),
+            };
+            let before = e.neighbors(&q, &graph).unwrap().unwrap();
+            assert!(!before.edges.is_empty(), "the shape has live links");
+            let fault = if on_graph { &gfault } else { &kfault };
+            fault.fail(method, 0);
+            let got = e.neighbors(&q, &graph).map(|n| n.map(|n| n.edges.len()));
+            assert!(fault.fired() > 0, "{method} (graph: {on_graph}) was read");
+            outcomes.push((on_graph, method, got.map_err(|e| e.to_string())));
+        }
+        let want: Vec<_> = outcomes
+            .iter()
+            .map(|(g, m, _)| (*g, *m, Err(Fault::error(m).to_string())))
+            .collect();
+        assert_eq!(outcomes, want);
     }
 
     /// #744 r3: a side holding exactly ADJACENCY_SCAN_CAP rows is read whole and the answer is

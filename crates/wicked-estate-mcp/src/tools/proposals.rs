@@ -408,7 +408,8 @@ fn dispatch_approve(
                     let code_ids: Vec<String> = parse_shape_links(&proposal.payload)
                         .map(|l| l.relate_code.into_iter().map(|c| c.code_id).collect())
                         .unwrap_or_default();
-                    let epochs = super::knowledge::fetch_epochs(graph, &code_ids);
+                    // A failed epoch read fails the approve before anything is written (#754).
+                    let epochs = super::knowledge::fetch_epochs(graph, &code_ids)?;
                     unverified_code = code_ids.iter().filter(|c| !epochs.contains_key(*c)).count();
                     knowledge.write_proposal_with_epochs(proposal, &epochs, now)
                 });

@@ -94,12 +94,13 @@ impl ContextBundle {
         diag: &mut Vec<String>,
         miss: &mut Option<(String, Vec<crate::suggest::Suggestion>, bool)>,
     ) -> Result<Option<Node>> {
-        let mut name_miss = |probe: &str, diag: &mut Vec<String>| {
+        // A failed suggestion read is the store's error, never "no suggestions" (#754).
+        let mut name_miss = |probe: &str, diag: &mut Vec<String>| -> Result<()> {
             let (found, truncated) =
-                crate::suggest::suggest(store, probe, crate::suggest::SUGGEST_K_DEFAULT)
-                    .unwrap_or_default();
+                crate::suggest::suggest(store, probe, crate::suggest::SUGGEST_K_DEFAULT)?;
             diag.push(crate::suggest::name_miss_diagnostic(probe, &found));
             *miss = Some((probe.to_string(), found, truncated));
+            Ok(())
         };
         // 1. Explicit symbol id.
         if let Some(s) = request.get("symbol").and_then(|v| v.as_str()) {
@@ -109,7 +110,7 @@ impl ContextBundle {
                     Some(node) => return Ok(Some(node)),
                     None => {
                         diag.push(format!("ContextBundle: symbol '{s}' not found in graph"));
-                        name_miss(s, diag);
+                        name_miss(s, diag)?;
                         return Ok(None);
                     }
                 }
@@ -132,7 +133,7 @@ impl ContextBundle {
                         diag.push(format!(
                             "ContextBundle: no symbols found matching query '{q}'"
                         ));
-                        name_miss(q, diag);
+                        name_miss(q, diag)?;
                         return Ok(None);
                     }
                 }

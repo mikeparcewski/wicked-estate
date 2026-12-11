@@ -515,8 +515,7 @@ impl RetrievalTool for SearchEntity {
                 any(&exact_query)? || any(&text_query)?
             });
         let miss = if !resolves {
-            let found =
-                suggest::suggest(store, &name_val, suggest::SUGGEST_K_DEFAULT).unwrap_or_default();
+            let found = suggest::suggest(store, &name_val, suggest::SUGGEST_K_DEFAULT)?;
             diag.push(suggest::name_miss_diagnostic(&name_val, &found.0));
             Some(found)
         } else {
@@ -918,8 +917,7 @@ impl RetrievalTool for TraverseGraph {
         // connects to it". The reply says `resolved: false` with ranked suggestions.
         let miss = !start_resolved && subgraph.nodes.is_empty() && subgraph.edges.is_empty();
         let miss_suggestions = if miss {
-            let found =
-                suggest::suggest(store, &id_str, suggest::SUGGEST_K_DEFAULT).unwrap_or_default();
+            let found = suggest::suggest(store, &id_str, suggest::SUGGEST_K_DEFAULT)?;
             diag.push(suggest::name_miss_diagnostic(&id_str, &found.0));
             Some(found)
         } else {
@@ -1144,8 +1142,7 @@ impl RetrievalTool for Path {
             } else {
                 to
             };
-            let (found, truncated) =
-                suggest::suggest(store, operand, suggest::SUGGEST_K_DEFAULT).unwrap_or_default();
+            let (found, truncated) = suggest::suggest(store, operand, suggest::SUGGEST_K_DEFAULT)?;
             diag.push(format!(
                 "Path: the '{}' operand '{}' matched no symbol name and no live node id — \
                  this is an unresolved input, not a proven absence",
@@ -1506,7 +1503,7 @@ impl RetrievalTool for BlastRadius {
         // Compact summary (Deliverable 4): counts by kind, top files by member count, and
         // (best-effort) top members by personalized PageRank seeded on the start symbol.
         let dependent_refs: Vec<&Node> = dependent_nodes.iter().collect();
-        let summary = blast_summary(store, &starts, &dependent_refs)?;
+        let summary = blast_summary(store, &starts, &dependent_refs, &mut diag)?;
 
         // Confidence stats over the dependency evidence (above): min, and an average summed in
         // f64, exactly as the CLI's `EdgeConfidence` states it.
@@ -1601,8 +1598,7 @@ impl RetrievalTool for BlastRadius {
         // statement about a resolved symbol — is replaced by the `NAME-MISS:` line.
         let miss = start_nodes.is_empty() && total_dependents == 0;
         let miss_suggestions = if miss {
-            let found =
-                suggest::suggest(store, &id_str, suggest::SUGGEST_K_DEFAULT).unwrap_or_default();
+            let found = suggest::suggest(store, &id_str, suggest::SUGGEST_K_DEFAULT)?;
             diag.push(suggest::name_miss_diagnostic(&id_str, &found.0));
             // Calls to the name the resolver could not bind are potential dependents even when
             // no symbol holds the name: the coverage note stays, or the miss would hide them.
@@ -1662,12 +1658,14 @@ const BLAST_SUMMARY_TOP_N: usize = 10;
 ///   "top_by_pagerank": [ { "symbol": "…", "name": "…", "score": 0.12 }, … ] }  // ≤ N, optional
 /// ```
 /// `top_by_pagerank` is best-effort: personalized PageRank is seeded on the changed symbol, then
-/// filtered to the dependent set. It is omitted (absent) only if ranking errors; an empty graph
-/// yields an empty array. Counts are exact over the resolved dependents.
+/// filtered to the dependent set. It is omitted (absent) only if ranking errors, and then a
+/// `RANKING-UNAVAILABLE:` line in `diag` names the error (#754); an empty graph yields an empty
+/// array. Counts are exact over the resolved dependents.
 fn blast_summary(
     store: &dyn GraphRead,
     starts: &[SymbolId],
     dependents: &[&wicked_estate_core::Node],
+    diag: &mut Vec<String>,
 ) -> Result<Value> {
     use std::collections::BTreeMap;
 
@@ -1717,8 +1715,12 @@ fn blast_summary(
             Value::Array(list)
         }
         // Ranking is an enrichment, not load-bearing: degrade to absent rather than failing the
-        // whole tool (R1) if PageRank errors.
-        Err(_) => Value::Null,
+        // whole tool (R1) if PageRank errors, and say why (#754). The store's error text carries
+        // no URL or credentials (the drivers' errors name the failure, not the connection).
+        Err(e) => {
+            diag.push(format!("RANKING-UNAVAILABLE: {e}"));
+            Value::Null
+        }
     };
 
     let mut summary = serde_json::Map::new();
@@ -1950,8 +1952,7 @@ impl RetrievalTool for Lineage {
         // dependencies" for a name the graph does not hold reads as "depends on nothing".
         let miss = !start_resolved && dependencies.is_empty();
         let miss_suggestions = if miss {
-            let found =
-                suggest::suggest(store, &id_str, suggest::SUGGEST_K_DEFAULT).unwrap_or_default();
+            let found = suggest::suggest(store, &id_str, suggest::SUGGEST_K_DEFAULT)?;
             diag.push(suggest::name_miss_diagnostic(&id_str, &found.0));
             Some(found)
         } else {
@@ -2845,8 +2846,7 @@ impl RetrievalTool for ContextPack {
                         seeds.push(node.symbol.clone());
                     }
                     if seeds.is_empty() {
-                        let found = suggest::suggest(store, name, suggest::SUGGEST_K_DEFAULT)
-                            .unwrap_or_default();
+                        let found = suggest::suggest(store, name, suggest::SUGGEST_K_DEFAULT)?;
                         diag.push(suggest::name_miss_diagnostic(name, &found.0));
                         name_miss = Some((name.to_string(), found.0, found.1));
                     }
@@ -8667,6 +8667,93 @@ mod tests {
             .unwrap();
         assert_eq!(r.content["resolved"], json!(true), "{}", r.content);
         assert!(!r.diagnostics.iter().any(|d| d.starts_with("NAME-MISS")));
+    }
+
+    /// wicked-estate#754: a name miss whose suggestion read FAILS is that store error, never a
+    /// miss with no suggestions (an answer built past a failed read). A plain miss stays `Ok` (R1).
+    #[test]
+    fn a_failed_suggestion_read_is_the_store_error_not_an_empty_miss() {
+        use wicked_estate_store::testing::{Fault, FaultyStore};
+        let cases: Vec<(&str, Box<dyn RetrievalTool>, Value)> = vec![
+            (
+                "SearchEntity",
+                Box::new(SearchEntity),
+                json!({"name": "caler_fn"}),
+            ),
+            (
+                "TraverseGraph",
+                Box::new(TraverseGraph),
+                json!({"symbol": "caler_fn"}),
+            ),
+            (
+                "Path",
+                Box::new(Path),
+                json!({"from": "caller_fn", "to": "lef_fn"}),
+            ),
+            (
+                "BlastRadius",
+                Box::new(BlastRadius),
+                json!({"symbol": "caler_fn"}),
+            ),
+            ("Lineage", Box::new(Lineage), json!({"symbol": "caler_fn"})),
+            (
+                "ContextPack",
+                Box::new(ContextPack),
+                json!({"name": "midle_fn"}),
+            ),
+            (
+                "ContextBundle query",
+                Box::new(ContextBundle),
+                json!({"query": "caler_fn"}),
+            ),
+            (
+                "ContextBundle symbol",
+                Box::new(ContextBundle),
+                json!({"symbol": "caler_fn"}),
+            ),
+        ];
+        let want = Fault::error("find_symbols_by_name_prefix").to_string();
+        // Every site's outcome, so one run shows each one that answers past the failure.
+        let mut answered_ok = Vec::new();
+        for (name, tool, req) in cases {
+            let (store, fault) = FaultyStore::new(fixture_store());
+            fault.fail("find_symbols_by_name_prefix", 0);
+            let got = tool.invoke(&store, &req);
+            assert!(fault.fired() > 0, "{name}: the suggestion read ran");
+            match got {
+                Err(e) => assert_eq!(e.to_string(), want, "{name}"),
+                Ok(r) => answered_ok.push(format!("{name}: {}", r.content)),
+            }
+        }
+        assert!(
+            answered_ok.is_empty(),
+            "a failed suggestion read answered Ok: {answered_ok:#?}"
+        );
+    }
+
+    /// wicked-estate#754: PageRank is the one enrichment that keeps its answer when its read fails
+    /// (R1), and it says so: `top_by_pagerank` stays absent and a diagnostic names the error.
+    /// NEGATIVE CONTROL: the ranking was dropped with no word of why.
+    #[test]
+    fn a_failed_ranking_read_is_marked_not_silently_absent() {
+        use wicked_estate_store::testing::FaultyStore;
+        let (store, fault) = FaultyStore::new(fixture_store());
+        fault.fail("all_edges", 0);
+        let r = BlastRadius
+            .invoke(&store, &json!({"symbol": "leaf_fn"}))
+            .expect("ranking is an enrichment: the blast radius still answers");
+        assert!(fault.fired() > 0, "the ranking read ran");
+        let summary = &r.content["summary"];
+        assert!(summary.get("top_by_pagerank").is_none(), "{summary}");
+        let want = format!(
+            "RANKING-UNAVAILABLE: {}",
+            wicked_estate_store::testing::Fault::error("all_edges")
+        );
+        assert!(
+            r.diagnostics.iter().any(|d| d == &want),
+            "the diagnostic names the error: {:?}",
+            r.diagnostics
+        );
     }
 
     /// #358 (codex review of #367): ContextBundle is the context tool MCP exposes; a seed that

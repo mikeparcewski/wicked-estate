@@ -537,3 +537,37 @@ fn cross_hop_cut_is_reported_226() {
     assert!(has_doc(&whole, "d1"));
     assert!(!whole.truncated, "{whole:?}");
 }
+
+// ── #754: a failed epoch read is the store error, not a dropped row ─────────
+
+/// wicked-estate#754: when the live-epoch read for a cross row's endpoint fails, the fold ends with
+/// that store error. NEGATIVE CONTROL: the epoch check read a failed read as "cannot prove fresh"
+/// and dropped the row, so `neighbors` answered as if the cross edge did not exist.
+#[test]
+fn a_failed_epoch_read_is_the_store_error_not_a_dropped_row() {
+    use wicked_estate_store::testing::{Fault, FaultyStore};
+    let (home, fault) = FaultyStore::new(home_estate_with_code(&[code_node("processPayment")]));
+    let xedge = XedgeStore::in_memory().unwrap();
+    xedge
+        .put_edge(&XEdge::about("doc-1", code_id("processPayment").0, 0))
+        .unwrap();
+    let overlay = OverlayReader::new(
+        &home,
+        "estate",
+        Arc::new(xedge.reader()),
+        pools(vec![]),
+        vec!["about".into()],
+        CrossBudget::default(),
+    );
+    let before = overlay
+        .neighbors(&code_id("processPayment"), Direction::Dependents)
+        .unwrap();
+    assert_eq!(before.len(), 1, "the about row folds: {before:?}");
+    fault.fail("symbol_epoch", 0);
+    let got = overlay.neighbors(&code_id("processPayment"), Direction::Dependents);
+    assert!(fault.fired() > 0, "the live epoch was read");
+    assert_eq!(
+        got.map_err(|e| e.to_string()),
+        Err(Fault::error("symbol_epoch").to_string())
+    );
+}

@@ -30,6 +30,8 @@ tempfile = "3"
 wicked-estate-memory = { path = "../wicked-estate-memory", version = "0.40.0" }
 # The suite's lockable overlay (`testing::LockableXedge`) holds a writer lock from another transaction.
 wicked-estate-overlay = { path = "../wicked-estate-overlay", version = "0.40.0", features = ["test-support"] }
+# The fault-injecting store wrapper (`testing::FaultyStore`), wicked-estate#754.
+wicked-estate-store = { path = "../wicked-estate-store", version = "0.40.0", features = ["test-support"] }
 
 [features]
 default = []

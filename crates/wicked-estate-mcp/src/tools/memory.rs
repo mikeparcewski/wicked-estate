@@ -1,8 +1,8 @@
 //! MCP dispatch for the 9 `memory.*` tools.
 
+use super::knowledge::fetch_epochs;
 use serde_json::{Value, json};
-use std::collections::HashMap;
-use wicked_estate_core::{GraphRead, SymbolId};
+use wicked_estate_core::GraphRead;
 use wicked_estate_memory_core::{
     CaptureRequest, Facets, MemoryApi, MemoryListItem, RecallQuery, Scope, Tier,
 };
@@ -46,17 +46,6 @@ fn mcp_result(id: &Value, content: Value) -> Value {
         id,
         json!({"content":[{"type":"text","text":content.to_string()}],"isError":false}),
     )
-}
-
-/// Fetch symbol epochs from the estate graph for a list of symbol IDs.
-fn fetch_epochs(store: &dyn GraphRead, about: &[String]) -> HashMap<String, u64> {
-    let mut epochs = HashMap::new();
-    for sym_id in about {
-        if let Ok(Some(epoch)) = store.symbol_epoch(&SymbolId(sym_id.clone())) {
-            epochs.insert(sym_id.clone(), epoch);
-        }
-    }
-    epochs
 }
 
 /// FAIL-LOUD facet-map parsing for the `facets` (capture) / `intent` (recall) args
@@ -125,7 +114,11 @@ fn dispatch_capture(
             .filter_map(|x| x.as_str().map(str::to_owned))
             .collect()
     });
-    let about_epochs = about.as_ref().map(|a| fetch_epochs(store, a));
+    // A failed epoch read is a server-side failure, like a failed capture (#754).
+    let about_epochs = match about.as_ref().map(|a| fetch_epochs(store, a)).transpose() {
+        Ok(epochs) => epochs,
+        Err(e) => return json_rpc_error(id, -32603, &e.to_string()),
+    };
     // Agent-declared facets (DES-MEM-FACETED-001 §4.5): validated fail-loud at the wire, same rule
     // as `scope`. Omitted/null ⇒ empty facets (legacy, unfaceted capture).
     let facets = match parse_facets(id, args, "facets") {
@@ -363,7 +356,11 @@ fn dispatch_learn(
             );
         }
     };
-    let symbol_epochs = fetch_epochs(store, &symbols);
+    // A failed epoch read is a server-side failure, like a failed learn (#754).
+    let symbol_epochs = match fetch_epochs(store, &symbols) {
+        Ok(epochs) => epochs,
+        Err(e) => return json_rpc_error(id, -32603, &e.to_string()),
+    };
     match memory.learn_at(&fact, &symbols, &symbol_epochs, &scope, tier, now) {
         Ok(Some(memory_id)) => mcp_result(id, json!({"memory_id": memory_id})),
         // The parameters were valid; this store cannot honour them, so a server-side refusal.

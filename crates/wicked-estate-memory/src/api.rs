@@ -154,7 +154,7 @@ impl MemoryApi for MemoryEngine {
             RecallMode::Hybrid,
             &q.intent,
         )?;
-        let out = self.pack_recalled(cands, q.token_budget);
+        let out = self.pack_recalled(cands, q.token_budget)?;
         Ok(out
             .into_iter()
             .map(|r| RecalledItem {
