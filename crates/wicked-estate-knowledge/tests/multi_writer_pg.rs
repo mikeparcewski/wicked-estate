@@ -367,7 +367,11 @@ fn a_knowledge_proposal_is_promoted_exactly_once() {
     let memory = |name: &str| {
         let store = PostgresStore::open(&pg.url, &mem_schema).expect("open postgres");
         let ext = dir.path().join(format!("{name}.memext"));
-        MemoryEngine::with_backend(Box::new(store), ext.to_str().unwrap()).expect("memory")
+        MemoryEngine::with_backend(Box::new(store), ext.to_str().unwrap())
+            .expect("memory")
+            // The knowledge engines below are on the same Postgres: declared shared, so the
+            // approval is applied (a host-local knowledge store is refused, C9 in #738).
+            .with_knowledge_store(true, "the test's Postgres knowledge schema")
     };
     let mut main = memory("main");
     let knowledge = pg.engine();

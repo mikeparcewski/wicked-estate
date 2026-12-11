@@ -36,12 +36,70 @@ pub struct ConsolidationReport {
     pub archived: usize,
 }
 
+/// A consolidation candidate query: the predicates the sidecar index answers by index
+/// (`memext.rs`). A store with no sidecar (B1) answers the same predicate from a scan.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Candidates<'a> {
+    /// Memories in this tier (`ids_in_tier`).
+    InTier(Tier),
+    /// Facts with at least this many reinforcement observations (`fact_ids_reinforced`).
+    FactsReinforced(u64),
+    /// Memories in these tiers created at or before this time (`aged_ids`).
+    Aged(&'a [Tier], i64),
+}
+
+impl Candidates<'_> {
+    /// The sidecar query's predicate, for the scan path.
+    fn admits(&self, m: &Memory) -> bool {
+        match *self {
+            Candidates::InTier(tier) => m.tier == tier,
+            Candidates::FactsReinforced(min_total) => {
+                m.kind == MemKind::Fact && m.reinforce_total >= min_total
+            }
+            Candidates::Aged(tiers, created_at_or_before) => {
+                tiers.contains(&m.tier) && m.created_at <= created_at_or_before
+            }
+        }
+    }
+}
+
 impl MemoryEngine {
+    /// The active, unlocked memories `q` selects. With a sidecar index: its ids, hydrated from the
+    /// store. With none (a store many hosts write, B1 option A): one kind-indexed scan of the
+    /// store's active memory nodes, filtered by the same predicate, so every host sees every
+    /// host's memories. Locked and undecodable nodes are skipped either way, as [`Self::hydrate`]
+    /// skips them.
+    pub(crate) fn candidates(&self, q: Candidates<'_>) -> Result<Vec<Memory>> {
+        if self.ext.is_indexed() {
+            let ids = match q {
+                Candidates::InTier(tier) => self.ext.ids_in_tier(tier)?,
+                Candidates::FactsReinforced(min_total) => {
+                    self.ext.fact_ids_reinforced(min_total)?
+                }
+                Candidates::Aged(tiers, cutoff) => self.ext.aged_ids(tiers, cutoff)?,
+            };
+            return self.hydrate(&ids);
+        }
+        Ok(self
+            .memory_nodes(wicked_estate_memory_core::MEMORY_NODE_KIND)?
+            .iter()
+            .filter(|node| memory_lock(node).is_none())
+            .filter_map(Memory::from_node)
+            .filter(|m| q.admits(m))
+            .collect())
+    }
+
     /// Run one full consolidation pass over `scope`: reflect (T1→T2) → promote (T2→T3) → archive
     /// (→T4). The single "run maintenance" entry point a scheduler/host calls periodically. Sync +
     /// idempotent; uses sensible default thresholds (tuned post-benchmark, L5). A background loop is
     /// a thin wrapper a host adds (requires a concurrency model — see BACKLOG).
     pub fn consolidate(&mut self, scope: &Scope, now: i64) -> Result<ConsolidationReport> {
+        // #737: one serialized memory write for the whole pass (see [`Self::serialized`]).
+        self.serialized(|eng, _| eng.consolidate_pass(scope, now))
+    }
+
+    /// [`Self::consolidate`] inside the serialized write.
+    fn consolidate_pass(&mut self, scope: &Scope, now: i64) -> Result<ConsolidationReport> {
         // Expired session scratch goes first, so nothing below can distil or summarize it.
         self.drop_expired_working(scope, now)?;
         let new_facts = self.reflect(scope, now)?;
@@ -213,9 +271,8 @@ impl MemoryEngine {
     /// or descendants). Pure read — the agent (or `reflect`'s deterministic floor) distills it.
     pub fn recall_episodic_batch(&self, scope: &Scope) -> Result<Vec<Memory>> {
         // Candidates from the sidecar index (indexed by tier) — not a full node scan (PR-1).
-        let ids = self.ext.ids_in_tier(Tier::Episodic)?;
         Ok(self
-            .hydrate(&ids)?
+            .candidates(Candidates::InTier(Tier::Episodic))?
             .into_iter()
             .filter(|m| !is_scratch(m)) // scratch is never distilled
             .filter(|m| scope.is_ancestor_of(&m.scope))
@@ -233,10 +290,27 @@ impl MemoryEngine {
         distilled: Option<Extracted>,
         now: i64,
     ) -> Result<usize> {
+        // #737: one serialized memory write for the whole pass (see [`Self::serialized`]).
+        self.serialized(|eng, _| eng.capture_facts_pass(episode, distilled, now))
+    }
+
+    /// [`Self::capture_facts`] inside the serialized write.
+    fn capture_facts_pass(
+        &mut self,
+        episode: &Memory,
+        distilled: Option<Extracted>,
+        now: i64,
+    ) -> Result<usize> {
         // A locked memory is never consolidated, and nothing but a verified pack writes into a
         // one-segment org/team layer scope: an (unlocked, pre-lock) episode there is skipped, not
         // an error that would fail the whole reflect.
         if episode.scope.is_memory_layer() || self.is_locked(&episode.symbol())? {
+            return Ok(0);
+        }
+        // The episode may have been read before this write began (an agent distils between the
+        // two): one erased or retired since, here or on another host of a shared store, yields
+        // nothing, so its content is never written back as facts (#737).
+        if self.hydrate(&[episode.symbol().0])?.is_empty() {
             return Ok(0);
         }
         let ex = distilled.unwrap_or_else(|| heuristic_extract(&episode.content));
@@ -280,6 +354,12 @@ impl MemoryEngine {
     /// deterministic extractive floor → `capture_facts`. An agent that wants judgment-consolidation
     /// supplies its own `distilled[]` per episode via `capture_facts` directly. Returns new facts.
     pub fn reflect(&mut self, scope: &Scope, now: i64) -> Result<usize> {
+        // #737: one serialized memory write for the whole pass (see [`Self::serialized`]).
+        self.serialized(|eng, _| eng.reflect_pass(scope, now))
+    }
+
+    /// [`Self::reflect`] inside the serialized write.
+    fn reflect_pass(&mut self, scope: &Scope, now: i64) -> Result<usize> {
         let episodes = self.recall_episodic_batch(scope)?;
         let mut new_facts = 0usize;
         for ep in episodes {
@@ -324,10 +404,21 @@ impl MemoryEngine {
         min_conf: f64,
         now: i64,
     ) -> Result<usize> {
+        // #737: one serialized memory write for the whole pass (see [`Self::serialized`]).
+        self.serialized(|eng, _| eng.promote_skills_pass(scope, min_total, min_conf, now))
+    }
+
+    /// [`Self::promote_skills`] inside the serialized write.
+    fn promote_skills_pass(
+        &mut self,
+        scope: &Scope,
+        min_total: u64,
+        min_conf: f64,
+        now: i64,
+    ) -> Result<usize> {
         // Indexed candidates: facts with enough reinforcement (idx_mem_ext_kind), then refine in Rust.
-        let ids = self.ext.fact_ids_reinforced(min_total)?;
         let facts: Vec<Memory> = self
-            .hydrate(&ids)?
+            .candidates(Candidates::FactsReinforced(min_total))?
             .into_iter()
             .filter(|m| {
                 m.kind == MemKind::Fact
@@ -381,10 +472,27 @@ impl MemoryEngine {
         summary: Option<String>,
         now: i64,
     ) -> Result<usize> {
+        // #737: one serialized memory write for the whole pass (see [`Self::serialized`]).
+        self.serialized(|eng, _| eng.archive_cluster_pass(scope, cluster, summary, now))
+    }
+
+    /// [`Self::archive_cluster`] inside the serialized write.
+    fn archive_cluster_pass(
+        &mut self,
+        scope: &Scope,
+        cluster: &[Memory],
+        summary: Option<String>,
+        now: i64,
+    ) -> Result<usize> {
         let mut groups: Vec<(Scope, Facets, Vec<Memory>)> = Vec::new();
         let mut kept = 0usize;
+        // The cluster may have been read before this write began: archive the members as they
+        // are now. One erased or retired since is left out (never written back), and one
+        // reinforced since keeps its counts (#737).
+        let ids: Vec<String> = cluster.iter().map(|m| m.symbol().0).collect();
+        let current = self.hydrate(&ids)?;
         // Scratch (Working kind or tier) is never archived, whatever its scope or age.
-        for m in cluster
+        for m in current
             .iter()
             .filter(|m| !is_scratch(m) && scope.is_ancestor_of(&m.scope))
         {
@@ -487,18 +595,17 @@ impl MemoryEngine {
     /// Working memories in `scope` (+ descendants) past [`WORKING_TTL_SECS`] at `now`, by KIND in
     /// every tier (a `kind: working` capture without a tier lands Episodic) or by the Working tier.
     pub(crate) fn expired_working(&self, scope: &Scope, now: i64) -> Result<Vec<Memory>> {
-        let ids = self.ext.aged_ids(
-            &[
-                Tier::Working,
-                Tier::Episodic,
-                Tier::Semantic,
-                Tier::Procedural,
-                Tier::Archival,
-            ],
-            now - WORKING_TTL_SECS,
-        )?;
         Ok(self
-            .hydrate(&ids)?
+            .candidates(Candidates::Aged(
+                &[
+                    Tier::Working,
+                    Tier::Episodic,
+                    Tier::Semantic,
+                    Tier::Procedural,
+                    Tier::Archival,
+                ],
+                now - WORKING_TTL_SECS,
+            ))?
             .into_iter()
             .filter(|m| m.kind == MemKind::Working || m.tier == Tier::Working)
             .filter(|m| scope.is_ancestor_of(&m.scope))
@@ -516,13 +623,25 @@ impl MemoryEngine {
         salience_floor: f64,
         now: i64,
     ) -> Result<usize> {
+        // #737: one serialized memory write for the whole pass (see [`Self::serialized`]).
+        self.serialized(|eng, _| eng.archive_pass(scope, max_age_secs, salience_floor, now))
+    }
+
+    /// [`Self::archive`] inside the serialized write.
+    fn archive_pass(
+        &mut self,
+        scope: &Scope,
+        max_age_secs: i64,
+        salience_floor: f64,
+        now: i64,
+    ) -> Result<usize> {
         // Indexed candidates: aged episodic/semantic rows (idx_mem_ext on tier+created_at), then
         // compute time-dependent salience in Rust on the bounded set (no stale snapshot).
-        let ids = self
-            .ext
-            .aged_ids(&[Tier::Episodic, Tier::Semantic], now - max_age_secs)?;
         let cand: Vec<Memory> = self
-            .hydrate(&ids)?
+            .candidates(Candidates::Aged(
+                &[Tier::Episodic, Tier::Semantic],
+                now - max_age_secs,
+            ))?
             .into_iter()
             .filter(|m| {
                 !is_scratch(m) // scratch is dropped by its TTL, never archived
@@ -556,6 +675,12 @@ impl MemoryEngine {
         scope: &Scope,
         now: i64,
     ) -> Result<Vec<SymbolId>> {
+        // #737: one serialized memory write for the whole pass (see [`Self::serialized`]).
+        self.serialized(|eng, _| eng.drop_expired_working_pass(scope, now))
+    }
+
+    /// [`Self::drop_expired_working`] inside the serialized write.
+    fn drop_expired_working_pass(&mut self, scope: &Scope, now: i64) -> Result<Vec<SymbolId>> {
         let mut removed: Vec<SymbolId> = self
             .expired_working(scope, now)?
             .iter()
@@ -775,6 +900,74 @@ mod tests {
             after > before,
             "confidence should rise: {before} -> {after}"
         );
+    }
+
+    /// B1 option A: a store with no sidecar answers every consolidation candidate query from a
+    /// store scan with exactly the set the sidecar index answers, locked memories excluded.
+    #[test]
+    fn a_store_without_a_sidecar_gets_the_sidecars_candidates() {
+        let indexed = MemoryEngine::in_memory().unwrap();
+        let scanned = MemoryEngine::build(
+            Box::new(wicked_estate_store::SqliteStore::in_memory().unwrap()),
+            crate::memext::MemExt::none(),
+        );
+        assert!(indexed.ext.is_indexed() && !scanned.ext.is_indexed());
+        let root = Scope::root();
+        let mut fact = Memory::new(MemKind::Fact, Tier::Semantic, root.clone(), "f", 10);
+        fact.reinforce_total = 6;
+        let mut weak = Memory::new(MemKind::Fact, Tier::Semantic, root.clone(), "w", 10);
+        weak.reinforce_total = 2;
+        let memories = [
+            Memory::new(MemKind::Episode, Tier::Episodic, root.clone(), "e-old", 5),
+            Memory::new(MemKind::Episode, Tier::Episodic, root.clone(), "e-new", 500),
+            Memory::new(MemKind::Working, Tier::Working, root.clone(), "scratch", 7),
+            Memory::new(MemKind::Skill, Tier::Procedural, root.clone(), "s", 8),
+            fact,
+            weak,
+        ];
+        let ids = |eng: MemoryEngine| -> (MemoryEngine, Vec<Vec<String>>) {
+            let mut eng = eng;
+            for m in &memories {
+                eng.capture(m).unwrap();
+            }
+            // A locked (pack-owned) episode is never a maintenance candidate.
+            let locked = Memory::new(MemKind::Episode, Tier::Episodic, root.clone(), "lk", 5);
+            let mut node = locked.to_node();
+            node.metadata.insert("lock".into(), "pack".into());
+            eng.store.upsert_nodes(&[node]).unwrap();
+            eng.ext.upsert(&locked).unwrap();
+            let queries = [
+                Candidates::InTier(Tier::Episodic),
+                Candidates::InTier(Tier::Semantic),
+                Candidates::FactsReinforced(5),
+                Candidates::FactsReinforced(0),
+                Candidates::Aged(&[Tier::Episodic, Tier::Semantic], 10),
+                Candidates::Aged(&[Tier::Episodic, Tier::Semantic], 4),
+                Candidates::Aged(&[Tier::Working, Tier::Procedural], 1000),
+                Candidates::Aged(&[], 1000),
+            ];
+            let sets = queries
+                .iter()
+                .map(|q| {
+                    let mut v: Vec<String> = eng
+                        .candidates(*q)
+                        .unwrap()
+                        .iter()
+                        .map(|m| m.content.clone())
+                        .collect();
+                    v.sort();
+                    v
+                })
+                .collect();
+            (eng, sets)
+        };
+        let (_, from_index) = ids(indexed);
+        let (_, from_scan) = ids(scanned);
+        assert_eq!(from_scan, from_index);
+        assert_eq!(from_index[0], ["e-new", "e-old"]);
+        assert_eq!(from_index[2], ["f"]);
+        assert_eq!(from_index[4], ["e-old", "f", "w"]);
+        assert!(from_index[7].is_empty());
     }
 
     #[test]
@@ -1564,5 +1757,109 @@ mod tests {
 
     fn eng_get(eng: &MemoryEngine, id: &SymbolId) -> wicked_estate_core::Node {
         eng.node(id).unwrap().unwrap()
+    }
+
+    /// #737: an agent reads an episode, then distils it; an erase or a retirement that lands in
+    /// between (here, or on another host of a shared store) must not have the episode's content
+    /// written back as facts.
+    #[test]
+    fn capture_facts_skips_an_episode_erased_or_retired_after_it_was_read() {
+        let mut eng = MemoryEngine::in_memory().unwrap();
+        let scope = Scope::parse("project:stale");
+        let erased = Memory::new(
+            MemKind::Episode,
+            Tier::Episodic,
+            scope.clone(),
+            "Alice prefers oat milk. She uses Stripe.",
+            1,
+        );
+        let retired = Memory::new(
+            MemKind::Episode,
+            Tier::Episodic,
+            scope.clone(),
+            "Bob prefers tea. He uses Plaid.",
+            1,
+        );
+        eng.capture(&erased).unwrap();
+        eng.capture(&retired).unwrap();
+        let read = eng.recall_episodic_batch(&scope).unwrap();
+        assert_eq!(read.len(), 2, "both episodes read");
+        eng.erase_id(&erased.id).unwrap().expect("erased");
+        eng.retire(&retired.id, 2).unwrap().expect("retired");
+        for episode in &read {
+            assert_eq!(
+                eng.capture_facts(episode, None, 3).unwrap(),
+                0,
+                "no facts from {:?}, which is gone",
+                episode.content
+            );
+        }
+        let left: Vec<String> = eng
+            .all_memories()
+            .unwrap()
+            .into_iter()
+            .map(|m| m.content)
+            .collect();
+        assert!(left.is_empty(), "nothing written back: {left:?}");
+    }
+
+    /// #737: a cluster read before the archive write must be archived as it is now: a member
+    /// erased since is not written back, and a member reinforced since keeps its counts.
+    #[test]
+    fn archive_cluster_archives_members_as_they_are_now() {
+        let mut eng = MemoryEngine::in_memory().unwrap();
+        let scope = Scope::parse("project:stale");
+        let kept = cap(
+            &mut eng,
+            MemKind::Fact,
+            Tier::Semantic,
+            &scope,
+            "the cache warms at boot",
+            1,
+        );
+        let gone = cap(
+            &mut eng,
+            MemKind::Fact,
+            Tier::Semantic,
+            &scope,
+            "the queue drains hourly",
+            1,
+        );
+        let cluster: Vec<Memory> = eng
+            .all_memories()
+            .unwrap()
+            .into_iter()
+            .filter(|m| scope.is_ancestor_of(&m.scope))
+            .collect();
+        assert_eq!(cluster.len(), 2);
+        let gone_id = cluster
+            .iter()
+            .find(|m| m.symbol() == gone)
+            .unwrap()
+            .id
+            .clone();
+        eng.erase_id(&gone_id).unwrap().expect("erased");
+        eng.reinforce(&kept, true, 2).unwrap();
+        eng.reinforce(&kept, true, 2).unwrap();
+        assert_eq!(eng.archive_cluster(&scope, &cluster, None, 3).unwrap(), 1);
+        assert!(
+            eng.node(&gone).unwrap().is_none(),
+            "the erased member stays erased"
+        );
+        let now = Memory::from_node(&eng_get(&eng, &kept)).unwrap();
+        assert_eq!(now.tier, Tier::Archival, "the live member is archived");
+        assert_eq!(now.reinforce_total, 2, "its reinforcements are kept");
+        let summaries: Vec<String> = eng
+            .all_memories()
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.kind == MemKind::Archive)
+            .map(|m| m.content)
+            .collect();
+        assert_eq!(summaries.len(), 1);
+        assert!(
+            !summaries[0].contains("queue drains"),
+            "the summary leaves the erased member out: {summaries:?}"
+        );
     }
 }

@@ -99,6 +99,14 @@ pub struct MemoryEngine {
     /// Default 0.0 (nothing forgotten); set higher to actively forget low-salience memory.
     recall_floor: f64,
     pub(crate) xedge: Option<std::sync::Arc<dyn XedgeWrite>>,
+    /// The knowledge store this host's approvals write to, when it is shared by every host of a
+    /// shared memory store (C9): `false` until declared ([`Self::with_knowledge_store`]).
+    pub(crate) shared_knowledge: bool,
+    /// How the knowledge store is named in a C9 refusal.
+    pub(crate) knowledge_store_shown: Option<String>,
+    /// Set while a serialized write runs (#737): a serialized write it calls (reflect's captures,
+    /// say) runs inside it instead of taking the writer lock again.
+    in_serialized_write: bool,
 }
 
 /// Sidecar index changes a serialized write queues, in order, for after its commit
@@ -264,11 +272,20 @@ impl MemoryEngine {
     }
 
     /// Open on any [`DomainStore`] backend (the backend-agnostic constructor; a `PostgresStore` impl
-    /// plugs in here for durable-enterprise memory). `ext` is memory's local sidecar index.
+    /// plugs in here for durable-enterprise memory). `ext_path` names memory's local sidecar index
+    /// (`<ext_path>.memext`, or `:memory:`), reconciled at open.
+    ///
+    /// A store many hosts write (`capabilities().shared_writers`: Postgres team mode) gets NO
+    /// sidecar and `ext_path` is not used (scope item B1, option A): a per-host index sees only
+    /// this host's writes, so consolidation on one host would miss what another captured. Its
+    /// candidates come from a kind-indexed scan of the store, and the open reads nothing.
     pub fn with_backend(
         store: Box<dyn DomainStore>,
         ext_path: &str,
     ) -> wicked_estate_core::Result<Self> {
+        if store.capabilities().shared_writers {
+            return Ok(Self::build(store, MemExt::none()));
+        }
         let eng = Self::build(store, MemExt::open(ext_path)?);
         let all = eng.all_memories()?;
         eng.ext.reconcile(&all)?;
@@ -285,7 +302,22 @@ impl MemoryEngine {
             alpha: 0.5,
             recall_floor: 0.0,
             xedge: None,
+            shared_knowledge: false,
+            knowledge_store_shown: None,
+            in_serialized_write: false,
         }
+    }
+
+    /// Declare the knowledge store this host's approvals write to (C9): `shared` when every host
+    /// of this memory store writes the same knowledge store (a team Postgres store), and `shown`,
+    /// how a refusal names it (a display spec, never a credential). On a memory store many hosts
+    /// share, a `knowledge` proposal is approved only into a shared knowledge store: otherwise the
+    /// approved knowledge would exist on the approving host alone while every host sees the
+    /// proposal approved. Undeclared counts as not shared. Builder.
+    pub fn with_knowledge_store(mut self, shared: bool, shown: impl Into<String>) -> Self {
+        self.shared_knowledge = shared;
+        self.knowledge_store_shown = Some(shown.into());
+        self
     }
 
     /// Wire up the shared XedgeStore for cross-engine about-edge writes.
@@ -327,6 +359,11 @@ impl MemoryEngine {
     /// [`DomainStore::begin_serialized_write`]). `f` queues its sidecar changes in the
     /// [`Sidecar`]; they apply only once the store write has committed, so a rolled-back write
     /// leaves the sidecar as it was.
+    ///
+    /// Called inside another serialized write (reflect and pack application wrap their whole
+    /// pass, #737), `f` runs as part of that write, under its lock and in its transaction. Its
+    /// sidecar changes apply at once: a sidecar exists only on a store with no shared writers
+    /// (B1), where the outer write opened no transaction for them to wait on.
     pub(crate) fn serialized<T, E>(
         &mut self,
         f: impl FnOnce(&mut Self, &mut Sidecar) -> Result<T, E>,
@@ -335,22 +372,23 @@ impl MemoryEngine {
         E: From<wicked_estate_core::Error> + std::fmt::Display,
     {
         let mut side = Sidecar::default();
+        if self.in_serialized_write {
+            let v = f(self, &mut side)?;
+            self.apply_sidecar(side).map_err(E::from)?;
+            return Ok(v);
+        }
+        self.in_serialized_write = true;
         let result = self
             .store
             .begin_serialized_write(MEMORY_WRITER)
             .map_err(E::from)
             .and_then(|()| f(self, &mut side));
+        self.in_serialized_write = false;
         // A failed commit leaves a SQLite transaction open: it is rolled back like any error.
         let result = result.and_then(|v| self.store.commit_batch().map(|()| v).map_err(E::from));
         match result {
             Ok(v) => {
-                for change in side.0 {
-                    match change {
-                        SidecarChange::Upsert(m) => self.ext.upsert(&m),
-                        SidecarChange::Remove(ids) => self.ext.remove(&ids),
-                    }
-                    .map_err(E::from)?;
-                }
+                self.apply_sidecar(side).map_err(E::from)?;
                 Ok(v)
             }
             Err(e) => match self.store.rollback_batch() {
@@ -360,6 +398,17 @@ impl MemoryEngine {
                 )))),
             },
         }
+    }
+
+    /// Apply a serialized write's queued sidecar changes, in order.
+    fn apply_sidecar(&self, side: Sidecar) -> wicked_estate_core::Result<()> {
+        for change in side.0 {
+            match change {
+                SidecarChange::Upsert(m) => self.ext.upsert(&m),
+                SidecarChange::Remove(ids) => self.ext.remove(&ids),
+            }?;
+        }
+        Ok(())
     }
 
     /// Hydrate memories from node-ids (used by consolidation candidate queries). Missing/undecodable
