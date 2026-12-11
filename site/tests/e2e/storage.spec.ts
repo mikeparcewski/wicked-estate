@@ -22,8 +22,9 @@ test('storage toggle switches SQLite and PostgreSQL views, at one size', async (
   const table = section.locator('.store-t');
   await expect(table).toContainText('the whole team, concurrently', { useInnerText: true });
   await expect(table).toContainText('serves the team graph; a local --db or WICKED_ESTATE_DB outranks it, with a warning', { useInnerText: true });
-  // Team mode shares the code graph only: memory and knowledge stay on local SQLite.
-  await expect(table).toContainText('still local SQLite; not shared yet', { useInnerText: true });
+  // Team mode shares memory and knowledge too (estate#738, #740): the MCP server opens them on the team Postgres.
+  await expect(table).toContainText('on the team Postgres too, served by the MCP server', { useInnerText: true });
+  await expect(section.locator('.sd-shared-db')).toHaveCount(3);
   await expect(section.locator('.sd')).toHaveAttribute('data-mode', 'team');
   await expect(section.locator('.sd-team')).toBeVisible();
   expect(await section.evaluate((el) => Math.round(el.getBoundingClientRect().height))).toBe(h0);
