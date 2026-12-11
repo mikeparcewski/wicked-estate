@@ -224,6 +224,27 @@ impl XedgeStore {
         Ok(n as u64)
     }
 
+    /// [`delete_by_src_id`](Self::delete_by_src_id) for many ids, in ONE transaction. Returns the
+    /// number of rows removed.
+    pub fn delete_by_src_ids(&self, src_engine: &str, src_ids: &[String]) -> Result<u64> {
+        if src_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().expect("xedge mutex poisoned");
+        let tx = conn.transaction().map_err(map_err)?;
+        let mut n = 0u64;
+        for id in src_ids {
+            n += tx
+                .execute(
+                    "DELETE FROM xedges WHERE src_engine = ?1 AND src_id = ?2",
+                    rusqlite::params![src_engine, id],
+                )
+                .map_err(map_err)? as u64;
+        }
+        tx.commit().map_err(map_err)?;
+        Ok(n)
+    }
+
     /// Mint a cheap, owned, `Send` reader sharing this store's database (D-X2 — the read seam the
     /// `OverlayReader` captures inside the home `with_read` closure).
     pub fn reader(&self) -> XedgeReader {

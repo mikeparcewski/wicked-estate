@@ -26,6 +26,13 @@ pub trait XedgeWrite: Send + Sync {
     }
     /// Delete every plain row whose source is `(src_engine, src_id)`; returns rows removed.
     fn delete_by_src_id(&self, src_engine: &str, src_id: &str) -> Result<u64>;
+    /// [`delete_by_src_id`](Self::delete_by_src_id) for many ids of one engine; returns rows
+    /// removed. The default deletes them one by one; the stores here do it in one transaction.
+    fn delete_by_src_ids(&self, src_engine: &str, src_ids: &[String]) -> Result<u64> {
+        src_ids
+            .iter()
+            .try_fold(0, |n, id| Ok(n + self.delete_by_src_id(src_engine, id)?))
+    }
     /// Insert or update one typed edge; refuses an unknown rel, an empty owner and a self-loop.
     fn put_typed(&self, e: &TypedXEdge) -> Result<()>;
     /// [`put_typed`](Self::put_typed) for many edges: all are checked first, then all land or none.
@@ -88,6 +95,9 @@ impl XedgeWrite for XedgeStore {
     }
     fn delete_by_src_id(&self, src_engine: &str, src_id: &str) -> Result<u64> {
         XedgeStore::delete_by_src_id(self, src_engine, src_id)
+    }
+    fn delete_by_src_ids(&self, src_engine: &str, src_ids: &[String]) -> Result<u64> {
+        XedgeStore::delete_by_src_ids(self, src_engine, src_ids)
     }
     fn put_typed(&self, e: &TypedXEdge) -> Result<()> {
         XedgeStore::put_typed(self, e)

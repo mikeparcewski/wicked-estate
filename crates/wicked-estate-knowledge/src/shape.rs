@@ -614,6 +614,20 @@ impl KnowledgeEngine {
                      replaced by a newer one; nothing written"
                 );
             }
+            // An earlier removal of this node whose link cleanup is still queued (#744): its
+            // links would stay on the new node, so nothing is written until the cleanup has run.
+            if eng
+                .store
+                .get_node(&crate::engine::unlink_symbol(&plan.node.symbol))?
+                .is_some()
+            {
+                anyhow::bail!(
+                    "approval of proposal {proposal_id}: the cross-store link cleanup of an \
+                     earlier removal of {} is still queued; nothing written (a later write \
+                     runs it, then the approval can be retried)",
+                    plan.node.symbol
+                );
+            }
             if !plan.edges.is_empty() {
                 let xedge = eng
                     .xedge
@@ -683,8 +697,10 @@ impl KnowledgeEngine {
         Ok((plan.node.symbol.0.clone(), plan))
     }
 
-    /// Step 5: the approval is complete; drop its journal.
+    /// Step 5: the approval is complete; drop its journal. A knowledge write, so it runs the
+    /// queued link cleanups first (#744).
     pub fn finish_proposal(&mut self, proposal_id: &str) -> anyhow::Result<()> {
+        self.unlink_queued_before_write();
         self.store.remove_nodes(&[journal_symbol(proposal_id)])?;
         Ok(())
     }
@@ -1576,6 +1592,35 @@ mod tests {
         );
     }
 
+    /// #744: a recovery whose node has an earlier removal's link cleanup still queued writes
+    /// nothing (the removed node's links would stay on the new one); once a write has run the
+    /// cleanup, it completes with the plan's own links.
+    #[test]
+    fn a_recovery_waits_for_its_nodes_queued_link_cleanup() {
+        let mut e = engine_with_catalog();
+        e.fail_apply_before_node = true;
+        assert!(
+            e.apply_proposal(&proposal(shape_payload(None)), &HashMap::new(), 2)
+                .is_err()
+        );
+        e.fail_apply_before_node = false;
+        let edges = e.xedge.as_ref().unwrap().typed_len().unwrap();
+        assert!(edges > 0, "the crash left the plan's edges");
+        let entry = crate::engine::unlink_entry(&SymbolId(shape_id()));
+        e.store.upsert_nodes(std::slice::from_ref(&entry)).unwrap();
+
+        e.skip_pre_write_cleanup = true;
+        let err = e.complete_proposal("p1").unwrap_err().to_string();
+        assert!(err.contains("is still queued; nothing written"), "{err}");
+        assert!(e.store.get_node(&SymbolId(shape_id())).unwrap().is_none());
+
+        e.skip_pre_write_cleanup = false;
+        e.complete_proposal("p1").unwrap();
+        assert!(e.live_knowledge(&shape_id()).unwrap().is_some());
+        assert!(e.applying_proposals().unwrap().is_empty());
+        assert_eq!(e.xedge.as_ref().unwrap().typed_len().unwrap(), edges);
+    }
+
     /// NEGATIVE CONTROL: a crash between the node and its edges leaves nothing visible, and after
     /// the sweep's rollback nothing is left at all.
     #[test]
@@ -1678,7 +1723,9 @@ mod tests {
     /// the recovery writes its links only under that lock, so they land after the deletes.
     /// NEGATIVE CONTROL: with `put_plan` opening its SQLite batch only at the flip, the
     /// recovery's links land in between and the cleanup deletes them (Postgres's advisory lock
-    /// already covered the whole of `put_plan`).
+    /// already covered the whole of `put_plan`). The recovering engine skips its own pre-write
+    /// pass over the queue (as a write does whose pass failed, or that looked before the removal
+    /// committed): that pass would wait for the cleanup's lock and hide the `put_plan` order.
     #[test]
     fn an_approval_recovered_during_a_removals_link_cleanup_keeps_its_links() {
         let dir = tempfile::tempdir().unwrap();
@@ -1707,6 +1754,7 @@ mod tests {
         let open_b = open.clone();
         let b = std::thread::spawn(move || {
             let mut b = open_b();
+            b.skip_pre_write_cleanup = true;
             opened.send(()).unwrap();
             wait.recv().unwrap();
             b.complete_proposal("p1")

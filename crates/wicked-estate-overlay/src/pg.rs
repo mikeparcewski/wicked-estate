@@ -358,6 +358,30 @@ impl XedgeWrite for PgXedgeStore {
         )
     }
 
+    fn delete_by_src_ids(&self, src_engine: &str, src_ids: &[String]) -> Result<u64> {
+        if src_ids.is_empty() {
+            return Ok(0);
+        }
+        let (engine, ids) = (src_engine.to_string(), src_ids.to_vec());
+        self.write(
+            |n| *n > 0,
+            move |c, inner| {
+                Box::pin(async move {
+                    let sql = format!(
+                        "DELETE FROM {} WHERE src_engine = $1 AND src_id = ANY($2)",
+                        inner.t("xedges")
+                    );
+                    let r = sqlx::query(&sql)
+                        .bind(&engine)
+                        .bind(&ids)
+                        .execute(c)
+                        .await?;
+                    Ok(r.rows_affected())
+                })
+            },
+        )
+    }
+
     fn put_typed(&self, e: &TypedXEdge) -> Result<()> {
         check_typed(e)?;
         check_confidence(e.confidence)?;
