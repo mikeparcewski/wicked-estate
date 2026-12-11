@@ -73,6 +73,12 @@ pub trait XedgeRead: Send + Sync {
     fn typed_owners_with_prefix(&self, prefix: &str, limit: usize) -> Result<Vec<String>>;
     /// Every typed edge `owner` asserted, in the [`typed_out`](Self::typed_out) order.
     fn typed_by_owner(&self, owner: &str) -> Result<Vec<TypedXEdge>>;
+    /// Every plain row, in key order (byte order on text): a whole-store copy (`wicked-estate
+    /// migrate`) reads the store with it.
+    fn all_edges(&self) -> Result<Vec<XEdge>>;
+    /// Every typed row, in the [`typed_out`](Self::typed_out) key order, byte order on text (a
+    /// missing `typed_xedges` table counts as empty).
+    fn all_typed(&self) -> Result<Vec<TypedXEdge>>;
 }
 
 /// SQLite (`xedge.db`): every method forwards to the inherent one.
@@ -145,5 +151,11 @@ impl XedgeRead for XedgeReader {
     }
     fn typed_by_owner(&self, owner: &str) -> Result<Vec<TypedXEdge>> {
         XedgeReader::typed_by_owner(self, owner)
+    }
+    fn all_edges(&self) -> Result<Vec<XEdge>> {
+        XedgeReader::all_edges(self)
+    }
+    fn all_typed(&self) -> Result<Vec<TypedXEdge>> {
+        XedgeReader::all_typed(self)
     }
 }

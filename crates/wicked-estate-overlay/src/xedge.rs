@@ -273,6 +273,40 @@ impl XedgeReader {
         self.query_by_endpoint(EndpointSide::Source, engine, id, rels)
     }
 
+    /// Run `f` on ONE read snapshot of the file: every read it makes through this handle sees the
+    /// store as of its first read, whatever another connection commits meanwhile, so a
+    /// whole-store copy (`wicked-estate migrate`) reads plain and typed rows of one state. Give
+    /// each thread its own handle: another thread's reads on this one would join the snapshot.
+    pub fn read_snapshot<R>(&self, f: impl FnOnce(&Self) -> R) -> Result<R> {
+        let exec = |sql: &str| {
+            self.conn
+                .lock()
+                .expect("xedge mutex poisoned")
+                .execute_batch(sql)
+                .map_err(map_err)
+        };
+        exec("BEGIN DEFERRED")?;
+        let r = f(self);
+        if let Err(e) = exec("COMMIT") {
+            exec("ROLLBACK")?;
+            return Err(e);
+        }
+        Ok(r)
+    }
+
+    /// Every cross-edge, in key order.
+    pub fn all_edges(&self) -> Result<Vec<XEdge>> {
+        let conn = self.conn.lock().expect("xedge mutex poisoned");
+        let mut stmt = conn
+            .prepare(
+                "SELECT src_engine, src_id, src_epoch, tgt_engine, tgt_id, tgt_epoch, rel, confidence, provenance
+                 FROM xedges ORDER BY src_engine, src_id, src_epoch, tgt_engine, tgt_id, tgt_epoch, rel",
+            )
+            .map_err(map_err)?;
+        let rows = stmt.query_map([], plain_row).map_err(map_err)?;
+        rows.map(|r| r.map_err(map_err)).collect()
+    }
+
     fn query_by_endpoint(
         &self,
         side: EndpointSide,
@@ -303,23 +337,7 @@ impl XedgeReader {
         let mut stmt = conn.prepare(&sql).map_err(map_err)?;
         let param_refs: Vec<&dyn rusqlite::ToSql> = bound.iter().map(|b| b.as_ref()).collect();
         let rows = stmt
-            .query_map(param_refs.as_slice(), |row| {
-                Ok(XEdge {
-                    source: Endpoint::new(
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)? as u64,
-                    ),
-                    target: Endpoint::new(
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, i64>(5)? as u64,
-                    ),
-                    rel: row.get::<_, String>(6)?,
-                    confidence: row.get::<_, f64>(7)? as f32,
-                    provenance: row.get::<_, String>(8)?,
-                })
-            })
+            .query_map(param_refs.as_slice(), plain_row)
             .map_err(map_err)?;
         let mut out = Vec::new();
         for r in rows {
@@ -327,6 +345,25 @@ impl XedgeReader {
         }
         Ok(out)
     }
+}
+
+/// One `xedges` row, its columns in [`XedgeStore::put_edge`]'s order.
+fn plain_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<XEdge> {
+    Ok(XEdge {
+        source: Endpoint::new(
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)? as u64,
+        ),
+        target: Endpoint::new(
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, i64>(5)? as u64,
+        ),
+        rel: row.get::<_, String>(6)?,
+        confidence: row.get::<_, f64>(7)? as f32,
+        provenance: row.get::<_, String>(8)?,
+    })
 }
 
 enum EndpointSide {

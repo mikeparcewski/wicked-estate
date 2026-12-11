@@ -28,7 +28,8 @@ use crate::xedge::XEDGE_SCHEMA_VERSION;
 use crate::{Endpoint, TypedXEdge, XEdge};
 use wicked_estate_store::PgSchema;
 use wicked_estate_store::postgres::{
-    SCHEMA_DDL_KEY, SchemaDdl, bring_up, bump_data_version_sql, rt_block, shared_pool,
+    MIGRATE_CHUNK, SCHEMA_DDL_KEY, SchemaDdl, bring_up, bump_data_version_sql, rt_block,
+    shared_pool,
 };
 
 fn pg_err(e: sqlx::Error) -> Error {
@@ -255,6 +256,121 @@ impl PgXedgeStore {
         let sql = format!("SELECT COUNT(*) FROM {}", inner.t(table));
         let n: i64 = rt_block(sqlx::query_scalar(&sql).fetch_one(&inner.pool)).map_err(pg_err)?;
         Ok(n as u64)
+    }
+    /// Insert `plain` and `typed` rows in ONE transaction under the writer lock
+    /// (`wicked-estate migrate`), [`MIGRATE_CHUNK`] rows per statement: all land or none. Every row is checked first, as
+    /// [`XedgeWrite::put_edge`] and [`XedgeWrite::put_typed`] check it. Insert only: a row whose
+    /// key the store already holds fails the whole call and nothing is written, so a copy planned
+    /// against an earlier read never replaces a row another writer added since.
+    pub fn put_all(&self, plain: &[XEdge], typed: &[TypedXEdge]) -> Result<()> {
+        for e in plain {
+            check_confidence(e.confidence)?;
+        }
+        for e in typed {
+            check_typed(e)?;
+            check_confidence(e.confidence)?;
+        }
+        if plain.is_empty() && typed.is_empty() {
+            return Ok(());
+        }
+        let (plain, typed) = (plain.to_vec(), typed.to_vec());
+        self.write(
+            |_| true,
+            move |c, inner| {
+                Box::pin(async move {
+                    let held = |table: &str, rows: usize, inserted: u64| {
+                        sqlx::Error::Protocol(format!(
+                            "{} row(s) to copy are already in {table} (written since the copy \
+                             was planned); nothing was written, re-run to plan again",
+                            rows as u64 - inserted
+                        ))
+                    };
+                    let sql = format!(
+                        "INSERT INTO {} ({PLAIN_COLS}) SELECT * FROM unnest($1::text[], \
+                         $2::text[], $3::bigint[], $4::text[], $5::text[], $6::bigint[], \
+                         $7::text[], $8::float8[], $9::text[]) ON CONFLICT DO NOTHING",
+                        inner.t("xedges")
+                    );
+                    for chunk in plain.chunks(MIGRATE_CHUNK) {
+                        let text =
+                            |f: fn(&XEdge) -> &str| -> Vec<&str> { chunk.iter().map(f).collect() };
+                        let done = sqlx::query(&sql)
+                            .bind(text(|e| &e.source.engine))
+                            .bind(text(|e| &e.source.stable_id))
+                            .bind(
+                                chunk
+                                    .iter()
+                                    .map(|e| e.source.epoch as i64)
+                                    .collect::<Vec<_>>(),
+                            )
+                            .bind(text(|e| &e.target.engine))
+                            .bind(text(|e| &e.target.stable_id))
+                            .bind(
+                                chunk
+                                    .iter()
+                                    .map(|e| e.target.epoch as i64)
+                                    .collect::<Vec<_>>(),
+                            )
+                            .bind(text(|e| &e.rel))
+                            .bind(
+                                chunk
+                                    .iter()
+                                    .map(|e| e.confidence as f64)
+                                    .collect::<Vec<_>>(),
+                            )
+                            .bind(text(|e| &e.provenance))
+                            .execute(&mut *c)
+                            .await?;
+                        if done.rows_affected() != chunk.len() as u64 {
+                            return Err(held("xedges", chunk.len(), done.rows_affected()));
+                        }
+                    }
+                    let sql = format!(
+                        "INSERT INTO {} ({TYPED_COLS}) SELECT * FROM unnest($1::text[], \
+                         $2::text[], $3::bigint[], $4::text[], $5::text[], $6::bigint[], \
+                         $7::text[], $8::text[], $9::float8[], $10::text[]) ON CONFLICT DO NOTHING",
+                        inner.t("typed_xedges")
+                    );
+                    for chunk in typed.chunks(MIGRATE_CHUNK) {
+                        let text = |f: fn(&TypedXEdge) -> &str| -> Vec<&str> {
+                            chunk.iter().map(f).collect()
+                        };
+                        let done = sqlx::query(&sql)
+                            .bind(text(|e| &e.source.engine))
+                            .bind(text(|e| &e.source.stable_id))
+                            .bind(
+                                chunk
+                                    .iter()
+                                    .map(|e| e.source.epoch as i64)
+                                    .collect::<Vec<_>>(),
+                            )
+                            .bind(text(|e| &e.target.engine))
+                            .bind(text(|e| &e.target.stable_id))
+                            .bind(
+                                chunk
+                                    .iter()
+                                    .map(|e| e.target.epoch as i64)
+                                    .collect::<Vec<_>>(),
+                            )
+                            .bind(text(|e| &e.rel))
+                            .bind(text(|e| &e.owner))
+                            .bind(
+                                chunk
+                                    .iter()
+                                    .map(|e| e.confidence as f64)
+                                    .collect::<Vec<_>>(),
+                            )
+                            .bind(text(|e| &e.meta))
+                            .execute(&mut *c)
+                            .await?;
+                        if done.rows_affected() != chunk.len() as u64 {
+                            return Err(held("typed_xedges", chunk.len(), done.rows_affected()));
+                        }
+                    }
+                    Ok(())
+                })
+            },
+        )
     }
 }
 
@@ -612,6 +728,35 @@ impl XedgeRead for PgXedgeReader {
         );
         let rows =
             rt_block(sqlx::query(&sql).bind(owner).fetch_all(&inner.pool)).map_err(pg_err)?;
+        rows.iter()
+            .map(|r| row_to_typed(r).map_err(pg_err))
+            .collect()
+    }
+    // Both full reads sort text by bytes (`COLLATE "C"`), as SQLite does, whatever the
+    // database's collation: the order `XedgeRead` promises.
+    fn all_edges(&self) -> Result<Vec<XEdge>> {
+        let inner = &*self.inner;
+        let sql = format!(
+            "SELECT {PLAIN_COLS} FROM {} \
+             ORDER BY src_engine COLLATE \"C\", src_id COLLATE \"C\", src_epoch, \
+             tgt_engine COLLATE \"C\", tgt_id COLLATE \"C\", tgt_epoch, rel COLLATE \"C\"",
+            inner.t("xedges")
+        );
+        let rows = rt_block(sqlx::query(&sql).fetch_all(&inner.pool)).map_err(pg_err)?;
+        rows.iter()
+            .map(|r| row_to_plain(r).map_err(pg_err))
+            .collect()
+    }
+
+    fn all_typed(&self) -> Result<Vec<TypedXEdge>> {
+        let inner = &*self.inner;
+        let sql = format!(
+            "SELECT {TYPED_COLS} FROM {} ORDER BY rel COLLATE \"C\", src_store COLLATE \"C\", \
+             src_id COLLATE \"C\", tgt_store COLLATE \"C\", tgt_id COLLATE \"C\", \
+             owner COLLATE \"C\"",
+            inner.t("typed_xedges")
+        );
+        let rows = rt_block(sqlx::query(&sql).fetch_all(&inner.pool)).map_err(pg_err)?;
         rows.iter()
             .map(|r| row_to_typed(r).map_err(pg_err))
             .collect()

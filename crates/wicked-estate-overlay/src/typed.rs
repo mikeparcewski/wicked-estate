@@ -319,6 +319,19 @@ impl XedgeReader {
         rows.map(|r| r.map_err(map_err)).collect()
     }
 
+    /// Every typed edge, in [`typed_out`](Self::typed_out) order.
+    pub fn all_typed(&self) -> Result<Vec<TypedXEdge>> {
+        let conn = self.conn.lock().expect("xedge mutex poisoned");
+        if !typed_table_exists(&conn)? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn
+            .prepare(&format!("{SELECT_TYPED} {ORDER_TYPED}"))
+            .map_err(map_err)?;
+        let rows = stmt.query_map([], row_to_typed).map_err(map_err)?;
+        rows.map(|r| r.map_err(map_err)).collect()
+    }
+
     fn typed_query(
         &self,
         store_col: &str,

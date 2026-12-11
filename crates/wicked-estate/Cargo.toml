@@ -55,7 +55,7 @@ model2vec = ["wicked-estate-retrieve/model2vec"]   # static distilled — light,
 # The team store (WICKED_STORE_URL, shared Postgres, decision #3): builds the PostgresStore
 # factory arm into the CLI so a resolved postgres:// spec opens instead of erroring. Off by default —
 # the local-first binary stays dependency-light (sqlx). See docs/team-runtime.md.
-postgres = ["wicked-estate-store/postgres"]
+postgres = ["wicked-estate-store/postgres", "wicked-estate-overlay/postgres"]
 # The release binary is built with the default features (estate#620): it indexes the XML rules
 # formats the README lists. Their deps (roxmltree, quick-xml) are small and pure Rust.
 default = ["xml-rules"]
@@ -84,3 +84,8 @@ zstd = "0.13"
 # unification turns on the store's `pool` (through the MCP's memory and overlay crates) for the
 # test build. It only ADDS the `pool` module; no synchronous CLI path changes under it.
 wicked-estate-mcp = { path = "../wicked-estate-mcp" }
+# tests/migrate_pg_cli.rs writes its local stores through the engines the MCP tools call (path-only,
+# as above; all three are already built for the MCP dev-dependency).
+wicked-estate-knowledge = { path = "../wicked-estate-knowledge" }
+wicked-estate-memory = { path = "../wicked-estate-memory" }
+wicked-estate-memory-core = { path = "../wicked-estate-memory-core" }
