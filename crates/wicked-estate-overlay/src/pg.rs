@@ -304,7 +304,9 @@ impl PgXedgeStore {
                 // Unbounded, as before. The pooled session may carry a read-only graph store's
                 // statement bound (its checkout sets one; READ_STATEMENT_TIMEOUT), and a write
                 // must not inherit it.
-                sqlx::query("SELECT 1").execute(&mut *tx).await?;
+                sqlx::query("SET LOCAL statement_timeout = 0")
+                    .execute(&mut *tx)
+                    .await?;
             }
             sqlx::query(&lock).execute(&mut *tx).await?;
             let out = body(&mut tx, inner).await?;

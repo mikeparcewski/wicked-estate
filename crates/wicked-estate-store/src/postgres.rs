@@ -57,7 +57,7 @@ fn st<E: std::fmt::Display + 'static>(e: E) -> Error {
         .is_some_and(|d| {
             d.code().is_some_and(|c| c == "57014") && d.message().contains("statement timeout")
         });
-    if timed_out && false {
+    if timed_out {
         return Error::Storage(format!(
             "statement timed out after {} on a read-only store (statement_timeout, SQLSTATE \
              57014): the server cancelled the read and nothing was returned",
@@ -231,10 +231,12 @@ async fn session_setup(
 ) -> std::result::Result<(), sqlx::Error> {
     sqlx::query(
         "SELECT set_config('search_path', $1, false), \
-                set_config('default_transaction_read_only', $2, false)",
+                set_config('default_transaction_read_only', $2, false), \
+                set_config('statement_timeout', $3, false)",
     )
     .bind(search_path)
     .bind(if read_only { "on" } else { "off" })
+    .bind(statement_timeout_for(read_only))
     .execute(conn)
     .await?;
     Ok(())
@@ -1592,10 +1594,14 @@ impl PostgresStore {
                 .await?;
             // This begin runs no session_setup, so the statement bound is set here too: the
             // pooled session's own may be another store's.
-            sqlx::query("SELECT set_config('search_path', $1, true)")
-                .bind(&self.search_path)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "SELECT set_config('search_path', $1, true), \
+                        set_config('statement_timeout', $2, true)",
+            )
+            .bind(&self.search_path)
+            .bind(statement_timeout_for(self.read_only))
+            .execute(&mut *tx)
+            .await?;
             Ok::<_, sqlx::Error>(tx)
         })
         .map_err(st)?;
@@ -2896,10 +2902,14 @@ impl GraphWrite for PostgresStore {
             .await?;
             // This store's schema and statement bound for the batch, whatever the session last
             // pointed at: a writer's batch on a session a read-only store set up runs unbounded.
-            sqlx::query("SELECT set_config('search_path', $1, true)")
-                .bind(&self.search_path)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "SELECT set_config('search_path', $1, true), \
+                        set_config('statement_timeout', $2, true)",
+            )
+            .bind(&self.search_path)
+            .bind(statement_timeout_for(self.read_only))
+            .execute(&mut *tx)
+            .await?;
             Ok::<_, sqlx::Error>(tx)
         })
         .map_err(st)?;
