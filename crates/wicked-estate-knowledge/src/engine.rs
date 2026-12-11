@@ -306,6 +306,10 @@ pub struct KnowledgeEngine {
     /// Test failpoint: the cleanup after the flip fails (the generation stays committed).
     #[cfg(test)]
     pub(crate) fail_links_cleanup: bool,
+    /// Test failpoint: `ingest_replacing` fails after its forget step, before it writes the new
+    /// document (#744: the old document and its links must survive).
+    #[cfg(test)]
+    pub(crate) fail_ingest_after_forget: bool,
     /// Test hook: called at named points of a `neighbors` walk (a test commits from another
     /// connection there, to make a read/flip interleaving deterministic).
     #[cfg(test)]
@@ -417,6 +421,8 @@ impl KnowledgeEngine {
             fail_links_after_flip: false,
             #[cfg(test)]
             fail_links_cleanup: false,
+            #[cfg(test)]
+            fail_ingest_after_forget: false,
             #[cfg(test)]
             walk_hook: std::cell::RefCell::new(None),
         }
@@ -543,24 +549,28 @@ impl KnowledgeEngine {
         Ok((doc_sym, chunk_syms))
     }
 
-    /// Erase knowledge and its owned links in one knowledge-store batch. Live-source structure
-    /// belongs to `knowledge.replace_source`; other node kinds are never deletion candidates.
+    /// Erase knowledge in one knowledge-store batch, then its owned links once that commits.
+    /// Live-source structure belongs to `knowledge.replace_source`; other node kinds are never
+    /// deletion candidates.
     pub fn forget(&mut self, target: &ForgetTarget) -> Result<ForgetReport> {
-        self.serialized(|eng| {
+        let (report, gone) = self.serialized(|eng| {
             eng.store.begin_batch()?;
             eng.forget_in_batch(target, None)
-        })
+        })?;
+        self.unlink_forgotten(&gone)?;
+        Ok(report)
     }
 
     /// Shared deletion path. The caller owns the batch, including its commit and rollback, so
     /// replacement ingest cannot accidentally commit the deletion before writing the new doc.
     /// `within` bounds the match to one whole-segment scope subtree (replacement ingest, #558);
-    /// `None` matches in every scope.
+    /// `None` matches in every scope. Returns the ids removed, whose cross-store links the
+    /// caller deletes with [`Self::unlink_forgotten`] after the batch commits.
     fn forget_in_batch(
         &mut self,
         target: &ForgetTarget,
         within: Option<&str>,
-    ) -> Result<ForgetReport> {
+    ) -> Result<(ForgetReport, Vec<SymbolId>)> {
         use std::collections::BTreeSet;
 
         if let ForgetTarget::Id(v) | ForgetTarget::Source(v) = target {
@@ -641,8 +651,25 @@ impl KnowledgeEngine {
         }
         let ids: Vec<SymbolId> = ids.into_iter().collect();
         let forgotten = self.store.remove_nodes(&ids)?;
-        if let Some(xedge) = &self.xedge {
-            for id in &ids {
+        Ok((
+            ForgetReport {
+                forgotten,
+                skipped_live_source: skipped.len(),
+            },
+            ids,
+        ))
+    }
+
+    /// Delete the cross-store links of `ids`, which a knowledge write removed and COMMITTED
+    /// (#744). The overlay is another store whose deletes commit on their own, so they wait for
+    /// the knowledge commit: a write that fails keeps its nodes and their links. Ids are uuid-v7
+    /// (live-source ids are never forgotten), so none of these is a node written since.
+    fn unlink_forgotten(&self, ids: &[SymbolId]) -> Result<()> {
+        let Some(xedge) = &self.xedge else {
+            return Ok(());
+        };
+        let unlink = || -> Result<()> {
+            for id in ids {
                 // XEdge::about (the existing knowledge writer) uses the memory engine label.
                 for engine in ["knowledge", "memory"] {
                     xedge.delete_by_src_id(engine, &id.0)?;
@@ -650,10 +677,14 @@ impl KnowledgeEngine {
             }
             let owners: Vec<String> = ids.iter().map(|id| id.0.clone()).collect();
             xedge.delete_typed_by_owners(&owners)?;
-        }
-        Ok(ForgetReport {
-            forgotten,
-            skipped_live_source: skipped.len(),
+            Ok(())
+        };
+        unlink().map_err(|e| {
+            wicked_estate_core::Error::Storage(format!(
+                "the knowledge write committed, but deleting the cross-store links of its {} \
+                 removed node(s) failed: {e}",
+                ids.len()
+            ))
         })
     }
 
@@ -678,13 +709,21 @@ impl KnowledgeEngine {
         // Embedded before the writer lock, as in `replace_source`: other knowledge writers of the
         // store never wait on the embedder.
         let (doc, chunks) = self.embed_ingest(title, chunks, scope, source, now);
-        self.serialized(|eng| {
+        let (doc, report, gone) = self.serialized(|eng| {
             eng.store.begin_batch()?;
-            let report =
+            let (report, gone) =
                 eng.forget_in_batch(&ForgetTarget::Source(source.to_string()), Some(scope))?;
+            #[cfg(test)]
+            if eng.fail_ingest_after_forget {
+                return Err(wicked_estate_core::Error::Storage(
+                    "injected failure writing the new document".into(),
+                ));
+            }
             let (doc, _) = eng.write_ingest(&doc, &chunks)?;
-            Ok((doc.0, report))
-        })
+            Ok::<_, wicked_estate_core::Error>((doc.0, report, gone))
+        })?;
+        self.unlink_forgotten(&gone)?;
+        Ok((doc, report))
     }
 
     /// Fetch a node by id.
@@ -1278,6 +1317,98 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    /// #744: a replacement whose new write fails rolls the knowledge batch back; the old
+    /// document, its chunk and every cross-store link of both are still there. The overlay is on
+    /// the suite's backend (a Postgres schema of its own under WICKED_TEST_KNOWLEDGE_BACKEND).
+    #[test]
+    fn a_failed_replacement_keeps_the_old_document_and_its_links() {
+        use wicked_estate_overlay::{Endpoint, TypedXEdge, XEdge, XedgeWrite};
+
+        let xedge = crate::testing::xedge();
+        let mut eng = crate::testing::engine()
+            .unwrap()
+            .with_xedge_store(xedge.clone());
+        let source = "cite:refund-policy";
+        let (doc, chunks) = eng
+            .ingest("refunds", &["refunds within 30 days".into()], "", source, 1)
+            .unwrap();
+        let ids = [doc.0.clone(), chunks[0].0.clone()];
+        for id in &ids {
+            xedge
+                .put_edge(&XEdge::about(id.as_str(), "code", 0))
+                .unwrap();
+            xedge
+                .put_edge(&XEdge {
+                    source: Endpoint::new("knowledge", id.as_str(), 0),
+                    target: Endpoint::new("estate", "code", 0),
+                    rel: "about".into(),
+                    confidence: 1.0,
+                    provenance: "test".into(),
+                })
+                .unwrap();
+            xedge
+                .put_typed(&TypedXEdge {
+                    source: Endpoint::new("knowledge", id.as_str(), 0),
+                    target: Endpoint::new("estate", "code", 0),
+                    rel: "describes".into(),
+                    owner: id.clone(),
+                    confidence: 1.0,
+                    meta: "{}".into(),
+                })
+                .unwrap();
+        }
+        let links = |x: &std::sync::Arc<dyn XedgeWrite>, id: &str| {
+            let r = x.reader();
+            let plain: usize = ["memory", "knowledge"]
+                .iter()
+                .map(|e| r.out_edges(e, id, &[]).unwrap().len())
+                .sum();
+            plain + r.typed_by_owner(id).unwrap().len()
+        };
+        for id in &ids {
+            assert_eq!(links(&xedge, id), 3, "{id} starts with its links");
+        }
+
+        eng.fail_ingest_after_forget = true;
+        let failed = eng.ingest_replacing(
+            "refunds v2",
+            &["refunds within 14 days".into()],
+            "",
+            source,
+            2,
+        );
+        assert!(
+            failed.is_err(),
+            "the injected failure fails the replacement"
+        );
+        eng.fail_ingest_after_forget = false;
+        assert!(
+            eng.node(&doc).unwrap().is_some(),
+            "the old document is back"
+        );
+        assert!(eng.node(&chunks[0]).unwrap().is_some(), "and its chunk");
+        for id in &ids {
+            assert_eq!(links(&xedge, id), 3, "{id} keeps every link");
+        }
+
+        // The same replacement, now succeeding, removes the old nodes and then their links.
+        let (new_doc, report) = eng
+            .ingest_replacing(
+                "refunds v2",
+                &["refunds within 14 days".into()],
+                "",
+                source,
+                3,
+            )
+            .unwrap();
+        assert_eq!(report.forgotten, 2);
+        assert!(eng.node(&doc).unwrap().is_none());
+        assert!(eng.node(&SymbolId(new_doc)).unwrap().is_some());
+        for id in &ids {
+            assert_eq!(links(&xedge, id), 0, "{id}'s links go with it");
+        }
     }
 
     #[test]

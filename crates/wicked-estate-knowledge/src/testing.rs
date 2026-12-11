@@ -123,6 +123,31 @@ pub fn engine() -> wicked_estate_core::Result<KnowledgeEngine> {
     }
 }
 
+/// A cross-edge (xedge) store on the selected backend: SQLite in memory, or a fresh Postgres
+/// schema of its own (left behind, like [`engine`]'s).
+pub fn xedge() -> std::sync::Arc<dyn wicked_estate_overlay::XedgeWrite> {
+    match backend() {
+        Backend::Sqlite => std::sync::Arc::new(
+            wicked_estate_overlay::XedgeStore::in_memory().expect("in-memory xedge store"),
+        ),
+        Backend::Postgres(url) => open_postgres_xedge(&url),
+    }
+}
+
+#[cfg(feature = "postgres")]
+fn open_postgres_xedge(url: &str) -> std::sync::Arc<dyn wicked_estate_overlay::XedgeWrite> {
+    let schema = wicked_estate_store::PgSchema::parse(&fresh_schema()).expect("a test schema");
+    std::sync::Arc::new(
+        wicked_estate_overlay::PgXedgeStore::open(url, &schema)
+            .unwrap_or_else(|e| panic!("open the Postgres test xedge store {schema}: {e}")),
+    )
+}
+
+#[cfg(not(feature = "postgres"))]
+fn open_postgres_xedge(_url: &str) -> std::sync::Arc<dyn wicked_estate_overlay::XedgeWrite> {
+    unreachable!("backend() refuses postgres without the `postgres` feature")
+}
+
 /// The backend's choice, never the spec's shape, decides the store: a Postgres `Durable` opens
 /// only through here.
 #[cfg(feature = "postgres")]
