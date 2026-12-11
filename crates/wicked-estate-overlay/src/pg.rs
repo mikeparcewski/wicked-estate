@@ -301,10 +301,10 @@ impl PgXedgeStore {
                         .await?;
                 }
             } else {
-                // Unbounded, as before. The pooled session may carry a read-only graph store's
-                // statement bound (its checkout sets one; READ_STATEMENT_TIMEOUT), and a write
-                // must not inherit it.
-                sqlx::query("SET LOCAL statement_timeout = 0")
+                // Unbounded by estate, as before. The pooled session may carry a read-only graph
+                // store's statement bound (its checkout sets one; READ_STATEMENT_TIMEOUT), and a
+                // write must not inherit it: it goes back to the connection's own default.
+                sqlx::query("SET LOCAL statement_timeout TO DEFAULT")
                     .execute(&mut *tx)
                     .await?;
             }

@@ -47,9 +47,10 @@ use wicked_estate_core::{
 
 // ── Error helper ─────────────────────────────────────────────────────────────
 
-/// A storage error. A statement the server cancelled at its `statement_timeout` (SQLSTATE 57014,
-/// which only a read-only store's sessions set: [`statement_timeout_for`]) gets a named error, so
-/// a read that ran out of time is never mistaken for an empty answer or a lost connection.
+/// A storage error. A statement the server cancelled at its `statement_timeout` (SQLSTATE 57014:
+/// a read-only store's bound, [`statement_timeout_for`], or the connection's own default) gets a
+/// named error, so a read that ran out of time is never mistaken for an empty answer or a lost
+/// connection.
 fn st<E: std::fmt::Display + 'static>(e: E) -> Error {
     let timed_out = (&e as &dyn std::any::Any)
         .downcast_ref::<sqlx::Error>()
@@ -59,8 +60,9 @@ fn st<E: std::fmt::Display + 'static>(e: E) -> Error {
         });
     if timed_out {
         return Error::Storage(format!(
-            "statement timed out after {} on a read-only store (statement_timeout, SQLSTATE \
-             57014): the server cancelled the read and nothing was returned",
+            "statement timed out (statement_timeout, SQLSTATE 57014): the server cancelled it \
+             and nothing was returned; a read-only store's statements run at most {}, or less \
+             when the connection sets a lower statement_timeout",
             shown_duration(read_statement_timeout())
         ));
     }
@@ -134,11 +136,12 @@ const POOL_MAX_CONNECTIONS: u32 = 8;
 const POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 /// A store that cannot get a connection in this time fails loud rather than waiting forever.
 const POOL_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-/// The longest one statement of a read-only store runs: its sessions set `statement_timeout` to
-/// this on every checkout, so a read on a store that stalls (a lock it queues behind, a slow plan)
-/// ends with a named error ([`st`]) instead of holding its thread forever. A caller that gives up
-/// sooner (crew's 10 s probe race) still frees the thread within this bound. Writers set no
-/// timeout (`0`): every checkout sets its own value, so a writer never inherits a reader's.
+/// The longest one statement of a read-only store runs: each checkout sets `statement_timeout` to
+/// this, or to the connection's own lower default (a pool URL's `options[statement_timeout]`), so
+/// a read on a store that stalls (a lock it queues behind, a slow plan) ends with a named error
+/// ([`st`]) instead of holding its thread forever. The bound is per statement, not per call.
+/// Writers go back to the connection's default (`0`, none, unless the connection set one): every
+/// checkout sets its own value, so a writer never inherits a reader's.
 pub const READ_STATEMENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// A test-sized [`READ_STATEMENT_TIMEOUT`] in milliseconds (0: the constant). Unit tests only; no
@@ -159,14 +162,34 @@ fn read_statement_timeout() -> std::time::Duration {
     READ_STATEMENT_TIMEOUT
 }
 
-/// The `statement_timeout` value (milliseconds, as `set_config` takes it) for a session or
-/// transaction of a store: the read bound for a read-only store, `0` (off) for a writable one.
-fn statement_timeout_for(read_only: bool) -> String {
+/// The statement bound (milliseconds) a store's checkouts apply over the connection's own default
+/// (`statement_timeout_value!`): the read bound for a read-only store, `0` (none) for a writable one.
+fn statement_timeout_for(read_only: bool) -> i64 {
     if read_only {
-        read_statement_timeout().as_millis().to_string()
+        i64::try_from(read_statement_timeout().as_millis()).unwrap_or(i64::MAX)
     } else {
-        "0".to_string()
+        0
     }
+}
+
+/// The `statement_timeout` a checkout sets, with `{b}` the bound parameter
+/// ([`statement_timeout_for`]) and `s` the `pg_settings` row of `statement_timeout`, whose
+/// `reset_val` is the connection's own default (what `RESET` restores: the server's, the role's or
+/// the database's setting, or the pool URL's `options[statement_timeout]`, as wicked-core's bounded
+/// lease read opens its pool). A bound of 0 (a writer) gives that default back. Otherwise the lower
+/// of the default and the bound, a default of 0 (none) counting as no default.
+macro_rules! statement_timeout_value {
+    ($b:literal) => {
+        concat!(
+            "CASE WHEN ",
+            $b,
+            "::int8 = 0 OR (s.reset_val::int8 > 0 AND s.reset_val::int8 < ",
+            $b,
+            "::int8) THEN s.reset_val ELSE ",
+            $b,
+            "::int8::text END"
+        )
+    };
 }
 
 /// The process's pool for `url`: every store opened on one URL shares it, whatever its schema.
@@ -220,20 +243,23 @@ fn store_search_path(schema: &crate::PgSchema) -> String {
 }
 
 /// Point a pooled connection at this store: its [`store_search_path`], its session mode and its
-/// statement bound ([`statement_timeout_for`]). One round trip.
+/// statement bound ([`statement_timeout_for`] over the connection's own default). One round trip.
 /// Postgres re-plans a cached statement when `search_path` changes, so the shared statement cache
 /// never runs a plan made for another schema. The pool is shared by readers and writers, so all
-/// three are set on every checkout: a writer never keeps a reader's timeout.
+/// three are set on every checkout: a writer never keeps a reader's timeout, and goes back to the
+/// connection's own default.
 async fn session_setup(
     conn: &mut sqlx::PgConnection,
     search_path: &str,
     read_only: bool,
 ) -> std::result::Result<(), sqlx::Error> {
-    sqlx::query(
+    sqlx::query(concat!(
         "SELECT set_config('search_path', $1, false), \
                 set_config('default_transaction_read_only', $2, false), \
-                set_config('statement_timeout', $3, false)",
-    )
+                set_config('statement_timeout', ",
+        statement_timeout_value!("$3"),
+        ", false) FROM pg_catalog.pg_settings s WHERE s.name = 'statement_timeout'"
+    ))
     .bind(search_path)
     .bind(if read_only { "on" } else { "off" })
     .bind(statement_timeout_for(read_only))
@@ -1594,10 +1620,11 @@ impl PostgresStore {
                 .await?;
             // This begin runs no session_setup, so the statement bound is set here too: the
             // pooled session's own may be another store's.
-            sqlx::query(
-                "SELECT set_config('search_path', $1, true), \
-                        set_config('statement_timeout', $2, true)",
-            )
+            sqlx::query(concat!(
+                "SELECT set_config('search_path', $1, true), set_config('statement_timeout', ",
+                statement_timeout_value!("$2"),
+                ", true) FROM pg_catalog.pg_settings s WHERE s.name = 'statement_timeout'"
+            ))
             .bind(&self.search_path)
             .bind(statement_timeout_for(self.read_only))
             .execute(&mut *tx)
@@ -2902,10 +2929,11 @@ impl GraphWrite for PostgresStore {
             .await?;
             // This store's schema and statement bound for the batch, whatever the session last
             // pointed at: a writer's batch on a session a read-only store set up runs unbounded.
-            sqlx::query(
-                "SELECT set_config('search_path', $1, true), \
-                        set_config('statement_timeout', $2, true)",
-            )
+            sqlx::query(concat!(
+                "SELECT set_config('search_path', $1, true), set_config('statement_timeout', ",
+                statement_timeout_value!("$2"),
+                ", true) FROM pg_catalog.pg_settings s WHERE s.name = 'statement_timeout'"
+            ))
             .bind(&self.search_path)
             .bind(statement_timeout_for(self.read_only))
             .execute(&mut *tx)
