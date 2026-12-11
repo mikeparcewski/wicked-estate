@@ -823,6 +823,12 @@ pub struct ServerStatus {
     /// never a silent gap in `tools/list`: this reason rides the `initialize` `instructions`,
     /// the `tools/list` `_meta`, and every refused domain call.
     pub domains_unavailable: Option<String>,
+    /// Why the memory and proposal tools are refused, when the memory store alone failed to open
+    /// (a team Postgres memory store that is down, refused or stale, B3). The knowledge tools stay
+    /// served. The tools stay advertised; every `memory.*` / `proposal.*` call is refused with this
+    /// reason (never answered from a stand-in), and the `initialize` `instructions` and the
+    /// `tools/list` `_meta["wicked-estate/memory"]` carry it. `None` = memory is served.
+    pub memory_unavailable: Option<String>,
     /// The confirmed-missing memory path served by an in-memory stand-in under `--readonly`.
     /// A proposal submitted there would be lost, so the unified dispatcher refuses it.
     pub memory_store_absent: Option<String>,
@@ -837,11 +843,11 @@ pub struct ServerStatus {
     /// this reason and the `tools/list` `_meta` carries it. `None` = nothing to report (the
     /// dim-guard alone decides).
     pub semantic_unavailable: Option<String>,
-    /// Set when an explicit `--db` outranks `WICKED_RUNTIME=team`, or an unrecognized
-    /// `WICKED_RUNTIME` value (wicked-estate#725): the server serves that store, not a shared team
-    /// store. Never silent: it rides the `initialize` `instructions` and the `tools/list` `_meta`.
-    /// Carries no URL or credential.
-    pub store_profile_warning: Option<String>,
+    /// Set when a local store is served while `WICKED_STORE_URL` is set (wicked-estate#725): a
+    /// local `--db` or `WICKED_ESTATE_DB` outranks the team store, or the variable does not name
+    /// Postgres and is ignored. Never silent: it rides the `initialize` `instructions` and the
+    /// `tools/list` `_meta`. Carries no URL or credential.
+    pub store_warning: Option<String>,
     /// The text search the served graph store runs (operator ruling D-5), from
     /// `GraphStoreMutExt::text_search_mode`: `fts5` (SQLite), `tsvector` or `tsvector+pg_trgm`
     /// (Postgres). Detected when the store opened; it rides the `tools/list` `_meta` as
@@ -864,15 +870,21 @@ impl ServerStatus {
         self
     }
 
-    /// This status with the team-profile override `warning` reported (wicked-estate#725).
-    pub fn with_store_profile_warning(mut self, warning: impl Into<String>) -> Self {
-        self.store_profile_warning = Some(warning.into());
+    /// This status with the store-selection `warning` reported (wicked-estate#725).
+    pub fn with_store_warning(mut self, warning: impl Into<String>) -> Self {
+        self.store_warning = Some(warning.into());
         self
     }
 
     /// This status with the served graph store's text search `mode` reported (D-5).
     pub fn with_search_mode(mut self, mode: impl Into<String>) -> Self {
         self.search_mode = Some(mode.into());
+        self
+    }
+
+    /// This status with the memory and proposal tools refused for `reason` (B3).
+    pub fn with_memory_unavailable(mut self, reason: impl Into<String>) -> Self {
+        self.memory_unavailable = Some(reason.into());
         self
     }
 
@@ -889,8 +901,8 @@ impl ServerStatus {
     }
 }
 
-/// The store-profile notice an agent reads in `initialize` and `tools/list` (wicked-estate#725).
-fn store_profile_notice(warning: &str) -> String {
+/// The store notice an agent reads in `initialize` and `tools/list` (wicked-estate#725).
+fn store_notice(warning: &str) -> String {
     format!("wicked-estate: WARNING: {warning}")
 }
 
@@ -899,6 +911,15 @@ fn graph_unavailable_notice(reason: &str) -> String {
     format!(
         "wicked-estate: the code-graph tools are REFUSED on this server: {reason}. Every graph \
          call answers with this reason, never an empty result."
+    )
+}
+
+/// The memory-unavailable notice an agent reads in `initialize` and `tools/list` (B3).
+fn memory_unavailable_notice(reason: &str) -> String {
+    format!(
+        "wicked-estate: the memory and proposal tools are REFUSED on this server because the \
+         memory store did not open ({reason}). Every memory.* / proposal.* call answers with this \
+         reason, never an empty result; the knowledge tools are served."
     )
 }
 
@@ -1108,6 +1129,18 @@ pub fn handle_request_unified_status(
 
         "tools/call" => {
             let tool = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            // B3: a memory store that did not open refuses its tools with the reason; the server's
+            // memory handle is then a stand-in nothing may answer from. Before the read-only
+            // gate, so a refused write names the store failure too.
+            if let Some(reason) = &status.memory_unavailable {
+                if tool.starts_with("memory.") || tool.starts_with("proposal.") {
+                    return err_response(
+                        &id,
+                        -32603,
+                        &format!("tool '{tool}' refused: the memory store did not open: {reason}"),
+                    );
+                }
+            }
             // DES-GROUNDING-001 §3.0: in read-only mode refuse every write/destructive tool. They
             // are already omitted from tools/list (primary defense); this backstop guarantees a
             // direct call cannot slip through and mutate the operator's memory/knowledge stores. We
@@ -1493,14 +1526,17 @@ fn handle_initialize_unified(id: &Value, status: &ServerStatus) -> Value {
         }
     });
     let notices: Vec<String> = [
-        status
-            .store_profile_warning
-            .as_deref()
-            .map(store_profile_notice),
+        status.store_warning.as_deref().map(store_notice),
         status
             .graph_unavailable
             .as_deref()
             .map(graph_unavailable_notice),
+        // Only beside served knowledge: with every domain down, the domains notice says it all.
+        status
+            .memory_unavailable
+            .as_deref()
+            .filter(|_| status.domains_unavailable.is_none())
+            .map(memory_unavailable_notice),
         status
             .domains_unavailable
             .as_deref()
@@ -1566,11 +1602,10 @@ fn tools_list_unified(
     if let Some(mode) = &status.search_mode {
         result["_meta"]["wicked-estate/search"] = json!({ "mode": mode });
     }
-    if let Some(warning) = &status.store_profile_warning {
+    if let Some(warning) = &status.store_warning {
         result["_meta"]["wicked-estate/store"] = json!({
-            "profile_overridden": true,
             "warning": warning,
-            "notice": store_profile_notice(warning),
+            "notice": store_notice(warning),
         });
     }
     if let Some(reason) = &status.graph_unavailable {
@@ -1579,6 +1614,16 @@ fn tools_list_unified(
             "reason": reason,
             "notice": graph_unavailable_notice(reason),
         });
+    }
+    if domains_available {
+        if let Some(reason) = &status.memory_unavailable {
+            result["_meta"]["wicked-estate/memory"] = json!({
+                "available": false,
+                "refused": ["memory", "proposal"],
+                "reason": reason,
+                "notice": memory_unavailable_notice(reason),
+            });
+        }
     }
     if let Some(reason) = &status.semantic_unavailable {
         result["_meta"]["wicked-estate/semantic"] = json!({
@@ -3897,6 +3942,85 @@ mod tests {
             true,
         );
         assert!(healthy["result"].get("instructions").is_none(), "{healthy}");
+    }
+
+    /// B3: a memory store that alone failed to open refuses every memory and proposal tool with
+    /// its reason, before the dispatch (the handle is a stand-in no tool may answer from), says so
+    /// in `initialize` and `tools/list`, and leaves the knowledge tools served.
+    #[test]
+    fn a_refused_memory_store_refuses_memory_and_proposals_and_serves_knowledge() {
+        let store = fixture();
+        let reason = "memory store unavailable (postgres://…): connection refused";
+        let status = ServerStatus::default().with_memory_unavailable(reason);
+        for read_only in [false, true] {
+            let mut fake_mem = FakeMemory;
+            let mut fake_know = FakeKnowledge;
+            let mut domains = DomainHandles {
+                memory: &mut fake_mem
+                    as &mut dyn wicked_estate_memory_core::MemoryApi<Error = anyhow::Error>,
+                knowledge: &mut fake_know as &mut dyn wicked_estate_knowledge::KnowledgeApi,
+            };
+            let mut req = |method: &str, params: Value| {
+                handle_request_unified_status(
+                    &store,
+                    &json!({"jsonrpc": "2.0", "id": 7, "method": method, "params": params}),
+                    &McpContext::default(),
+                    Some(&mut domains),
+                    None,
+                    read_only,
+                    &status,
+                )
+            };
+            for tool in [
+                "memory.capture",
+                "memory.recall",
+                "memory.reflect",
+                "memory.erase",
+                "memory.learn",
+                "memory.coverage",
+                "memory.list",
+                "memory.retire",
+                "memory.unretire",
+                "proposal.submit",
+                "proposal.list",
+                "proposal.approve",
+                "proposal.reject",
+            ] {
+                let resp = req(
+                    "tools/call",
+                    json!({"name": tool, "arguments": {"query": "x"}}),
+                );
+                let msg = resp["error"]["message"].as_str().unwrap_or_default();
+                assert!(
+                    msg.contains(reason),
+                    "{tool} (read_only={read_only}) must be refused with the reason: {resp}"
+                );
+            }
+            let know = req(
+                "tools/call",
+                json!({"name": "knowledge.recall", "arguments": {"query": "x"}}),
+            );
+            assert!(know.get("error").is_none(), "knowledge is served: {know}");
+            let init = req("initialize", json!({}));
+            assert!(
+                init["result"]["instructions"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("REFUSED") && t.contains(reason)),
+                "{init}"
+            );
+            let list = req("tools/list", json!({}));
+            assert_eq!(
+                list["result"]["_meta"]["wicked-estate/memory"]["reason"],
+                json!(reason),
+                "{list}"
+            );
+            assert!(
+                list["result"]["_meta"]
+                    .get("wicked-estate/domains")
+                    .is_none(),
+                "{list}"
+            );
+        }
     }
 
     /// DES-GROUNDING-001 §3.0 safety keystone: in `--readonly` mode `tools/list` OMITS every

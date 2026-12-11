@@ -4,7 +4,7 @@
 //! - The target is the team store `WICKED_STORE_URL` names: a `postgres://` URL with `?schema=`,
 //!   opened as any writable team store is (its schema brought up by `bring_up`). It is shown by
 //!   its scheme and schema only, never the URL. The command is dispatched before the store
-//!   resolves, so no `--db` or `WICKED_RUNTIME` applies.
+//!   resolves, so neither `--db` nor `WICKED_ESTATE_DB` applies.
 //! - The source is opened read-only and never written. A store holding code-graph rows is refused
 //!   (code graphs are re-indexed), and so is one holding text written before secret redaction.
 //! - memory and knowledge: every node (all kinds, the `ksource` manifests and the `kapply`

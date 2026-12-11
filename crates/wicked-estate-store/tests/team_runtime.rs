@@ -1,15 +1,14 @@
-//! Functional test for the `WICKED_RUNTIME=team` profile (Phase 8, foundation
-//! team-profile leg): the SAME estate operations that define the local
-//! `GraphStore` contract must pass against the shared Postgres a team profile
-//! resolves to.
+//! Functional test for the team store (Phase 8, foundation team leg): the SAME
+//! estate operations that define the local `GraphStore` contract must pass
+//! against the shared Postgres a team store URL (`WICKED_STORE_URL`) selects.
 //!
 //! Skips gracefully when `TEST_POSTGRES_URL` is not set (same convention as
 //! `postgres_conformance.rs`; CI's postgres-conformance job provides it).
 //!
-//! Profile resolution is exercised through the PURE seam
+//! Store selection is exercised through the PURE seam
 //! (`resolve_store_spec_from`) rather than by mutating process env — env vars
 //! are process-global and the thin `resolve_store_spec` wrapper only reads
-//! three of them (unit-tested separately in the lib).
+//! two of them (unit-tested separately in the lib).
 
 #![cfg(feature = "postgres")]
 
@@ -77,7 +76,7 @@ fn fresh_schema(url: &str, tag: &str) -> wicked_estate_store::PgSchema {
 }
 
 #[test]
-fn team_profile_resolution_drives_postgres_conformance() {
+fn team_store_selection_drives_postgres_conformance() {
     let url = match std::env::var("TEST_POSTGRES_URL") {
         Ok(u) => u,
         Err(_) => {
@@ -87,27 +86,28 @@ fn team_profile_resolution_drives_postgres_conformance() {
     };
     let _lease = PgTestLease::acquire(&url);
 
-    // 1. The seam: a team profile resolves to the shared Postgres URL — overriding an
-    //    ambient WICKED_ESTATE_DB and the local default (the coherent one-switch flip). The team
-    //    URL names the store's schema (one team database, one schema per store and repo).
+    // 1. The seam: a team store URL is the store over the local default (WICKED_ESTATE_DB, a
+    //    narrower pin, would outrank it with a warning). The team URL names the store's schema
+    //    (one team database, one schema per store and repo).
     let schema = fresh_schema(&url, "team_profile");
     let sep = if url.contains('?') { '&' } else { '?' };
     let team_url = format!("{url}{sep}schema={schema}");
     let spec = wicked_estate_store::resolve_store_spec_from(
         None,
-        Some("team"),
         Some(&team_url),
-        Some("/tmp/ambient-engineer-local.db"),
+        None,
         ".wicked-estate/graph.db",
     )
-    .expect("team profile resolves")
+    .expect("the team store URL resolves")
     .spec;
-    assert_eq!(
-        spec, team_url,
-        "team profile must resolve to WICKED_STORE_URL"
-    );
+    assert_eq!(spec, team_url, "the team store must be WICKED_STORE_URL");
 
-    // A team URL that names no schema is refused by the factory: no schema is assumed.
+    // A team URL that names no schema is refused before any connection, by the selection and by
+    // the factory: no schema is assumed.
+    let bare = wicked_estate_store::resolve_store_spec_from(None, Some(&url), None, "g.db")
+        .expect_err("a team URL without a schema was selected")
+        .to_string();
+    assert!(bare.contains("?schema="), "{bare}");
     let bare = match wicked_estate_store::open_store(&url) {
         Ok(_) => panic!("a team URL without a schema opened"),
         Err(e) => e.to_string(),

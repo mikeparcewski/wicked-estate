@@ -48,8 +48,10 @@ fn migrate(dir: &Path, url: &str, args: &[&str]) -> Output {
         .env("WICKED_STORE_URL", url)
         .env("WICKED_ESTATE_EMIT_PROGRAM", "wicked-bus-absent-migrate")
         .env("WICKED_ESTATE_EMIT_DEADLETTER", dir.join("emit.ndjson"))
-        .env_remove("WICKED_RUNTIME")
-        .env_remove("WICKED_ESTATE_DB")
+        // Neither changes the target: estate reads no WICKED_RUNTIME, and migrate writes only
+        // where WICKED_STORE_URL points, never at the WICKED_ESTATE_DB file.
+        .env("WICKED_RUNTIME", "local")
+        .env("WICKED_ESTATE_DB", dir.join("decoy.db"))
         .env_remove("WICKED_OTEL_ENDPOINT")
         .env_remove("WICKED_OTEL_HEADERS")
         .output()
@@ -299,6 +301,7 @@ fn knowledge_migrates_with_zero_loss_and_a_rerun_copies_nothing() {
     assert_eq!(counts(&s, "edges", "copied"), want_edges.len() as u64);
     assert_eq!(counts(&s, "embeddings", "copied"), want_vectors as u64);
     assert_eq!(s["verified"], json!(true), "{s}");
+    assert!(!dir.join("decoy.db").exists(), "WICKED_ESTATE_DB is not a target");
 
     // Zero loss, read back from the team store: every node, edge, vector and symbol epoch.
     let target = pg_store(&url);

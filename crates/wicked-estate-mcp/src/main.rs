@@ -34,11 +34,11 @@ static ALLOC: BudgetAlloc = BudgetAlloc::new();
 
 const DEFAULT_DB: &str = ".wicked-estate/graph.db";
 
-/// The graph spec, plus the warning to report when an explicit `--db` outranks
-/// `WICKED_RUNTIME=team` (wicked-estate#725).
+/// The graph spec, plus the warning to report when a local `--db` or `WICKED_ESTATE_DB` outranks
+/// the team store `WICKED_STORE_URL` (wicked-estate#725).
 fn resolve_db_path() -> Result<(String, Option<String>)> {
-    // Priority: --db <path> > WICKED_RUNTIME=team profile (WICKED_STORE_URL)
-    // > WICKED_ESTATE_DB env > default — the shared resolution seam the CLI uses too
+    // Priority: --db <path> > WICKED_ESTATE_DB > the team store (WICKED_STORE_URL naming
+    // Postgres) > default — the shared selection seam the CLI uses too
     // (wicked_estate_store::resolve_store_spec, see docs/team-runtime.md).
     let mut explicit: Option<String> = None;
     let mut args = std::env::args().skip(1);
@@ -52,11 +52,11 @@ fn resolve_db_path() -> Result<(String, Option<String>)> {
     let wicked_estate_store::ResolvedStore { spec, warning } =
         wicked_estate_store::resolve_store_spec(explicit.as_deref(), DEFAULT_DB)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-    // A Postgres graph spec (`postgres://…?schema=<name>`, from --db, the team profile or
-    // WICKED_ESTATE_DB) is served like a local graph: every graph handle opens through the store
-    // factory (`open_graph`), and a spec that cannot open refuses the graph tools with its reason.
-    // The memory, knowledge and xedge stores stay local SQLite files until their Postgres homes
-    // land (docs/team-runtime.md).
+    // A Postgres graph spec (`postgres://…?schema=<name>`, from --db, WICKED_ESTATE_DB or the
+    // team store WICKED_STORE_URL) is served like a local graph: every graph handle opens through
+    // the store factory (`open_graph`), and a spec that cannot open refuses the graph tools with
+    // its reason. The memory, knowledge and xedge stores stay local SQLite files until their
+    // Postgres homes land (docs/team-runtime.md).
     if let Some(w) = &warning {
         eprintln!("[wicked-estate] WARNING: {w}");
     }
@@ -192,6 +192,17 @@ fn open_graph(
         ));
     }
     Ok(store)
+}
+
+/// Open the memory engine on `spec` (B3). A `postgres://…?schema=` spec opens the Postgres-backed
+/// engine: no local file and no `.memext` sidecar (B1), and for a `--readonly` server a read-only
+/// open that runs no DDL, writes nothing and refuses a schema that is missing or not at this
+/// build's DDL (B5). Any other spec opens the local SQLite engine as before.
+fn open_memory(spec: &str, read_only: bool) -> anyhow::Result<MemoryEngine> {
+    match domain_store(spec, read_only) {
+        Some(store) => Ok(MemoryEngine::with_backend(store?, ":memory:")?),
+        None => Ok(MemoryEngine::open(spec)?),
+    }
 }
 
 /// The Postgres store a domain spec names: `None` when `spec` is not a `postgres://` spec (the
@@ -399,7 +410,7 @@ fn main() -> Result<()> {
 async fn serve() -> Result<()> {
     // DES-GROUNDING-001 §3.0: read-only mode — advertise + dispatch only read/query tools.
     let read_only = resolve_read_only();
-    let (db_path, store_profile_warning) = resolve_db_path()?;
+    let (db_path, store_warning) = resolve_db_path()?;
     let db_path = read_only_store(db_path, read_only, "graph");
     // The collision guard checks the configured graph, refused or not (codex r2 #6).
     let graph_spec = db_path.clone();
@@ -533,8 +544,8 @@ async fn serve() -> Result<()> {
     };
     // What the dispatch reports about this server's own health (estate#375).
     let mut status = ServerStatus::default();
-    if let Some(warning) = store_profile_warning {
-        status = status.with_store_profile_warning(warning);
+    if let Some(warning) = store_warning {
+        status = status.with_store_warning(warning);
     }
     if let Some(reason) = &graph_refused {
         status = status.with_graph_unavailable(reason.clone());
@@ -598,14 +609,11 @@ async fn serve() -> Result<()> {
         }
     }
 
+    let mut memory_refused: Option<String> = None;
     let domains_result: anyhow::Result<(MemoryEngine, KnowledgeEngine)> = (|| {
         // e2e MAJOR-1: a fresh home has no store directory yet. Write mode creates it first.
         if !read_only {
-            for (store, path) in [
-                ("xedge", &xedge_path),
-                ("memory", &memory_path),
-                ("knowledge", &knowledge_path),
-            ] {
+            for (store, path) in [("xedge", &xedge_path), ("knowledge", &knowledge_path)] {
                 ensure_store_dir(path).map_err(|e| {
                     anyhow::anyhow!(
                         "{store} store directory could not be created ({}): {}",
@@ -622,15 +630,42 @@ async fn serve() -> Result<()> {
                 wicked_estate_store::scrub_spec(&e.to_string(), &xedge_path)
             )
         })?;
-        let mem_engine = MemoryEngine::open(&memory_path)
-            .map_err(|e| {
-                anyhow::anyhow!(
+        // B3: memory opens on its own. A memory store that does not open (a team Postgres store
+        // that is down, refused or stale) refuses the memory and proposal tools with its reason
+        // (`ServerStatus::memory_unavailable`) and leaves knowledge served; its handle is an
+        // in-memory stand-in that the dispatch never lets a tool reach.
+        let opened = (|| {
+            if !read_only {
+                ensure_store_dir(&memory_path).map_err(|e| {
+                    anyhow::anyhow!("memory store directory could not be created: {e}")
+                })?;
+            }
+            open_memory(&memory_path, read_only)
+        })();
+        let mem_engine = match opened {
+            Ok(engine) => engine,
+            Err(e) => {
+                let reason = format!(
                     "memory store unavailable ({}): {}",
                     wicked_estate_store::display_spec(&memory_path),
                     wicked_estate_store::scrub_spec(&e.to_string(), &memory_path)
-                )
-            })?
-            .with_xedge_store(std::sync::Arc::clone(&xedge));
+                );
+                eprintln!("[wicked-estate] WARN: {reason}");
+                eprintln!("[wicked-estate] WARN: memory and proposal tools refused");
+                memory_refused = Some(reason);
+                MemoryEngine::in_memory()?
+            }
+        }
+        .with_xedge_store(std::sync::Arc::clone(&xedge))
+        // C9: with memory on a shared store, a knowledge approval goes only to a shared knowledge
+        // store, never to this host's alone.
+        .with_knowledge_store(
+            matches!(
+                wicked_estate_store::StoreBackend::parse(&knowledge_path),
+                wicked_estate_store::StoreBackend::Postgres { .. }
+            ),
+            wicked_estate_store::display_spec(&knowledge_path),
+        );
         // C7: a `postgres://…?schema=` knowledge spec opens on the team database. One that
         // cannot open is reported (domains_unavailable), never replaced by a local store.
         let know_engine = match domain_store(&knowledge_path, read_only) {
@@ -657,15 +692,24 @@ async fn serve() -> Result<()> {
             eprintln!("[wicked-estate] WARN: {e}");
             eprintln!("[wicked-estate] WARN: memory and knowledge tools disabled (domains=None)");
             // Loud on the wire as well as stderr: an agent never reads the server's stderr.
-            status.domains_unavailable = Some(e.to_string());
+            // A memory store that also failed is named beside the store that disabled them all.
+            status.domains_unavailable = Some(match &memory_refused {
+                Some(memory) => format!("{e}; {memory}"),
+                None => e.to_string(),
+            });
             None
         }
     };
+    if let (Some(reason), Some(_)) = (memory_refused, &domain_engines) {
+        status = status.with_memory_unavailable(reason);
+    }
 
     // 3b'. DES-KNOWLEDGE-DATA-001 §10.1: finish or roll back any knowledge approval a crash left
     // half-done, before serving a single read. Write mode only: a `--readonly` server writes
     // nothing, and its reads already hide a half-done approval (its edges' owner is not live).
-    if !read_only {
+    // The sweep reads the approval state from the memory store, so it waits for a memory store
+    // that opens: it never runs against the stand-in.
+    if !read_only && status.memory_unavailable.is_none() {
         if let Some((mem, know)) = domain_engines.as_mut() {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1035,5 +1079,15 @@ mod tests {
         assert!(!is_scheme_spec("C:\\Users\\x\\memory.db"));
         assert!(is_scheme_spec("sqlite:x.db"));
         assert!(is_scheme_spec("postgres://h/db"));
+    }
+
+    /// B3: a build without the `postgres` feature refuses a `postgres://` memory spec, naming the
+    /// feature, before any open (a SQLite open of the URL would report a missing file instead).
+    #[cfg(not(feature = "postgres"))]
+    #[test]
+    fn a_postgres_memory_spec_needs_the_postgres_feature() {
+        let spec = "postgres://u:pw@127.0.0.1:1/db?schema=estate_memory";
+        let err = open_memory(spec, false).err().expect("refused").to_string();
+        assert!(err.contains("`postgres` feature"), "{err}");
     }
 }

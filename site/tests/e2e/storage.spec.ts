@@ -16,22 +16,22 @@ test('storage toggle switches SQLite and PostgreSQL views, at one size', async (
   await expect(cmd).toHaveText(/graph\.db/, { useInnerText: true });
 
   const pgBtn = section.locator('button.seg').filter({ hasText: 'PostgreSQL' });
-  await clickUntil(pgBtn, async () => /WICKED_RUNTIME=team/.test(await cmd.innerText()));
+  await clickUntil(pgBtn, async () => /WICKED_STORE_URL=postgres:\/\/\S*\?schema=/.test(await cmd.innerText()));
   await expect(pgBtn).toHaveAttribute('data-on', 'true');
   await expect(pgBtn).toHaveAttribute('aria-pressed', 'true');
   const table = section.locator('.store-t');
   await expect(table).toContainText('the whole team, concurrently', { useInnerText: true });
-  await expect(table).toContainText('refuses team mode; with --db it warns and serves the local store', { useInnerText: true });
+  await expect(table).toContainText('serves the team graph; a local --db or WICKED_ESTATE_DB outranks it, with a warning', { useInnerText: true });
   // Team mode shares the code graph only: memory and knowledge stay on local SQLite.
   await expect(table).toContainText('still local SQLite; not shared yet', { useInnerText: true });
   await expect(section.locator('.sd')).toHaveAttribute('data-mode', 'team');
-  await expect(section.locator('.sd-refuse')).toBeVisible();
+  await expect(section.locator('.sd-team')).toBeVisible();
   expect(await section.evaluate((el) => Math.round(el.getBoundingClientRect().height))).toBe(h0);
 
   await section.locator('button.seg').filter({ hasText: 'SQLite' }).click();
   await expect(cmd).toHaveText(/graph\.db/, { useInnerText: true });
   await expect(table).toContainText('one writer, no daemon', { useInnerText: true });
-  await expect(section.locator('.sd-refuse')).toBeHidden();
+  await expect(section.locator('.sd-team')).toBeHidden();
 });
 
 // Criterion 6: no state moves a cylinder into its neighbour. graph.db fades where it stands in team mode, and the

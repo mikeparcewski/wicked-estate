@@ -657,7 +657,7 @@ fn now_ns() -> u64 {
 }
 
 /// Parse, open the store, resolve the operand, invoke, render. The store is `--db` and the
-/// runtime profile through `main`'s one precedence rule (`resolve_cli_store`). Emits
+/// environment through `main`'s one precedence rule (`resolve_cli_store`). Emits
 /// `wicked_estate.<command>`, the span every bespoke read arm emits.
 pub fn run(cmd: &BridgedCommand, args: &[String], span: SpanEmitter<'_>) -> Result<()> {
     let inv = parse(cmd, args)
