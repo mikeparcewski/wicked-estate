@@ -173,14 +173,19 @@ impl MemoryApi for MemoryEngine {
         let s = Scope::parse(scope);
         // Expired Working memories (and summaries built over them) are dropped first; clear their
         // cross-store edges too, as `erase` does.
+        // The maintenance entry point: reflect (T1→T2) → promote (T2→T3) → archive (→T4, incl.
+        // expired Working). `memory.reflect` is a write tool, so only a write-capable caller runs it.
+        // One serialized memory write for the whole pass (#737): on a shared store, no erase,
+        // reinforcement or capture on another host interleaves with it.
         let removed: Vec<String> = self
-            .drop_expired_working(&s, now)?
+            .serialized(|eng, _| -> Result<_, anyhow::Error> {
+                let removed = eng.drop_expired_working(&s, now)?;
+                MemoryEngine::consolidate(eng, &s, now)?;
+                Ok(removed)
+            })?
             .into_iter()
             .map(|id| id.0)
             .collect();
-        // The maintenance entry point: reflect (T1→T2) → promote (T2→T3) → archive (→T4, incl.
-        // expired Working). `memory.reflect` is a write tool, so only a write-capable caller runs it.
-        MemoryEngine::consolidate(self, &s, now)?;
         if let Some(xedge) = self.xedge.as_ref() {
             for sym_id in &removed {
                 xedge.delete_by_src_id("memory", sym_id)?;
