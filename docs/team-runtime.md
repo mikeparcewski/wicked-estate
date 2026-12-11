@@ -96,8 +96,10 @@ WICKED_ESTATE_DB="$PWD/.wicked-estate/graph.db" wicked-estate stats   # local, w
 ```
 
 For the MCP server, a launch with no local pin serves the shared graph (see
-the matrix below). With `--db` or `WICKED_ESTATE_DB`, it warns and serves the
-local store.
+the matrix below). With a local (non-Postgres) `--db` or `WICKED_ESTATE_DB`, it
+warns and serves that local store. A Postgres pin, including crew/garden's
+identical `WICKED_STORE_URL` + `WICKED_ESTATE_DB` pair, is served from
+Postgres without a warning.
 
 ## Bring-up: the shared Postgres
 

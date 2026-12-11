@@ -1126,14 +1126,14 @@ function Storage() {
     ['Store', 'a local graph.db (one repo, or several with --repo)', 'a Postgres you host'],
     ['Writers', 'one writer, no daemon', 'the whole team, concurrently'],
     ['Setup', 'nothing to run', 'WICKED_STORE_URL=postgres://…?schema=…, on a --features postgres build'],
-    ['MCP server', 'serves it', 'serves the team graph; with --db or WICKED_ESTATE_DB it warns and serves the local store'],
+    ['MCP server', 'serves it', 'serves the team graph; a local --db or WICKED_ESTATE_DB outranks it, with a warning'],
     ['Memory and knowledge', 'local SQLite', 'still local SQLite; not shared yet'],
   ]
   const mode = shared ? 'team' : 'solo'
   return (
     <Section id="storage">
       <Head n="04" label="Where it lives" title="Local by default." wide
-        sub={<>The CLI and the MCP server keep the graph, memory and knowledge in local SQLite, with no database server to run. <span className="sub-fine">A shared PostgreSQL code graph for a team is optional; the CLI and the MCP server serve it, while memory and knowledge stay local. Given --db in team mode, either warns and serves the local store.</span></>} />
+        sub={<>The CLI and the MCP server keep the graph, memory and knowledge in local SQLite, with no database server to run. <span className="sub-fine">A shared PostgreSQL code graph for a team is optional; the CLI and the MCP server serve it, while memory and knowledge stay local. Given a local --db in team mode, either warns and serves it.</span></>} />
       <div className="seg-row" role="group" aria-label="Storage">
         <button type="button" className="seg" aria-pressed={!shared} data-on={!shared} onClick={() => setShared(false)}>SQLite · solo</button>
         <button type="button" className="seg" aria-pressed={shared} data-on={shared} onClick={() => setShared(true)}>PostgreSQL · team</button>
