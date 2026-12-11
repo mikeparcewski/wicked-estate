@@ -194,6 +194,81 @@ fn open_graph(
     Ok(store)
 }
 
+/// The Postgres store a domain spec names: `None` when `spec` is not a `postgres://` spec (the
+/// caller opens its local store), else the store in the spec's `?schema=`, opened read-only
+/// (no DDL, no write, A5) for a `--readonly` server. The one spec-to-Postgres path for the
+/// domain stores; a build without the `postgres` feature refuses the spec, never opening it as a
+/// SQLite path.
+fn domain_store(
+    spec: &str,
+    read_only: bool,
+) -> Option<anyhow::Result<Box<dyn wicked_estate_store::DomainStore>>> {
+    let wicked_estate_store::StoreBackend::Postgres { url } =
+        wicked_estate_store::StoreBackend::parse(spec)
+    else {
+        return None;
+    };
+    Some(postgres_domain_store(&url, read_only))
+}
+
+#[cfg(feature = "postgres")]
+fn postgres_domain_store(
+    url: &str,
+    read_only: bool,
+) -> anyhow::Result<Box<dyn wicked_estate_store::DomainStore>> {
+    use wicked_estate_store::PostgresStore;
+    let (url, schema) = wicked_estate_store::split_pg_spec(url)?;
+    let store = if read_only {
+        PostgresStore::open_readonly(&url, &schema)?
+    } else {
+        PostgresStore::open(&url, &schema)?
+    };
+    Ok(Box::new(store))
+}
+
+#[cfg(not(feature = "postgres"))]
+fn postgres_domain_store(
+    _url: &str,
+    _read_only: bool,
+) -> anyhow::Result<Box<dyn wicked_estate_store::DomainStore>> {
+    anyhow::bail!(
+        "a postgres:// store needs a wicked-estate-mcp built with the `postgres` feature (the \
+         release binaries are)"
+    )
+}
+
+/// The cross-edge store `spec` names (C7): a `postgres://…?schema=` spec opens the Postgres
+/// overlay, read-only (no DDL; every write refused) for a `--readonly` server; any other spec the
+/// local SQLite file, as before. A build without the `postgres` feature refuses a Postgres spec,
+/// never opening it as a SQLite path (the domain stores' rule, `domain_store`).
+fn open_xedge(spec: &str, read_only: bool) -> anyhow::Result<std::sync::Arc<dyn XedgeWrite>> {
+    let wicked_estate_store::StoreBackend::Postgres { url } =
+        wicked_estate_store::StoreBackend::parse(spec)
+    else {
+        return Ok(std::sync::Arc::new(XedgeStore::open(spec)?));
+    };
+    postgres_xedge(&url, read_only)
+}
+
+#[cfg(feature = "postgres")]
+fn postgres_xedge(url: &str, read_only: bool) -> anyhow::Result<std::sync::Arc<dyn XedgeWrite>> {
+    use wicked_estate_overlay::PgXedgeStore;
+    let (url, schema) = wicked_estate_store::split_pg_spec(url)?;
+    Ok(std::sync::Arc::new(if read_only {
+        PgXedgeStore::open_readonly(&url, &schema)?
+    } else {
+        PgXedgeStore::open(&url, &schema)?
+    }))
+}
+
+#[cfg(not(feature = "postgres"))]
+fn postgres_xedge(_url: &str, _read_only: bool) -> anyhow::Result<std::sync::Arc<dyn XedgeWrite>> {
+    anyhow::bail!(
+        "a postgres:// store needs a wicked-estate-mcp built with the `postgres` feature (the \
+         release binaries are)"
+    )
+}
+
 /// `scheme:` = two or more scheme chars before the colon (`sqlite:`, `postgres://`), so a
 /// Windows drive letter (`C:\…`) is still a path.
 fn is_scheme_spec(spec: &str) -> bool {
@@ -540,14 +615,13 @@ async fn serve() -> Result<()> {
                 })?;
             }
         }
-        let xedge: std::sync::Arc<dyn XedgeWrite> =
-            std::sync::Arc::new(XedgeStore::open(&xedge_path).map_err(|e| {
-                anyhow::anyhow!(
-                    "xedge store unavailable ({}): {}",
-                    wicked_estate_store::display_spec(&xedge_path),
-                    wicked_estate_store::scrub_spec(&e.to_string(), &xedge_path)
-                )
-            })?);
+        let xedge = open_xedge(&xedge_path, read_only).map_err(|e| {
+            anyhow::anyhow!(
+                "xedge store unavailable ({}): {}",
+                wicked_estate_store::display_spec(&xedge_path),
+                wicked_estate_store::scrub_spec(&e.to_string(), &xedge_path)
+            )
+        })?;
         let mem_engine = MemoryEngine::open(&memory_path)
             .map_err(|e| {
                 anyhow::anyhow!(
@@ -557,15 +631,23 @@ async fn serve() -> Result<()> {
                 )
             })?
             .with_xedge_store(std::sync::Arc::clone(&xedge));
-        let know_engine = KnowledgeEngine::open(&knowledge_path)
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "knowledge store unavailable ({}): {}",
-                    wicked_estate_store::display_spec(&knowledge_path),
-                    wicked_estate_store::scrub_spec(&e.to_string(), &knowledge_path)
-                )
-            })?
-            .with_xedge_store(xedge);
+        // C7: a `postgres://…?schema=` knowledge spec opens on the team database. One that
+        // cannot open is reported (domains_unavailable), never replaced by a local store.
+        let know_engine = match domain_store(&knowledge_path, read_only) {
+            // No `?` inside the arms: every error, the engine's own too, goes through the scrub.
+            Some(store) => store.and_then(|store| {
+                KnowledgeEngine::with_backend(store, &knowledge_path).map_err(anyhow::Error::from)
+            }),
+            None => KnowledgeEngine::open(&knowledge_path).map_err(anyhow::Error::from),
+        }
+        .map_err(|e: anyhow::Error| {
+            anyhow::anyhow!(
+                "knowledge store unavailable ({}): {}",
+                wicked_estate_store::display_spec(&knowledge_path),
+                wicked_estate_store::scrub_spec(&e.to_string(), &knowledge_path)
+            )
+        })?
+        .with_xedge_store(xedge);
         Ok((mem_engine, know_engine))
     })();
 

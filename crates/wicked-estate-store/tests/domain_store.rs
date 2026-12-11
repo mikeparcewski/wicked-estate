@@ -162,17 +162,183 @@ mod postgres {
         assert_eq!(store.meta_get(&format!("{key}_absent")).unwrap(), None);
     }
 
-    /// No exact Postgres equivalent of `PRAGMA data_version` exists yet (C4), so the store says
-    /// so instead of returning a number that cannot see another session's commit.
+    /// C4: `data_version` moves when a write commits on ANOTHER handle, through every write path
+    /// the engines use (unbatched writes run in an implicit transaction that bumps it, a batch
+    /// bumps it at commit), and never for an uncommitted batch or a rolled-back one.
     #[test]
-    fn postgres_data_version_fails_loud() {
+    fn postgres_data_version_moves_on_another_handles_commit() {
+        use wicked_estate_core::GraphWrite as _;
         let Some(url) = url() else { return };
         let _g = LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let store: Box<dyn DomainStore> = Box::new(open(&url).unwrap());
-        let err = store.data_version().unwrap_err().to_string();
-        assert!(err.contains("data_version"), "names the capability: {err}");
+        let t = tag();
+        let reader: Box<dyn DomainStore> = Box::new(open(&url).unwrap());
+        let mut w = open(&url).unwrap();
+        let mut seen = reader.data_version().unwrap();
+        let moved = |what: &str, seen: &mut u64| {
+            let now = reader.data_version().unwrap();
+            assert_ne!(now, *seen, "{what} moves data_version");
+            *seen = now;
+        };
+        w.upsert_nodes(&[node(&t), node(&format!("{t}b"))]).unwrap();
+        moved("upsert_nodes", &mut seen);
+        w.meta_set(&format!("domain_store_probe_{t}"), "1").unwrap();
+        moved("meta_set", &mut seen);
+        w.upsert_edges(&[wicked_estate_core::Edge::new(
+            sym(&t),
+            sym(&format!("{t}b")),
+            wicked_estate_core::EdgeKind::Calls,
+            wicked_estate_core::ResolutionTier::Heuristic,
+            "test",
+        )])
+        .unwrap();
+        moved("upsert_edges", &mut seen);
+        w.remove_nodes(&[sym(&format!("{t}b"))]).unwrap();
+        moved("remove_nodes", &mut seen);
+
+        // A batch moves it once, at commit; until then the reader sees the old value.
+        w.begin_batch().unwrap();
+        w.upsert_nodes(&[node(&format!("{t}c"))]).unwrap();
+        assert_eq!(reader.data_version().unwrap(), seen, "uncommitted");
+        w.commit_batch().unwrap();
+        moved("a committed batch", &mut seen);
+
+        // A rolled-back batch leaves it.
+        w.begin_batch().unwrap();
+        w.upsert_nodes(&[node(&format!("{t}d"))]).unwrap();
+        w.rollback_batch().unwrap();
+        assert_eq!(reader.data_version().unwrap(), seen, "rolled back");
+
+        assert_eq!(
+            w.remove_nodes(&[sym(&t), sym(&format!("{t}c"))]).unwrap(),
+            2
+        );
+    }
+
+    /// C4: on a fresh store `data_version` starts at 0 (opening, DDL included, writes no count),
+    /// and every unbatched write through each write method moves it by exactly one commit.
+    #[test]
+    fn postgres_data_version_counts_each_write_path_once() {
+        use wicked_estate_core::{Annotation, GraphWrite as _, NodeSemantics, SupportOwner};
+        let Some(url) = url() else { return };
+        let _g = LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let t = tag();
+        let (mut w, schema) = fresh(&url);
+        let reader = PostgresStore::open(&url, &schema).unwrap();
+        assert_eq!(reader.data_version().unwrap(), 0, "a fresh store");
+        let mut seen = 0;
+        let once = |what: &str, seen: &mut u64| {
+            *seen += 1;
+            assert_eq!(
+                reader.data_version().unwrap(),
+                *seen,
+                "{what} is one counted commit"
+            );
+        };
+        w.upsert_nodes(&[node(&t)]).unwrap();
+        once("upsert_nodes", &mut seen);
+        w.set_file_digest("src/lib.rs", "d1").unwrap();
+        once("set_file_digest", &mut seen);
+        w.set_file_content("src/lib.rs", "fn f() {}").unwrap();
+        once("set_file_content", &mut seen);
+        w.log_change(wicked_estate_core::ChangeOp::Upsert, &t)
+            .unwrap();
+        once("log_change", &mut seen);
+        w.annotate(&sym(&t), Annotation::new("note", "k", "v"))
+            .unwrap();
+        once("annotate", &mut seen);
+        w.delete_annotations(&sym(&t), None, "k").unwrap();
+        once("delete_annotations", &mut seen);
+        w.set_node_semantics(&sym(&t), Some("what it is"), None, None)
+            .unwrap();
+        once("set_node_semantics", &mut seen);
+        w.restore_node_semantics(&sym(&t), &NodeSemantics::default())
+            .unwrap();
+        once("restore_node_semantics", &mut seen);
+        w.replace_edge_supports(&SupportOwner::new("dv-test", "s1").unwrap(), 1, &[])
+            .unwrap();
+        once("replace_edge_supports", &mut seen);
+        w.bump_version().unwrap();
+        once("bump_version", &mut seen);
+        w.set_embedding(&sym(&t), &[1.0, 0.0]).unwrap();
+        once("set_embedding", &mut seen);
+        w.meta_set("dv_probe", "1").unwrap();
+        once("meta_set", &mut seen);
+        w.prune_dangling_edges().unwrap();
+        once("prune_dangling_edges", &mut seen);
+        w.remove_file("src/lib.rs").unwrap();
+        once("remove_file", &mut seen);
+        w.upsert_nodes(&[node(&format!("{t}b"))]).unwrap();
+        once("upsert_nodes again", &mut seen);
+        assert_eq!(w.remove_nodes(&[]).unwrap(), 0);
+        assert_eq!(
+            reader.data_version().unwrap(),
+            seen,
+            "removing nothing is no write"
+        );
+        assert_eq!(w.remove_nodes(&[sym(&format!("{t}b"))]).unwrap(), 1);
+        once("remove_nodes", &mut seen);
+    }
+
+    /// C4: a read-only handle never bumps. Its writes are refused and leave the count, and
+    /// committing a batch on it (which a writable handle bumps) neither fails nor counts.
+    #[test]
+    fn postgres_read_only_handle_never_bumps_data_version() {
+        use wicked_estate_core::GraphWrite as _;
+        let Some(url) = url() else { return };
+        let _g = LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let t = tag();
+        let (mut w, schema) = fresh(&url);
+        w.upsert_nodes(&[node(&t)]).unwrap();
+        let before = w.data_version().unwrap();
+        assert_eq!(before, 1);
+        let mut ro = PostgresStore::open_readonly(&url, &schema).unwrap();
+        assert!(ro.upsert_nodes(&[node(&format!("{t}ro"))]).is_err());
+        assert!(ro.meta_set("dv_probe", "1").is_err());
+        ro.begin_batch().unwrap();
+        ro.commit_batch().unwrap();
+        assert_eq!(ro.data_version().unwrap(), before);
+        assert_eq!(w.data_version().unwrap(), before);
+    }
+
+    /// C4 + multi-writer: concurrent writers on one store each commit through the same counter
+    /// row; none deadlocks or is lost, so the count is exactly the number of commits.
+    #[test]
+    fn postgres_concurrent_writers_count_every_commit() {
+        use wicked_estate_core::GraphWrite as _;
+        let Some(url) = url() else { return };
+        let _g = LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let t = tag();
+        let (_first, schema) = fresh(&url);
+        const WRITERS: usize = 4;
+        const EACH: usize = 10;
+        std::thread::scope(|s| {
+            for i in 0..WRITERS {
+                let (url, schema, t) = (&url, &schema, &t);
+                s.spawn(move || {
+                    let mut w = PostgresStore::open(url, schema).unwrap();
+                    for j in 0..EACH {
+                        if j % 2 == 0 {
+                            w.upsert_nodes(&[node(&format!("{t}_{i}_{j}"))]).unwrap();
+                        } else {
+                            w.begin_batch().unwrap();
+                            w.upsert_nodes(&[node(&format!("{t}_{i}_{j}"))]).unwrap();
+                            w.meta_set(&format!("dv_{i}"), &j.to_string()).unwrap();
+                            w.commit_batch().unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        let reader = PostgresStore::open(&url, &schema).unwrap();
+        assert_eq!(reader.data_version().unwrap(), (WRITERS * EACH) as u64);
     }
 
     /// A schema of its own, for tests that need an empty store (the shared one holds every other
