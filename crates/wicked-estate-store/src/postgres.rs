@@ -5152,13 +5152,13 @@ mod snapshot_guard_tests {
 }
 
 /// The read-only statement bound on a live Postgres (wicked-crew#2131; skips without
-/// `TEST_POSTGRES_URL`). Its stores share a pool of their own (a URL no other test uses), so the
-/// test-sized bound never reaches another test's sessions, and every checkout here reuses one
-/// server session: each step asserts the backend pid, so "a writer after a reader" is the same
-/// session, not a fresh one.
+/// `TEST_POSTGRES_URL`). The stores under test share a pool of ONE connection, so every checkout
+/// is the same server session ("a writer after a reader" is the reader's own session), and each
+/// step still asserts the backend pid. The test-sized bound is a unit-test-only override that a
+/// guard resets even on a panic; no other unit test opens a read-only Postgres store.
 #[cfg(test)]
 mod read_statement_timeout_tests {
-    use super::{PostgresStore, TEST_READ_STATEMENT_TIMEOUT_MS, rt_block, st};
+    use super::{PostgresStore, TEST_READ_STATEMENT_TIMEOUT_MS, rt_block, st, store_search_path};
     use std::sync::atomic::Ordering;
     use std::time::Duration;
     use wicked_estate_core::{GraphRead, GraphWrite};
@@ -5193,6 +5193,20 @@ mod read_statement_timeout_tests {
 
     const NAMED: &str = "statement timed out after 1 s on a read-only store";
 
+    /// Sets the test-sized bound; dropping it (a panic included) restores the constant.
+    struct TestBound;
+    impl TestBound {
+        fn set(ms: u64) -> Self {
+            TEST_READ_STATEMENT_TIMEOUT_MS.store(ms, Ordering::Relaxed);
+            TestBound
+        }
+    }
+    impl Drop for TestBound {
+        fn drop(&mut self) {
+            TEST_READ_STATEMENT_TIMEOUT_MS.store(0, Ordering::Relaxed);
+        }
+    }
+
     #[test]
     fn a_read_only_store_is_bounded_and_a_writer_on_the_same_session_is_not() {
         let url = match std::env::var("TEST_POSTGRES_URL") {
@@ -5202,52 +5216,60 @@ mod read_statement_timeout_tests {
                 return;
             }
         };
-        let sep = if url.contains('?') { '&' } else { '?' };
-        let own = format!("{url}{sep}application_name=estate_read_statement_timeout");
         let schema =
             crate::PgSchema::parse(&format!("pgt_{}_stmt", std::process::id())).expect("schema");
-        TEST_READ_STATEMENT_TIMEOUT_MS.store(1000, Ordering::Relaxed);
-
-        let mut writer = PostgresStore::open(&own, &schema).expect("writable open");
-        let reader = PostgresStore::open_readonly(&own, &schema).expect("read-only open");
+        // The writable open creates the store; the stores under test then share one connection.
+        drop(PostgresStore::open(&url, &schema).expect("create the store"));
+        let one = rt_block(
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(Duration::from_secs(30))
+                .connect(&url),
+        )
+        .expect("a one-connection pool");
+        let _bound = TestBound::set(1000);
+        let mut writer = PostgresStore::with_pool(one.clone(), store_search_path(&schema), false);
+        let reader = PostgresStore::with_pool(one.clone(), store_search_path(&schema), true);
 
         // A read-only checkout runs with the bound, and a statement past it is a named error.
         let (t, pid) = session(&reader);
-        assert_eq!(t, "1s", "a read-only checkout sets the statement bound");
+        assert_eq!(t, "1s", "a read-only checkout sets the bound");
         let err = sleep(&reader, 3.0).expect_err("a read past the bound must fail, not answer");
         assert!(err.to_string().contains(NAMED), "named error, got: {err}");
 
         // A writer checked out after it, on the same session, has no bound.
-        let (t, writer_pid) = session(&writer);
-        assert_eq!(writer_pid, pid, "the writer reuses the reader's session");
-        assert_eq!(t, "0", "a writer never keeps a reader's statement bound");
+        assert_eq!(
+            session(&writer),
+            ("0".to_string(), pid),
+            "a writer never keeps a reader's statement bound"
+        );
         sleep(&writer, 1.5).expect("a writer's statement runs past the read bound");
 
         // A read-only checkout after the writer gets the bound back.
-        let (t, again) = session(&reader);
-        assert_eq!(again, pid);
         assert_eq!(
-            t, "1s",
+            session(&reader),
+            ("1s".to_string(), pid),
             "a read-only checkout after a writer is bounded again"
         );
 
-        // A writer's batch begins on a session the reader just set up (no session_setup on
+        // A writer's batch begins on the session the reader just set up (no session_setup on
         // that path), and still runs unbounded.
         writer.begin_batch().expect("begin batch");
-        let (t, batch_pid) = session(&writer);
-        assert_eq!(batch_pid, pid);
         assert_eq!(
-            t, "0",
+            session(&writer),
+            ("0".to_string(), pid),
             "a writer's batch never keeps a reader's statement bound"
         );
         writer.commit_batch().expect("commit batch");
 
-        // A read-only snapshot begins on a session a writer set up (no bound; no session_setup
-        // on that path either), and is bounded.
+        // A read-only snapshot begins on a session a writer set up (no session_setup on that
+        // path either), and is bounded.
         assert_eq!(session(&writer), ("0".to_string(), pid));
-        let (t, snap_pid) = reader.read_snapshot(session).expect("read snapshot");
-        assert_eq!(snap_pid, pid);
-        assert_eq!(t, "1s", "a read-only snapshot is bounded");
+        assert_eq!(
+            reader.read_snapshot(session).expect("read snapshot"),
+            ("1s".to_string(), pid),
+            "a read-only snapshot is bounded"
+        );
 
         // A real read on a store that stalls (its table locked by another session) ends with
         // the named error instead of waiting forever. Without the bound it would never return,
@@ -5281,7 +5303,6 @@ mod read_statement_timeout_tests {
             .expect_err("a stalled read must fail, never answer empty");
         assert!(err.to_string().contains(NAMED), "named error, got: {err}");
 
-        TEST_READ_STATEMENT_TIMEOUT_MS.store(0, Ordering::Relaxed);
         drop(reader);
         drop(writer);
         rt_block(async {
@@ -5294,5 +5315,6 @@ mod read_statement_timeout_tests {
         })
         .expect("drop schema");
         rt_block(pool.close());
+        rt_block(one.close());
     }
 }

@@ -886,9 +886,10 @@ impl XedgeRead for PgXedgeReader {
 /// a `statement_timeout`; an unbounded overlay write must not run under it.
 #[cfg(test)]
 mod statement_bound_tests {
-    use super::PgXedgeStore;
+    use super::{Inner, PgXedgeStore};
+    use std::sync::Arc;
     use wicked_estate_store::PgSchema;
-    use wicked_estate_store::postgres::{rt_block, shared_pool};
+    use wicked_estate_store::postgres::rt_block;
 
     #[test]
     fn an_unbounded_write_never_keeps_a_sessions_statement_timeout() {
@@ -899,15 +900,26 @@ mod statement_bound_tests {
                 return;
             }
         };
-        // A pool of its own, so one server session serves every step.
-        let sep = if url.contains('?') { '&' } else { '?' };
-        let own = format!("{url}{sep}application_name=xedge_statement_bound");
         let schema = PgSchema::parse(&format!("pgx_{}_stmt", std::process::id())).expect("schema");
-        let store = PgXedgeStore::open(&own, &schema).expect("open overlay");
-        let pool = shared_pool(&own).expect("pool");
+        drop(PgXedgeStore::open(&url, &schema).expect("create the overlay"));
+        // A pool of ONE connection, so the write runs on the session bounded below.
+        let one = rt_block(
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(std::time::Duration::from_secs(30))
+                .connect(&url),
+        )
+        .expect("a one-connection pool");
+        let store = PgXedgeStore {
+            inner: Arc::new(Inner {
+                pool: one.clone(),
+                schema: schema.quoted(),
+                read_only: false,
+            }),
+        };
         // The session as a read-only graph store's checkout leaves it: with a statement bound.
         let pid: i32 = rt_block(async {
-            let mut c = pool.acquire().await?;
+            let mut c = one.acquire().await?;
             sqlx::query("SET statement_timeout = '7s'")
                 .execute(&mut *c)
                 .await?;
@@ -933,7 +945,7 @@ mod statement_bound_tests {
                 },
             )
             .expect("write");
-        assert_eq!(write_pid, pid, "the write reuses the bounded session");
+        assert_eq!(write_pid, pid, "the write runs on the bounded session");
         assert_eq!(
             t, "0",
             "an unbounded write never keeps a session's statement bound"
@@ -944,8 +956,9 @@ mod statement_bound_tests {
                 "DROP SCHEMA IF EXISTS {} CASCADE",
                 schema.quoted()
             ))
-            .execute(&pool),
+            .execute(&one),
         )
         .expect("drop schema");
+        rt_block(one.close());
     }
 }
