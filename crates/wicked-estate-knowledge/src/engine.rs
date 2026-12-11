@@ -310,6 +310,10 @@ pub struct KnowledgeEngine {
     /// document (#744: the old document and its links must survive).
     #[cfg(test)]
     pub(crate) fail_ingest_after_forget: bool,
+    /// Test hook: called inside the link cleanup after a removal, under the writer lock, between
+    /// its absence check and its deletes (a test races another writer there).
+    #[cfg(test)]
+    pub(crate) unlink_hook: Option<Box<dyn FnOnce()>>,
     /// Test hook: called at named points of a `neighbors` walk (a test commits from another
     /// connection there, to make a read/flip interleaving deterministic).
     #[cfg(test)]
@@ -423,6 +427,8 @@ impl KnowledgeEngine {
             fail_links_cleanup: false,
             #[cfg(test)]
             fail_ingest_after_forget: false,
+            #[cfg(test)]
+            unlink_hook: None,
             #[cfg(test)]
             walk_hook: std::cell::RefCell::new(None),
         }
@@ -680,6 +686,10 @@ impl KnowledgeEngine {
                 if eng.store.get_node(id)?.is_none() {
                     gone.push(id.0.clone());
                 }
+            }
+            #[cfg(test)]
+            if let Some(hook) = eng.unlink_hook.take() {
+                hook();
             }
             let Some(xedge) = eng.xedge.as_ref() else {
                 return Ok((Vec::new(), None));

@@ -590,7 +590,9 @@ impl KnowledgeEngine {
     /// Write a plan's edges, then its node (the flip). Edges first: until the node exists their
     /// owner is not live, so no reader keeps them. Both run under the knowledge writer lock
     /// (C6), and only while `attempt` is still the journal's: an attempt a rollback (or a newer
-    /// attempt) has replaced writes nothing.
+    /// attempt) has replaced writes nothing. The batch opens first, so on SQLite too (whose
+    /// writer lock is the batch's `BEGIN IMMEDIATE`) the edges are written under the lock that
+    /// a removal's link cleanup holds (#744).
     fn put_plan(
         &mut self,
         plan: &ApprovalPlan,
@@ -601,6 +603,7 @@ impl KnowledgeEngine {
         let redacted = wicked_estate_core::redact::redact_text_node(&plan.node);
         let node = redacted.as_ref().unwrap_or(&plan.node);
         self.serialized(|eng| {
+            eng.store.begin_batch()?;
             let journal = eng.store.get_node(&journal_symbol(proposal_id))?;
             let current = journal
                 .as_ref()
@@ -625,7 +628,6 @@ impl KnowledgeEngine {
                 anyhow::bail!("injected crash between the edges and the node");
             }
             // The flip: node and vector together.
-            eng.store.begin_batch()?;
             eng.store.upsert_nodes(std::slice::from_ref(node))?;
             eng.store.set_embedding(&plan.node.symbol, &vec)?;
             Ok(())
@@ -1375,6 +1377,12 @@ mod tests {
         let mut e = crate::testing::engine()
             .unwrap()
             .with_xedge_store(Arc::new(XedgeStore::in_memory().unwrap()));
+        seed_catalog(&mut e);
+        e
+    }
+
+    /// The two catalog sources the shape proposals relate (s1 tickets, s2 customers).
+    fn seed_catalog(e: &mut KnowledgeEngine) {
         let doc = |key: &str| SourceDoc {
             key: key.into(),
             title: None,
@@ -1406,7 +1414,6 @@ mod tests {
             1,
         )
         .unwrap();
-        e
     }
 
     fn tickets() -> String {
@@ -1664,6 +1671,68 @@ mod tests {
         // A completed approval is never rolled back (no journal).
         assert!(!e.rollback_proposal("p1", "any").unwrap());
         assert!(e.live_knowledge(&shape_id()).unwrap().is_some());
+    }
+
+    /// #744 r2 (codex): an approval recovered while a removal's link cleanup runs keeps its links.
+    /// The cleanup holds the knowledge writer lock from its absence check to its deletes, and
+    /// the recovery writes its links only under that lock, so they land after the deletes.
+    /// NEGATIVE CONTROL: with `put_plan` opening its SQLite batch only at the flip, the
+    /// recovery's links land in between and the cleanup deletes them (Postgres's advisory lock
+    /// already covered the whole of `put_plan`).
+    #[test]
+    fn an_approval_recovered_during_a_removals_link_cleanup_keeps_its_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let knowledge = Arc::new(crate::testing::Durable::new());
+        let x = dir.path().join("xedge.db").to_string_lossy().to_string();
+        let open = {
+            let (knowledge, x) = (Arc::clone(&knowledge), x.clone());
+            move || {
+                knowledge
+                    .open()
+                    .with_xedge_store(Arc::new(XedgeStore::open(&x).unwrap()))
+            }
+        };
+        let mut a = open();
+        seed_catalog(&mut a);
+        // Applied, not finished: the node and its edges are written, the journal is still there.
+        a.apply_proposal(&proposal(shape_payload(None)), &HashMap::new(), 2)
+            .unwrap();
+        let edges = a.xedge.as_ref().unwrap().typed_len().unwrap();
+        assert!(edges > 0, "the plan has typed edges");
+
+        // Another engine, opened before the removal takes the lock (a SQLite open waits for
+        // it), recovers the approval while the removal's cleanup holds the lock.
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (opened, ready) = std::sync::mpsc::channel::<()>();
+        let open_b = open.clone();
+        let b = std::thread::spawn(move || {
+            let mut b = open_b();
+            opened.send(()).unwrap();
+            wait.recv().unwrap();
+            b.complete_proposal("p1")
+        });
+        ready.recv().unwrap();
+        a.unlink_hook = Some(Box::new(move || {
+            go.send(()).unwrap();
+            // Long enough for the recovery to reach its lock (and, without the fix, to write
+            // its edges first).
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }));
+        a.forget(&crate::engine::ForgetTarget::Id(shape_id()))
+            .unwrap();
+        b.join().unwrap().unwrap();
+
+        let c = open();
+        assert!(
+            c.store.get_node(&SymbolId(shape_id())).unwrap().is_some(),
+            "recovered"
+        );
+        assert!(c.applying_proposals().unwrap().is_empty(), "and finished");
+        assert_eq!(
+            c.xedge.as_ref().unwrap().typed_len().unwrap(),
+            edges,
+            "the recovered node keeps every edge"
+        );
     }
 
     #[test]
