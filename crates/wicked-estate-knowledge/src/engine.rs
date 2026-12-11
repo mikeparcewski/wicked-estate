@@ -343,10 +343,11 @@ type Embedded = (KNode, Vec<f32>);
 /// ([`DomainStore::begin_serialized_write`]).
 const KNOWLEDGE_WRITER: &str = "knowledge";
 
-/// The longest a removal's link cleanup waits on the overlay (#744 r2): its one overlay
-/// transaction gives up after this long waiting for a lock (on Postgres also running a
-/// statement), so it never holds the knowledge writer lock without bound. A cleanup that gives
-/// up fails like any other: the removal stays committed and the error names the ids.
+/// The longest a removal's link cleanup spends in the overlay (#744 r2, r3): the whole call
+/// (getting a connection, waiting for locks, running the deletes and the commit) gives up after
+/// this long and leaves every row, so the knowledge writer lock it runs under is held for about
+/// this long at most. A cleanup that gives up fails like any other: the removal stays committed
+/// and the error names the ids (the first ten, then a count).
 pub(crate) const UNLINK_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl KnowledgeEngine {
@@ -700,21 +701,26 @@ impl KnowledgeEngine {
                 hook();
             }
             let Some(xedge) = eng.xedge.as_ref() else {
-                return Ok((Vec::new(), None));
+                eng.store.rollback_batch()?;
+                return Ok(None);
             };
-            // One overlay transaction, bounded (#744 r2): it never holds the knowledge writer lock
-            // longer than UNLINK_BOUND waiting on another overlay writer. XEdge::about (the
-            // existing knowledge writer) uses the memory engine label.
-            let (failed, first) =
-                match xedge.delete_links(&["knowledge", "memory"], &gone, UNLINK_BOUND) {
-                    Ok(_) => (Vec::new(), None),
-                    Err(e) => (gone.clone(), Some(e.to_string())),
-                };
-            Ok::<_, wicked_estate_core::Error>((failed, first))
+            // One overlay transaction, bounded as a whole (#744 r2, r3): it holds the knowledge
+            // writer lock for at most about UNLINK_BOUND. XEdge::about (the existing knowledge
+            // writer) uses the memory engine label.
+            let deleted = xedge.delete_links(&["knowledge", "memory"], &gone, UNLINK_BOUND);
+            // The batch only read: it is rolled back (the lock goes with it), so no knowledge
+            // version is bumped and nothing after the deletes can fail the call.
+            eng.store.rollback_batch()?;
+            Ok::<_, wicked_estate_core::Error>(match deleted {
+                Ok(_) => None,
+                Err(e) => Some((gone, e.to_string())),
+            })
         });
         let (failed, cause) = match outcome {
-            Ok((_, None)) => return Ok(()),
-            Ok((failed, Some(cause))) => (failed, cause),
+            Ok(None) => return Ok(()),
+            Ok(Some(failed)) => failed,
+            // The lock or the absence check failed (no delete ran), or ending the read batch
+            // failed after the deletes: every id is named, which may overstate what is left.
             Err(e) => (ids.iter().map(|id| id.0.clone()).collect(), e.to_string()),
         };
         const SHOWN: usize = 10;
@@ -1612,8 +1618,11 @@ mod tests {
     /// within UNLINK_BOUND. The removal stays committed, the error names the ids, the links stay
     /// (readers skip them), and the knowledge writer lock is free again: another engine writes
     /// at once while the overlay is still locked. On the suite's backend (a SQLite xedge file, or
-    /// a Postgres schema whose writer row another transaction holds). NEGATIVE CONTROL: the
-    /// overlay delete unbounded (it waits until the holder lets go, 3 x UNLINK_BOUND later).
+    /// a Postgres schema whose writer row another transaction holds). NEGATIVE CONTROL on
+    /// Postgres: the overlay delete unbounded (it waits until the holder lets go, 3 x
+    /// UNLINK_BOUND later). On SQLite the connection's own busy timeout is also 5 s, so this test
+    /// cannot tell the bound from it; the overlay's `sqlite_delete_links_*` tests (shorter bounds)
+    /// and `delete_links_gives_up_waiting_for_the_connection_mutex` do.
     #[test]
     fn a_blocked_unlink_gives_up_within_the_bound_and_frees_the_writer() {
         let store = crate::testing::Durable::new();
@@ -1672,6 +1681,31 @@ mod tests {
         );
         release.send(()).unwrap();
         holder.join().unwrap();
+    }
+    /// #744 r3: a removal moves the knowledge store's version once (its own commit): the link
+    /// cleanup only reads in its knowledge batch and rolls it back. On the suite's backend.
+    /// NEGATIVE CONTROL on Postgres: the cleanup's batch committed (a second bump). SQLite's
+    /// version only moves for another connection's commit, so there it is 0 either way.
+    #[test]
+    fn a_removal_moves_the_knowledge_version_once() {
+        let mut eng = crate::testing::engine()
+            .unwrap()
+            .with_xedge_store(crate::testing::xedge());
+        let (doc, _) = eng
+            .ingest(
+                "refunds",
+                &["refunds within 30 days".into()],
+                "",
+                "cite:r",
+                1,
+            )
+            .unwrap();
+        link3(eng.xedge.as_ref().unwrap(), &doc.0);
+        let before = eng.store.data_version().unwrap();
+        eng.forget(&ForgetTarget::Source("cite:r".into())).unwrap();
+        let moved = eng.store.data_version().unwrap() - before;
+        assert!(moved <= 1, "the knowledge version moved {moved} times");
+        assert_eq!(eng.xedge.as_ref().unwrap().len().unwrap(), 0, "links gone");
     }
 
     #[test]

@@ -36,24 +36,15 @@ pub trait XedgeWrite: Send + Sync {
     fn delete_typed_by_owner(&self, owner: &str) -> Result<u64>;
     /// Delete every link of `src_ids`, in ONE transaction that gives up after `bound`: every plain
     /// row whose source is one of `src_ids` under one of `src_engines`, and every typed row one of
-    /// `src_ids` owns. Returns rows removed. A lock wait longer than `bound` (on Postgres also a
-    /// statement running that long) fails the call, and then nothing is deleted. The default
-    /// runs the existing deletes one after another, unbounded; both stores here override it.
+    /// `src_ids` owns. Returns rows removed. Any failure, including running past `bound` (waiting
+    /// for a lock or executing), leaves every row in place. Required, not defaulted: the other
+    /// deletes commit one by one and are unbounded, so no generic fallback can keep this contract.
     fn delete_links(
         &self,
         src_engines: &[&str],
         src_ids: &[String],
         bound: std::time::Duration,
-    ) -> Result<u64> {
-        let _ = bound;
-        let mut n = 0;
-        for engine in src_engines {
-            for id in src_ids {
-                n += self.delete_by_src_id(engine, id)?;
-            }
-        }
-        Ok(n + self.delete_typed_by_owners(src_ids)?)
-    }
+    ) -> Result<u64>;
     /// Typed edge row count.
     fn typed_len(&self) -> Result<u64>;
     /// A read handle on the same store.

@@ -11,7 +11,7 @@ description = "Lane X — the xedge cross-store overlay + OverlayReader: GraphRe
 wicked-estate-core = { path = "../wicked-estate-core", version = "0.40.0" }
 wicked-estate-store = { path = "../wicked-estate-store", version = "0.40.0", features = ["pool"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 sqlx = { version = "0.8", features = ["postgres", "runtime-tokio-rustls"], optional = true }
 
 [features]

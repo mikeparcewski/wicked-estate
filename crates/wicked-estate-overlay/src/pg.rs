@@ -257,9 +257,11 @@ impl PgXedgeStore {
         self.write_within(None, changed, body)
     }
 
-    /// [`Self::write`], and with a `bound` the transaction gives up after waiting that long for a
-    /// lock (the writer row's included) or running one statement that long: `SET LOCAL
-    /// lock_timeout` and `statement_timeout`, before it takes the writer row. Then it rolls back.
+    /// [`Self::write`], and with a `bound` the whole call gives up after that long: getting a
+    /// connection from the pool, every statement and the commit run under one client-side
+    /// deadline, and dropping the unfinished transaction rolls it back. `SET LOCAL lock_timeout`
+    /// and `statement_timeout` (set before the writer row is taken) are the server's own
+    /// backstop, so a transaction the client gave up on stops waiting there too.
     fn write_within<T, F>(
         &self,
         bound: Option<std::time::Duration>,
@@ -286,7 +288,7 @@ impl PgXedgeStore {
         );
         // The store's one data_version bump (C4 shares it), run last before COMMIT.
         let bump = bump_data_version_sql(&inner.t("meta"));
-        rt_block(async {
+        let work = async {
             let mut tx = inner.pool.begin().await?;
             sqlx::query("SET TRANSACTION READ WRITE")
                 .execute(&mut *tx)
@@ -306,8 +308,17 @@ impl PgXedgeStore {
             }
             tx.commit().await?;
             Ok(out)
-        })
-        .map_err(pg_err)
+        };
+        match bound {
+            None => rt_block(work).map_err(pg_err),
+            // The timer is made inside the runtime (a tokio timer needs one).
+            Some(b) => match rt_block(async move { tokio::time::timeout(b, work).await }) {
+                Ok(r) => r.map_err(pg_err),
+                Err(_) => Err(Error::Storage(format!(
+                    "xedge (postgres): the write gave up after {b:?} and was rolled back"
+                ))),
+            },
+        }
     }
 
     fn count(&self, table: &str) -> Result<u64> {

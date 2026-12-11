@@ -101,7 +101,9 @@ impl XEdge {
 /// Test support (feature `test-support`): another connection holding `xedge.db`'s write lock
 /// (`BEGIN IMMEDIATE`), as a concurrent writer does, until it is dropped.
 #[cfg(feature = "test-support")]
-pub struct SqliteWriterLockHold(#[allow(dead_code)] Connection);
+pub struct SqliteWriterLockHold {
+    _conn: Connection,
+}
 
 #[cfg(feature = "test-support")]
 impl XedgeStore {
@@ -110,7 +112,7 @@ impl XedgeStore {
     pub fn hold_writer_lock(path: &str) -> Result<SqliteWriterLockHold> {
         let conn = Connection::open(path).map_err(map_err)?;
         conn.execute_batch("BEGIN IMMEDIATE").map_err(map_err)?;
-        Ok(SqliteWriterLockHold(conn))
+        Ok(SqliteWriterLockHold { _conn: conn })
     }
 }
 
