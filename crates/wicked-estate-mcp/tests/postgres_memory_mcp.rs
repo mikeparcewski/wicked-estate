@@ -381,8 +381,9 @@ fn a_read_only_server_reads_postgres_memory_and_writes_nothing() {
     );
     gone.tool(0).expect_err("a missing schema is refused");
     assert!(
-        PostgresStore::open_readonly(&url, &missing).is_err(),
-        "the read-only server created the schema"
+        !schema_exists(&url, missing.name()),
+        "the read-only server created the schema {}",
+        missing.name()
     );
     assert!(
         PostgresStore::open_readonly(&url, &missing)
@@ -391,6 +392,26 @@ fn a_read_only_server_reads_postgres_memory_and_writes_nothing() {
             .to_string()
             .contains("holds no complete estate store")
     );
+}
+
+/// Whether `schema` exists in the database at `url` (`pg_namespace`), asked over a connection of
+/// its own: absent and empty are told apart, which an open of the store cannot do.
+fn schema_exists(url: &str, schema: &str) -> bool {
+    let rt = tokio::runtime::Runtime::new().expect("tokio");
+    rt.block_on(async {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(url)
+            .await
+            .expect("connect");
+        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_namespace WHERE nspname = $1")
+            .bind(schema)
+            .fetch_one(&pool)
+            .await
+            .expect("pg_namespace");
+        pool.close().await;
+        n > 0
+    })
 }
 
 /// C9: memory on the team Postgres store, knowledge in a local file. Approving a knowledge

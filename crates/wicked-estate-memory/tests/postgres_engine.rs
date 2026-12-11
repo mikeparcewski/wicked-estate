@@ -516,8 +516,8 @@ fn two_hosts_applying_one_pack_leave_one_version() {
 
 /// A memory longer than a Postgres B-tree entry (2704 bytes) is captured and recalled, at two
 /// sizes: over the B-tree limit, and over the 8191-byte index-row limit. Memory content is the
-/// node name, so a plain B-tree index on `nodes.name` refused both (the store DDL fix, a hash
-/// index plus a short folded prefix, ships with pg-k's knowledge change).
+/// node name, so a plain B-tree index on `nodes.name` refused both (#741; fixed in the store DDL
+/// by #742: no B-tree holds a whole name).
 #[test]
 fn a_memory_longer_than_a_btree_entry_is_captured_and_recalled() {
     let Some((url, schema)) = team("long") else {
