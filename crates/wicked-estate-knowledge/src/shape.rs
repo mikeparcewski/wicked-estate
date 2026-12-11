@@ -1141,28 +1141,29 @@ impl KnowledgeEngine {
 
     /// Is the endpoint's stamped epoch its live one? An owner endpoint (a shape's node, or the
     /// document that owns a link) is checked by the owner's liveness instead (its own epoch is not
-    /// known before the flip). A `control` endpoint has no epoch in estate.
-    fn epoch_ok(&self, ep: &Endpoint, owner: &str, graph: &dyn GraphRead) -> bool {
+    /// known before the flip). A `control` endpoint has no epoch in estate. A failed read is the
+    /// store's error, never a kept or dropped link (#754).
+    fn epoch_ok(&self, ep: &Endpoint, owner: &str, graph: &dyn GraphRead) -> anyhow::Result<bool> {
         if ep.engine == CONTROL_STORE {
-            return true;
+            return Ok(true);
         }
         if ep.engine == KNOWLEDGE_STORE
             && (ep.stable_id == owner
                 || parse_link_owner(owner).is_some_and(|(doc, _)| doc.0 == ep.stable_id))
         {
-            return true;
+            return Ok(true);
         }
         let sym = SymbolId(ep.stable_id.clone());
         let live = if ep.engine == KNOWLEDGE_STORE {
-            self.store.symbol_epoch(&sym).ok().flatten()
+            self.store.symbol_epoch(&sym)?
         } else {
-            match graph.get_node(&sym) {
-                Ok(Some(_)) => graph.symbol_epoch(&sym).ok().flatten(),
+            match graph.get_node(&sym)? {
+                Some(_) => graph.symbol_epoch(&sym)?,
                 // A code id the attached graph does not hold cannot be checked: keep it, unhydrated.
-                _ => return true,
+                None => return Ok(true),
             }
         };
-        live.unwrap_or(0) == ep.epoch
+        Ok(live.unwrap_or(0) == ep.epoch)
     }
 
     /// The typed neighbourhood of a node, filtered by `q.visible`, or `None` when the start node is
@@ -1292,8 +1293,8 @@ impl KnowledgeEngine {
                         if !deps_ok {
                             continue;
                         }
-                        if !self.epoch_ok(&e.source, &e.owner, graph)
-                            || !self.epoch_ok(&e.target, &e.owner, graph)
+                        if !self.epoch_ok(&e.source, &e.owner, graph)?
+                            || !self.epoch_ok(&e.target, &e.owner, graph)?
                         {
                             continue;
                         }

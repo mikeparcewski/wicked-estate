@@ -899,7 +899,7 @@ impl MemoryEngine {
             RecallMode::Hybrid,
             &Facets::default(),
         )?;
-        Ok(self.pack_recalled(cands, token_budget))
+        self.pack_recalled(cands, token_budget)
     }
 
     /// Single-retriever recall for benchmarking the hybrid uplift (PR-14). Not the production path.
@@ -913,7 +913,7 @@ impl MemoryEngine {
         mode: RecallMode,
     ) -> wicked_estate_core::Result<Vec<Recalled>> {
         let cands = self.ranked_candidates(query, scope, seeds, now, mode, &Facets::default())?;
-        Ok(self.pack_recalled(cands, token_budget))
+        self.pack_recalled(cands, token_budget)
     }
 
     /// **Un-budget-capped ranked recall (T-Y-RANKED).** Return the top-`k` recall candidates in
@@ -944,33 +944,11 @@ impl MemoryEngine {
             self.ranked_candidates(query, scope, seeds, now, mode, &Facets::default())?;
         // Shared recall order, with no token cap or Working eviction.
         cands.sort_by(|a, b| a.rank_cmp(b, self.alpha));
-        Ok(cands
+        cands
             .into_iter()
             .take(k)
-            .map(|c| {
-                let score = c.final_score(self.alpha);
-                let mem = self
-                    .store
-                    .get_node(&c.id)
-                    .ok()
-                    .flatten()
-                    .and_then(|n| Memory::from_node(&n));
-                let scope = mem
-                    .as_ref()
-                    .map(|m| m.scope.as_path().to_string())
-                    .unwrap_or_default();
-                let (kind, created_at) = mem.map_or((None, 0), |m| (Some(m.kind), m.created_at));
-                Recalled {
-                    id: c.id,
-                    content: c.content,
-                    tier: c.tier,
-                    score,
-                    scope,
-                    kind,
-                    created_at,
-                }
-            })
-            .collect())
+            .map(|c| self.recalled(c))
+            .collect()
     }
 
     /// The shared recall candidate-generation + rerank + scope/facet-filter seam (the pre-assembly
@@ -1089,35 +1067,37 @@ impl MemoryEngine {
         &self,
         cands: Vec<Candidate>,
         token_budget: usize,
-    ) -> Vec<Recalled> {
+    ) -> wicked_estate_core::Result<Vec<Recalled>> {
         budget_pack(cands, token_budget, self.alpha)
             .into_iter()
-            .map(|c| {
-                let score = c.final_score(self.alpha);
-                // Recover the item's own scope for S4 attribution. The node was already
-                // hydrated in ranked_candidates; a second get_node is a cheap pk lookup.
-                let mem = self
-                    .store
-                    .get_node(&c.id)
-                    .ok()
-                    .flatten()
-                    .and_then(|n| Memory::from_node(&n));
-                let scope = mem
-                    .as_ref()
-                    .map(|m| m.scope.as_path().to_string())
-                    .unwrap_or_default();
-                let (kind, created_at) = mem.map_or((None, 0), |m| (Some(m.kind), m.created_at));
-                Recalled {
-                    id: c.id,
-                    content: c.content,
-                    tier: c.tier,
-                    score,
-                    scope,
-                    kind,
-                    created_at,
-                }
-            })
+            .map(|c| self.recalled(c))
             .collect()
+    }
+
+    /// One recalled candidate as a [`Recalled`], with the item's own scope recovered for S4
+    /// attribution. The node was already hydrated in `ranked_candidates`; a second `get_node` is a
+    /// cheap pk lookup. A failed read is the store's error, never an item with a blank scope, no
+    /// kind and `created_at` 0 (#754); a node that is gone or not a memory still maps blank.
+    fn recalled(&self, c: Candidate) -> wicked_estate_core::Result<Recalled> {
+        let score = c.final_score(self.alpha);
+        let mem = self
+            .store
+            .get_node(&c.id)?
+            .and_then(|n| Memory::from_node(&n));
+        let scope = mem
+            .as_ref()
+            .map(|m| m.scope.as_path().to_string())
+            .unwrap_or_default();
+        let (kind, created_at) = mem.map_or((None, 0), |m| (Some(m.kind), m.created_at));
+        Ok(Recalled {
+            id: c.id,
+            content: c.content,
+            tier: c.tier,
+            score,
+            scope,
+            kind,
+            created_at,
+        })
     }
 }
 
@@ -2164,7 +2144,7 @@ mod tests {
                 &intent,
             )
             .unwrap();
-        let out = eng.pack_recalled(cands, 4000);
+        let out = eng.pack_recalled(cands, 4000).unwrap();
 
         let bodies: Vec<&String> = out.iter().map(|r| &r.content).collect();
         assert!(

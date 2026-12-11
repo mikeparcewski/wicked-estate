@@ -102,14 +102,20 @@ pub(crate) fn parse_visible(id: &Value, args: &Value) -> Result<Visible, Value> 
     }
 }
 
-pub(crate) fn fetch_epochs(store: &dyn GraphRead, ids: &[String]) -> HashMap<String, u64> {
+/// The live epoch of each code id the attached graph holds (an id it does not hold is left out).
+/// A failed read is the store's error: a write never lands with an endpoint epoch silently
+/// missing (#754).
+pub(crate) fn fetch_epochs(
+    store: &dyn GraphRead,
+    ids: &[String],
+) -> wicked_estate_core::Result<HashMap<String, u64>> {
     let mut epochs = HashMap::new();
     for sym_id in ids {
-        if let Ok(Some(epoch)) = store.symbol_epoch(&SymbolId(sym_id.clone())) {
+        if let Some(epoch) = store.symbol_epoch(&SymbolId(sym_id.clone()))? {
             epochs.insert(sym_id.clone(), epoch);
         }
     }
-    epochs
+    Ok(epochs)
 }
 
 fn dispatch_forget(id: &Value, args: &Value, knowledge: &mut dyn KnowledgeApi) -> Value {
@@ -409,7 +415,15 @@ fn dispatch_relate_code(
             .collect(),
         _ => return json_rpc_error(id, -32602, "code_ids required (non-empty)"),
     };
-    let symbol_epochs = fetch_epochs(store, &code_ids);
+    let symbol_epochs = match fetch_epochs(store, &code_ids) {
+        Ok(epochs) => epochs,
+        Err(e) => {
+            return ok_resp(
+                id,
+                json!({"content":[{"type":"text","text":e.to_string()}],"isError":true}),
+            );
+        }
+    };
     match knowledge.relate_code(&kid, &code_ids, &symbol_epochs) {
         Ok(n) => mcp_result(id, json!({"xedge_count": n})),
         Err(e) => ok_resp(

@@ -208,19 +208,10 @@ impl<'a, H: GraphRead + ?Sized> OverlayReader<'a, H> {
     /// Keep an xedge row only if its stamped endpoint epochs match the LIVE epochs (fail-closed on
     /// inequality, loud). The cross-store endpoint is whichever end is NOT the home id being expanded;
     /// both ends are validated so neither a stale source nor a stale target resolves (DEC-X6.3).
-    fn epoch_valid(&self, row: &XEdge) -> bool {
+    /// A failed epoch read is the store's error, never a silently dropped row (#754).
+    fn epoch_valid(&self, row: &XEdge) -> Result<bool> {
         for end in [&row.source, &row.target] {
-            let live = match self.live_epoch(&end.engine, &SymbolId(end.stable_id.clone())) {
-                Ok(v) => v,
-                Err(_) => {
-                    // A read error on the epoch is treated as "cannot prove fresh" ⇒ drop, loud.
-                    eprintln!(
-                        "XEDGE-STALE-EPOCH: edge to {}:{} dropped (epoch read failed; prune queued)",
-                        end.engine, end.stable_id
-                    );
-                    return false;
-                }
-            };
+            let live = self.live_epoch(&end.engine, &SymbolId(end.stable_id.clone()))?;
             match live {
                 Some(live_epoch) if live_epoch == end.epoch => {}
                 Some(live_epoch) => {
@@ -228,18 +219,18 @@ impl<'a, H: GraphRead + ?Sized> OverlayReader<'a, H> {
                         "XEDGE-STALE-EPOCH: edge to {}:{} dropped (row gen={}, live gen={} — id reused; prune queued)",
                         end.engine, end.stable_id, end.epoch, live_epoch
                     );
-                    return false;
+                    return Ok(false);
                 }
                 None => {
                     eprintln!(
                         "XEDGE-STALE-EPOCH: edge to {}:{} dropped (no live node; prune queued)",
                         end.engine, end.stable_id
                     );
-                    return false;
+                    return Ok(false);
                 }
             }
         }
-        true
+        Ok(true)
     }
 
     /// The epoch-validated xedge rows touching `(engine, id)` in direction `dir` whose rel is in
@@ -258,7 +249,13 @@ impl<'a, H: GraphRead + ?Sized> OverlayReader<'a, H> {
                 r
             }
         };
-        Ok(rows.into_iter().filter(|r| self.epoch_valid(r)).collect())
+        let mut valid = Vec::with_capacity(rows.len());
+        for row in rows {
+            if self.epoch_valid(&row)? {
+                valid.push(row);
+            }
+        }
+        Ok(valid)
     }
 
     /// The cross-store dependents of `id` (home engine = `self.home_engine`): xedge rows whose TARGET

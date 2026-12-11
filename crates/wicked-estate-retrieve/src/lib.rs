@@ -515,8 +515,7 @@ impl RetrievalTool for SearchEntity {
                 any(&exact_query)? || any(&text_query)?
             });
         let miss = if !resolves {
-            let found =
-                suggest::suggest(store, &name_val, suggest::SUGGEST_K_DEFAULT).unwrap_or_default();
+            let found = suggest::suggest(store, &name_val, suggest::SUGGEST_K_DEFAULT)?;
             diag.push(suggest::name_miss_diagnostic(&name_val, &found.0));
             Some(found)
         } else {
@@ -918,8 +917,7 @@ impl RetrievalTool for TraverseGraph {
         // connects to it". The reply says `resolved: false` with ranked suggestions.
         let miss = !start_resolved && subgraph.nodes.is_empty() && subgraph.edges.is_empty();
         let miss_suggestions = if miss {
-            let found =
-                suggest::suggest(store, &id_str, suggest::SUGGEST_K_DEFAULT).unwrap_or_default();
+            let found = suggest::suggest(store, &id_str, suggest::SUGGEST_K_DEFAULT)?;
             diag.push(suggest::name_miss_diagnostic(&id_str, &found.0));
             Some(found)
         } else {
@@ -1144,8 +1142,7 @@ impl RetrievalTool for Path {
             } else {
                 to
             };
-            let (found, truncated) =
-                suggest::suggest(store, operand, suggest::SUGGEST_K_DEFAULT).unwrap_or_default();
+            let (found, truncated) = suggest::suggest(store, operand, suggest::SUGGEST_K_DEFAULT)?;
             diag.push(format!(
                 "Path: the '{}' operand '{}' matched no symbol name and no live node id — \
                  this is an unresolved input, not a proven absence",
@@ -1506,7 +1503,7 @@ impl RetrievalTool for BlastRadius {
         // Compact summary (Deliverable 4): counts by kind, top files by member count, and
         // (best-effort) top members by personalized PageRank seeded on the start symbol.
         let dependent_refs: Vec<&Node> = dependent_nodes.iter().collect();
-        let summary = blast_summary(store, &starts, &dependent_refs)?;
+        let summary = blast_summary(store, &starts, &dependent_refs, &mut diag)?;
 
         // Confidence stats over the dependency evidence (above): min, and an average summed in
         // f64, exactly as the CLI's `EdgeConfidence` states it.
@@ -1601,8 +1598,7 @@ impl RetrievalTool for BlastRadius {
         // statement about a resolved symbol — is replaced by the `NAME-MISS:` line.
         let miss = start_nodes.is_empty() && total_dependents == 0;
         let miss_suggestions = if miss {
-            let found =
-                suggest::suggest(store, &id_str, suggest::SUGGEST_K_DEFAULT).unwrap_or_default();
+            let found = suggest::suggest(store, &id_str, suggest::SUGGEST_K_DEFAULT)?;
             diag.push(suggest::name_miss_diagnostic(&id_str, &found.0));
             // Calls to the name the resolver could not bind are potential dependents even when
             // no symbol holds the name: the coverage note stays, or the miss would hide them.
@@ -1662,12 +1658,14 @@ const BLAST_SUMMARY_TOP_N: usize = 10;
 ///   "top_by_pagerank": [ { "symbol": "…", "name": "…", "score": 0.12 }, … ] }  // ≤ N, optional
 /// ```
 /// `top_by_pagerank` is best-effort: personalized PageRank is seeded on the changed symbol, then
-/// filtered to the dependent set. It is omitted (absent) only if ranking errors; an empty graph
-/// yields an empty array. Counts are exact over the resolved dependents.
+/// filtered to the dependent set. It is omitted (absent) only if ranking errors, and then a
+/// `RANKING-UNAVAILABLE:` line in `diag` names the error (#754); an empty graph yields an empty
+/// array. Counts are exact over the resolved dependents.
 fn blast_summary(
     store: &dyn GraphRead,
     starts: &[SymbolId],
     dependents: &[&wicked_estate_core::Node],
+    diag: &mut Vec<String>,
 ) -> Result<Value> {
     use std::collections::BTreeMap;
 
@@ -1717,8 +1715,12 @@ fn blast_summary(
             Value::Array(list)
         }
         // Ranking is an enrichment, not load-bearing: degrade to absent rather than failing the
-        // whole tool (R1) if PageRank errors.
-        Err(_) => Value::Null,
+        // whole tool (R1) if PageRank errors, and say why (#754). The store's error text carries
+        // no URL or credentials (the drivers' errors name the failure, not the connection).
+        Err(e) => {
+            diag.push(format!("RANKING-UNAVAILABLE: {e}"));
+            Value::Null
+        }
     };
 
     let mut summary = serde_json::Map::new();
@@ -1950,8 +1952,7 @@ impl RetrievalTool for Lineage {
         // dependencies" for a name the graph does not hold reads as "depends on nothing".
         let miss = !start_resolved && dependencies.is_empty();
         let miss_suggestions = if miss {
-            let found =
-                suggest::suggest(store, &id_str, suggest::SUGGEST_K_DEFAULT).unwrap_or_default();
+            let found = suggest::suggest(store, &id_str, suggest::SUGGEST_K_DEFAULT)?;
             diag.push(suggest::name_miss_diagnostic(&id_str, &found.0));
             Some(found)
         } else {
@@ -2845,8 +2846,7 @@ impl RetrievalTool for ContextPack {
                         seeds.push(node.symbol.clone());
                     }
                     if seeds.is_empty() {
-                        let found = suggest::suggest(store, name, suggest::SUGGEST_K_DEFAULT)
-                            .unwrap_or_default();
+                        let found = suggest::suggest(store, name, suggest::SUGGEST_K_DEFAULT)?;
                         diag.push(suggest::name_miss_diagnostic(name, &found.0));
                         name_miss = Some((name.to_string(), found.0, found.1));
                     }
