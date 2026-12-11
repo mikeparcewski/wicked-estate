@@ -670,6 +670,28 @@ pub const COMMANDS: &[Command] = &[
             ],
         ),
     },
+    // Dispatched before the store spec resolves (D1/D2): the target is WICKED_STORE_URL alone,
+    // so the row owns no --db. `--to-env` says so on the command line; the arm refuses a run
+    // without it (a switch cannot be a Required rule), so an exported URL is never written to
+    // by accident.
+    Command {
+        name: "migrate",
+        spec: ruled(
+            &[Operand {
+                name: "store",
+                ty: Ty::OneOf(&["memory", "knowledge", "xedge"]),
+                required: true,
+            }],
+            &[
+                str_flag("from"),
+                switch("to-env"),
+                switch("dry-run"),
+                Flag::new("on-conflict", Ty::OneOf(&["fail", "skip"])).inline(),
+                JSON,
+            ],
+            &[Rule::Required("from")],
+        ),
+    },
     // D-5 admin path: install a Postgres extension the team store detects at open. Run as an
     // admin role (a superuser, or a role with CREATE on the database), outside the app.
     Command {
@@ -1426,6 +1448,12 @@ mod tests {
             "the early `convert` dispatch no longer checks its row"
         );
         arms.push("convert");
+        // And `migrate`, whose target is WICKED_STORE_URL alone (D1/D2).
+        assert!(
+            main.contains(r#"cli_flags::parse("migrate", rest, "")"#),
+            "the early `migrate` dispatch no longer checks its row"
+        );
+        arms.push("migrate");
         for arm in &arms {
             assert!(
                 lookup(arm).is_some() || crate::tool_bridge::lookup(arm).is_some(),

@@ -150,6 +150,67 @@ ones closed after 60 s), shared by every store it opens there. Statements see
 their store's schema only: `search_path` is that schema, then `pg_temp`, without
 `public`.
 
+## Moving local stores into the team store (`wicked-estate migrate`)
+
+Memory and knowledge cannot be rebuilt from source: memories were witnessed or
+told, and knowledge notes and approved proposals were written by hand. One
+command copies each local store into its team schema, with nothing lost. Code
+graphs are not migrated: index each repo into its team schema instead.
+
+```bash
+export WICKED_STORE_URL="postgres://…/wicked_estate?schema=estate_memory"
+wicked-estate migrate memory    --from ~/.wicked/memory.db    --to-env --dry-run
+wicked-estate migrate memory    --from ~/.wicked/memory.db    --to-env
+export WICKED_STORE_URL="postgres://…/wicked_estate?schema=estate_knowledge"
+wicked-estate migrate knowledge --from ~/.wicked/knowledge.db --to-env
+export WICKED_STORE_URL="postgres://…/wicked_estate?schema=estate_xedge"
+wicked-estate migrate xedge     --from ~/.wicked/xedge.db     --to-env
+```
+
+- **Target.** Only `WICKED_STORE_URL`, which must be a `postgres://` URL with
+  `?schema=`. Point it at the schema the team MCP server opens for that store
+  (`WICKED_MEMORY_DB`, `WICKED_KNOWLEDGE_DB`, `WICKED_XEDGE_DB`). The target opens
+  as any writable team store does, so the first run creates the schema (see the
+  grants above). Output shows the target as `postgres://… schema <name>`, never
+  the URL. A schema named for another store kind under the naming rule is refused.
+- **Source.** One local file per run, opened read-only and never written. These
+  sources are refused: a store with code-graph rows, a store whose text was
+  written before secret redaction (run `wicked-estate redact-store` on it first),
+  and a store holding the other engine's node kinds.
+- **What is copied.** For memory and knowledge: every node of every kind
+  (including the `ksource` data-source manifests and the `kapply` approval
+  journals), every edge and embedding, and each node's symbol epoch. The copy is
+  one transaction that holds the store's writer lock. For xedge: every plain and
+  typed row with its epochs, in one transaction. memory's `.memext` index is not
+  copied, because a store many hosts share keeps none.
+- **Order: memory, then knowledge, then xedge.** An approval that was in flight
+  locally (a `kapply` journal) is copied as it is. The team MCP server's start-up
+  sweep then completes it or rolls it back, by the proposal's state in the team
+  memory store. If memory is not there yet, the sweep rolls back approvals that
+  were already approved.
+- **Conflict rule.** Suppose the target already holds an id. With identical
+  content, the row is skipped and counted. With different content (for a node,
+  this includes its symbol epoch), the run fails and writes nothing. This also
+  applies to a node id the target held before and then deleted. The run lists
+  the ids, never the content. `--on-conflict skip` keeps the target's version of
+  each conflicting row and copies the rest. Deterministic ids, such as a
+  proposal's, follow the same rule.
+- **Re-runs and merges.** A re-run copies nothing and reports each row as
+  identical. To merge several engineers' stores, run once per engineer's store
+  into the same target: rows they share with identical content are copied once,
+  and a row they changed differently is a conflict that stops the second run.
+- **Verification.** After the commit, the run reads the target back. For each
+  kind, it compares the row count and a sha256 of the source's rows with the
+  same rows in the target. `--json` prints the summary as one JSON document.
+  Exit codes: 0 copied and verified, 2 conflicts (nothing written), 3 the
+  read-back differs. `--dry-run` reports the counts and the conflicts and writes
+  nothing. An absent target schema counts as empty, and the exit code is the
+  code the real run would return.
+- **Known limit.** Cross-edges to code symbols carry the local graph's symbol
+  epoch. A re-indexed team graph starts every symbol at epoch 0, so a link
+  whose code epoch was above 0 reads as stale until it is written again. The
+  xedge run counts those rows.
+
 ## What team mode covers today (honest matrix)
 
 | Surface | Team mode | Notes |

@@ -246,6 +246,36 @@ impl PgXedgeStore {
         let n: i64 = rt_block(sqlx::query_scalar(&sql).fetch_one(&inner.pool)).map_err(pg_err)?;
         Ok(n as u64)
     }
+    /// Write `plain` and `typed` rows in ONE transaction (`wicked-estate migrate`): all land or
+    /// none. Every row is checked first, as [`XedgeWrite::put_edge`] and
+    /// [`XedgeWrite::put_typed`] check it; each insert replaces on its key as they do.
+    pub fn put_all(&self, plain: &[XEdge], typed: &[TypedXEdge]) -> Result<()> {
+        for e in plain {
+            check_confidence(e.confidence)?;
+        }
+        for e in typed {
+            check_typed(e)?;
+            check_confidence(e.confidence)?;
+        }
+        if plain.is_empty() && typed.is_empty() {
+            return Ok(());
+        }
+        let (plain, typed) = (plain.to_vec(), typed.to_vec());
+        self.write(
+            |_| true,
+            move |c, inner| {
+                Box::pin(async move {
+                    for e in &plain {
+                        upsert_plain(&mut *c, inner, e).await?;
+                    }
+                    for e in &typed {
+                        upsert_typed(&mut *c, inner, e).await?;
+                    }
+                    Ok(())
+                })
+            },
+        )
+    }
 }
 
 /// SQLite stores a NaN confidence as NULL, which the `NOT NULL` column refuses; Postgres would keep
@@ -256,6 +286,32 @@ fn check_confidence(confidence: f32) -> Result<()> {
             "xedge: confidence is NaN; it must be a number".into(),
         ));
     }
+    Ok(())
+}
+
+async fn upsert_plain(
+    c: &mut sqlx::PgConnection,
+    inner: &Inner,
+    edge: &XEdge,
+) -> std::result::Result<(), sqlx::Error> {
+    let sql = format!(
+        "INSERT INTO {} ({PLAIN_COLS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         ON CONFLICT (src_engine, src_id, src_epoch, tgt_engine, tgt_id, tgt_epoch, rel)
+         DO UPDATE SET confidence = EXCLUDED.confidence, provenance = EXCLUDED.provenance",
+        inner.t("xedges")
+    );
+    sqlx::query(&sql)
+        .bind(&edge.source.engine)
+        .bind(&edge.source.stable_id)
+        .bind(edge.source.epoch as i64)
+        .bind(&edge.target.engine)
+        .bind(&edge.target.stable_id)
+        .bind(edge.target.epoch as i64)
+        .bind(&edge.rel)
+        .bind(edge.confidence as f64)
+        .bind(&edge.provenance)
+        .execute(c)
+        .await?;
     Ok(())
 }
 
@@ -302,29 +358,10 @@ impl XedgeWrite for PgXedgeStore {
     fn put_edge(&self, edge: &XEdge) -> Result<()> {
         check_confidence(edge.confidence)?;
         let edge = edge.clone();
-        self.write(|_| true, move |c, inner| {
-            Box::pin(async move {
-                let sql = format!(
-                    "INSERT INTO {} ({PLAIN_COLS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-                     ON CONFLICT (src_engine, src_id, src_epoch, tgt_engine, tgt_id, tgt_epoch, rel)
-                     DO UPDATE SET confidence = EXCLUDED.confidence, provenance = EXCLUDED.provenance",
-                    inner.t("xedges")
-                );
-                sqlx::query(&sql)
-                    .bind(&edge.source.engine)
-                    .bind(&edge.source.stable_id)
-                    .bind(edge.source.epoch as i64)
-                    .bind(&edge.target.engine)
-                    .bind(&edge.target.stable_id)
-                    .bind(edge.target.epoch as i64)
-                    .bind(&edge.rel)
-                    .bind(edge.confidence as f64)
-                    .bind(&edge.provenance)
-                    .execute(c)
-                    .await?;
-                Ok(())
-            })
-        })
+        self.write(
+            |_| true,
+            move |c, inner| Box::pin(async move { upsert_plain(c, inner, &edge).await }),
+        )
     }
 
     fn len(&self) -> Result<u64> {
@@ -602,6 +639,30 @@ impl XedgeRead for PgXedgeReader {
         );
         let rows =
             rt_block(sqlx::query(&sql).bind(owner).fetch_all(&inner.pool)).map_err(pg_err)?;
+        rows.iter()
+            .map(|r| row_to_typed(r).map_err(pg_err))
+            .collect()
+    }
+    fn all_edges(&self) -> Result<Vec<XEdge>> {
+        let inner = &*self.inner;
+        let sql = format!(
+            "SELECT {PLAIN_COLS} FROM {} \
+             ORDER BY src_engine, src_id, src_epoch, tgt_engine, tgt_id, tgt_epoch, rel",
+            inner.t("xedges")
+        );
+        let rows = rt_block(sqlx::query(&sql).fetch_all(&inner.pool)).map_err(pg_err)?;
+        rows.iter()
+            .map(|r| row_to_plain(r).map_err(pg_err))
+            .collect()
+    }
+
+    fn all_typed(&self) -> Result<Vec<TypedXEdge>> {
+        let inner = &*self.inner;
+        let sql = format!(
+            "SELECT {TYPED_COLS} FROM {} {ORDER_TYPED}",
+            inner.t("typed_xedges")
+        );
+        let rows = rt_block(sqlx::query(&sql).fetch_all(&inner.pool)).map_err(pg_err)?;
         rows.iter()
             .map(|r| row_to_typed(r).map_err(pg_err))
             .collect()

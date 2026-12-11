@@ -2012,6 +2012,71 @@ impl PostgresStore {
         }
         Ok(out)
     }
+
+    // ── Symbol epochs for `wicked-estate migrate` (D1) ────────────────────────────────────────
+
+    /// The `symbol_gen` row of each of `ids` that has one, live node or not: `(gen, had_node)`.
+    /// A row with `had_node` and no live node is an id this store held before; a copy that wrote
+    /// a node under it would revive cross-edges stamped for the old node.
+    pub fn symbol_gens(
+        &self,
+        ids: &[SymbolId],
+    ) -> Result<std::collections::HashMap<SymbolId, (u64, bool)>> {
+        let syms: Vec<String> = ids.iter().map(|i| i.0.clone()).collect();
+        let mut h = self.conn()?;
+        let rows = rt_block(
+            sqlx::query("SELECT symbol, gen, had_node FROM symbol_gen WHERE symbol = ANY($1)")
+                .bind(&syms)
+                .fetch_all(h.as_conn()),
+        )
+        .map_err(st)?;
+        let mut out = std::collections::HashMap::with_capacity(rows.len());
+        for r in &rows {
+            let symbol: String = r.try_get("symbol").map_err(st)?;
+            let gen_: i64 = r.try_get("gen").map_err(st)?;
+            let had: i64 = r.try_get("had_node").map_err(st)?;
+            out.insert(SymbolId(symbol), (gen_ as u64, had == 1));
+        }
+        Ok(out)
+    }
+
+    /// Set each symbol's epoch to the given value (a node another store wrote under it, copied
+    /// with the epoch its cross-edges are stamped with). Rides the open batch.
+    pub fn set_symbol_gens(&mut self, gens: &[(SymbolId, u64)]) -> Result<()> {
+        if gens.is_empty() {
+            return Ok(());
+        }
+        let syms: Vec<String> = gens.iter().map(|(s, _)| s.0.clone()).collect();
+        let values: Vec<i64> = gens.iter().map(|(_, g)| *g as i64).collect();
+        let mut h = self.conn()?;
+        rt_block(
+            sqlx::query(
+                "INSERT INTO symbol_gen(symbol, gen, had_node) \
+                 SELECT s, g, 1 FROM unnest($1::text[], $2::bigint[]) AS u(s, g) \
+                 ON CONFLICT(symbol) DO UPDATE SET gen = EXCLUDED.gen, had_node = 1",
+            )
+            .bind(&syms)
+            .bind(&values)
+            .execute(h.as_conn()),
+        )
+        .map_err(st)?;
+        Ok(())
+    }
+}
+
+/// Whether `schema` exists on the team database at `url`. A dry run (`wicked-estate migrate
+/// --dry-run`) asks before its read-only open, so an absent target reads as empty instead of
+/// being created.
+pub fn schema_exists(url: &str, schema: &crate::PgSchema) -> Result<bool> {
+    let pool = shared_pool(url)?;
+    rt_block(
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1)",
+        )
+        .bind(schema.name())
+        .fetch_one(&pool),
+    )
+    .map_err(st)
 }
 
 /// `blob` as `dim` little-endian f32s, or `None` when its length is not `dim * 4` (a corrupt
