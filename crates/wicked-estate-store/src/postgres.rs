@@ -2178,6 +2178,96 @@ impl PostgresStore {
         }
         Ok(())
     }
+
+    /// Insert `nodes` the store has never held (`wicked-estate migrate`), [`MIGRATE_CHUNK`] nodes
+    /// per statement, leaving the store as [`GraphWrite::upsert_nodes`] would for a symbol it never
+    /// held: a `symbol_gen` marker (gen 0, `had_node`), the node's one contribution in
+    /// `node_files` (so it is the preferred one), and the `nodes` row projected from it. Insert
+    /// only: a symbol the store holds or held (a live node, a contribution, or a `had_node`
+    /// marker, written since the copy was planned) fails the call, and the caller's batch, which
+    /// this rides, rolls back. Never replaces a node or bumps an epoch. Four statements per chunk,
+    /// where `upsert_nodes` makes five round trips per node.
+    pub fn insert_new_nodes(&mut self, nodes: &[Node]) -> Result<()> {
+        let nodes =
+            &*wicked_estate_core::redact::scrub_all(nodes, wicked_estate_core::redact::scrub_node);
+        let mut seen = std::collections::HashSet::with_capacity(nodes.len());
+        if let Some(n) = nodes.iter().find(|n| !seen.insert(&n.symbol.0)) {
+            return Err(Error::Invalid(format!(
+                "insert_new_nodes: symbol {} is listed twice",
+                n.symbol.0
+            )));
+        }
+        let mut h = self.conn()?;
+        for chunk in nodes.chunks(MIGRATE_CHUNK) {
+            let mut cols: [Vec<String>; 7] = Default::default();
+            let mut is_def = Vec::with_capacity(chunk.len());
+            for n in chunk {
+                cols[0].push(n.symbol.0.clone());
+                cols[1].push(n.name.clone());
+                cols[2].push(serde_json::to_string(&n.kind)?);
+                cols[3].push(n.language.0.clone());
+                cols[4].push(n.location.file.clone());
+                cols[5].push(serde_json::to_string(n)?);
+                cols[6].push(n.scope.as_path());
+                // As upsert_nodes: 0 for a declaration contribution, 1 otherwise.
+                is_def.push(if n.is_declaration() { 0i64 } else { 1 });
+            }
+            let held = rt_block(async {
+                // A first sight, or a marker with no node ever (upsert_nodes sets had_node
+                // and keeps gen); a had_node marker is not affected, so the count catches it.
+                let marked = sqlx::query(
+                    "INSERT INTO symbol_gen(symbol, gen, had_node) \
+                     SELECT s, 0, 1 FROM unnest($1::text[]) AS u(s) \
+                     ON CONFLICT(symbol) DO UPDATE SET had_node = 1 \
+                     WHERE symbol_gen.had_node = 0",
+                )
+                .bind(&cols[0])
+                .execute(h.as_conn())
+                .await?
+                .rows_affected();
+                let contributed: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM node_files WHERE symbol = ANY($1::text[])",
+                )
+                .bind(&cols[0])
+                .fetch_one(h.as_conn())
+                .await?;
+                let filed = sqlx::query(
+                    "INSERT INTO node_files(symbol, file, is_def, data) \
+                     SELECT * FROM unnest($1::text[], $2::text[], $3::bigint[], $4::text[]) \
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(&cols[0])
+                .bind(&cols[4])
+                .bind(&is_def)
+                .bind(&cols[5])
+                .execute(h.as_conn())
+                .await?
+                .rows_affected();
+                let inserted = sqlx::query(
+                    "INSERT INTO nodes(symbol, name, kind, language, file, data, scope) \
+                     SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], \
+                                          $5::text[], $6::text[], $7::text[]) \
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(&cols[0])
+                .bind(&cols[1])
+                .bind(&cols[2])
+                .bind(&cols[3])
+                .bind(&cols[4])
+                .bind(&cols[5])
+                .bind(&cols[6])
+                .execute(h.as_conn())
+                .await?
+                .rows_affected();
+                // The fewest inserted at any step: a symbol held at any one of them is held.
+                let fresh = (chunk.len() as u64).saturating_sub(contributed as u64);
+                Ok::<u64, sqlx::Error>(marked.min(fresh).min(filed).min(inserted))
+            })
+            .map_err(st)?;
+            held_since_plan("node", chunk.len(), held)?;
+        }
+        Ok(())
+    }
 }
 
 /// Rows per statement of a whole-store copy's batch inserts (`wicked-estate migrate`): one round

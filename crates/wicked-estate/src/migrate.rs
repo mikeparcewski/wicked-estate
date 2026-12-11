@@ -783,10 +783,11 @@ mod imp {
                 .chain(rows.deleted.iter().filter(|(id, _)| new(3, &id.0)).cloned())
                 .collect();
             let write = |s: &mut PostgresStore| -> wicked_estate_core::Result<()> {
-                s.upsert_nodes(&nodes)?;
+                // Insert only, in chunks: a row another writer (knowledge `relate` and `write`
+                // take no writer lock) added since the plan fails the run instead of being
+                // replaced, and the lock is held for a few statements per chunk, not per row.
+                s.insert_new_nodes(&nodes)?;
                 s.set_symbol_gens(&epochs)?;
-                // Insert only, in chunks: a row another writer (knowledge `relate` takes no
-                // writer lock) added since the plan fails the run instead of being replaced.
                 s.insert_new_edges(&edges)?;
                 s.insert_new_embeddings(&vectors)?;
                 if !target_had_nodes && !nodes.is_empty() {

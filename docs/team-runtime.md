@@ -193,14 +193,16 @@ wicked-estate migrate xedge     --from ~/.wicked/xedge.db     --to-env
   a store holding the other engine's node kinds, and a store with an embedding
   row that does not decode (copying would drop it). Every row is read in one
   snapshot, so a local server writing the file meanwhile cannot split the copy.
-  A target holding a code graph is refused whatever its schema is named.
+  A memory or knowledge target holding a code graph is refused whatever its
+  schema is named. An xedge target is checked by its schema name only (see the
+  known limits below).
 - **What is copied.** For memory and knowledge: every node of every kind
   (including the `ksource` data-source manifests and the `kapply` approval
   journals), every edge and embedding, each node's symbol epoch, and the epoch
   of each id the source deleted (so a node written again under that id on the
   team store starts past it, and links stamped for the deleted node stay stale;
   a deleted id the target holds a live node under keeps the target's node). The
-  copy is one transaction that holds the store's writer lock. Edges and
+  copy is one transaction that holds the store's writer lock. Nodes, edges and
   embeddings are inserted only: if one to copy appeared in the target since the
   run read it (knowledge `relate` and `write` take no writer lock), the run
   fails and writes nothing, and the team's row stays as it was. For xedge: every
@@ -237,10 +239,14 @@ wicked-estate migrate xedge     --from ~/.wicked/xedge.db     --to-env
   `--dry-run` reports the counts and the conflicts and writes nothing. An absent
   target schema, or one with no tables yet, counts as empty, and the exit code
   is the code the real run would return.
-- **Known limit.** Cross-edges to code symbols carry the local graph's symbol
+- **Known limits.** Cross-edges to code symbols carry the local graph's symbol
   epoch. A re-indexed team graph starts every symbol at epoch 0, so a link
   whose code epoch was above 0 reads as stale until it is written again. The
-  xedge run counts those rows.
+  xedge run counts those rows. An xedge target is not checked for what its
+  schema holds: a schema named for another store kind is refused, but one with
+  another name (a code graph's, say) is opened as given and the xedge tables
+  are created in it. Point `WICKED_STORE_URL` at the schema the team MCP server
+  opens as `WICKED_XEDGE_DB`.
 
 ## What team mode covers today (honest matrix)
 
