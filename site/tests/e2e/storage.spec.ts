@@ -72,8 +72,9 @@ for (const vp of [{ width: 1440, height: 700 }, { width: 1280, height: 660 }, { 
     await page.waitForTimeout(450);
     const team = await boxes();
     expect(team, 'a cylinder moved when switching to team').toEqual(solo);
-    expect(await opacities('.sd-shared-db')).toEqual([1, 1, 1]);
-    expect(await opacities('.sd-box--local .cyl')).toEqual([0.22, 0.22, 0.22]);
+    // polled: on a slow runner the 0.3s fade may still be running after the wait above
+    await expect.poll(() => opacities('.sd-shared-db')).toEqual([1, 1, 1]);
+    await expect.poll(() => opacities('.sd-box--local .cyl')).toEqual([0.22, 0.22, 0.22]);
     expect(await sharedFit()).toEqual({ inside: true, apart: true });
     for (const set of [solo, team]) {
       for (let i = 1; i < set.length; i++) expect(set[i].l - set[i - 1].r, 'labels closer than 10px').toBeGreaterThanOrEqual(10);
