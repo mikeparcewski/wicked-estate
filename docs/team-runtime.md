@@ -186,10 +186,15 @@ wicked-estate migrate xedge     --from ~/.wicked/xedge.db     --to-env
   of each id the source deleted (so a node written again under that id on the
   team store starts past it, and links stamped for the deleted node stay stale;
   a deleted id the target holds a live node under keeps the target's node). The
-  copy is one transaction that holds the store's writer lock. For xedge: every
-  plain and typed row with its epochs, inserted in one transaction; if a row to
-  copy appeared in the target since the run read it, nothing is written. memory's
-  `.memext` index is not copied, because a store many hosts share keeps none.
+  copy is one transaction that holds the store's writer lock. Edges and
+  embeddings are inserted only: if one to copy appeared in the target since the
+  run read it (knowledge `relate` and `write` take no writer lock), the run
+  fails and writes nothing, and the team's row stays as it was. For xedge: every
+  plain and typed row with its epochs, read from the source in one snapshot and
+  inserted in one transaction, with the same insert-only rule. Rows go in
+  batches of 500 per statement, so the lock is held for the data, not one round
+  trip per row. memory's `.memext` index is not copied, because a store many
+  hosts share keeps none.
 - **Order: memory, then knowledge, then xedge.** An approval that was in flight
   locally (a `kapply` journal) is copied as it is. The team MCP server's start-up
   sweep then completes it or rolls it back, by the proposal's state in the team

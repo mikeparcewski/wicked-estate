@@ -14,7 +14,9 @@ use std::process::{Command, Output};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use wicked_estate_core::{GraphRead, SymbolId};
+use wicked_estate_core::{
+    Confidence, Edge, EdgeKind, GraphRead, GraphWrite, ResolutionTier, SymbolId,
+};
 use wicked_estate_knowledge::{
     ForgetTarget, KClass, KNode, KnowledgeEngine, SourceDoc, SourceGeneration, SourceSection,
 };
@@ -580,6 +582,15 @@ fn xedge_rows_migrate_with_their_epochs() {
         all_plain,
         "the team's rows stand"
     );
+    // More rows than one insert chunk land whole.
+    let many: Vec<XEdge> = (0..wicked_estate_store::postgres::MIGRATE_CHUNK * 2 + 1)
+        .map(|i| XEdge::about(format!("bulk-{i}"), "rust::billing::bulk", 0))
+        .collect();
+    w.put_all(&many, &[]).unwrap();
+    assert_eq!(
+        team.all_edges().unwrap().len(),
+        all_plain.len() + many.len()
+    );
 }
 
 #[test]
@@ -719,6 +730,69 @@ fn deleted_ids_carry_their_epoch_and_a_skipped_node_takes_its_rows_with_it() {
     let mut engine = KnowledgeEngine::with_backend(Box::new(pg_store(&url)), "team").unwrap();
     engine.write(&refund_note).unwrap();
     assert_eq!(pg_store(&url).symbol_epoch(&refund).unwrap(), Some(1));
+}
+
+/// The copy's edge and embedding writes insert only: a team row written after the run planned
+/// its key as absent (knowledge `relate` and `write` take no writer lock) fails the run and stays
+/// as the team wrote it; a higher-confidence source edge never replaces it. Rows are written in
+/// chunks, so a copy larger than one chunk lands whole.
+#[test]
+fn the_copy_never_replaces_a_team_row_written_since_the_plan() {
+    let Some(bare) = base_url() else {
+        eprintln!("migrate_pg_cli: TEST_POSTGRES_URL not set — skipping");
+        return;
+    };
+    let url = url_for(&bare, &schema("knowledge", "i"));
+    let edge = |from: &str, to: &str, confidence: f32| {
+        let mut e = Edge::new(
+            SymbolId(from.into()),
+            SymbolId(to.into()),
+            EdgeKind::Other("precedes".into()),
+            ResolutionTier::Parsed,
+            "test",
+        );
+        e.confidence = Confidence::new(confidence);
+        e
+    };
+    let mut team = pg_store(&url);
+    team.upsert_edges(&[edge("a", "b", 0.5)]).unwrap();
+    team.set_embedding(&SymbolId("a".into()), &[1.0, 0.0])
+        .unwrap();
+    let edges_before = sorted_edges(&team);
+    let vectors_before = team.all_embeddings().unwrap();
+
+    let mut copy = pg_store(&url);
+    copy.begin_batch().unwrap();
+    let err = copy
+        .insert_new_edges(&[edge("c", "d", 0.9), edge("a", "b", 0.9)])
+        .unwrap_err();
+    assert!(err.to_string().contains("nothing was written"), "{err}");
+    copy.rollback_batch().unwrap();
+    copy.begin_batch().unwrap();
+    let held = (SymbolId("a".into()), vec![0.0, 1.0]);
+    let err = copy.insert_new_embeddings(&[&held]).unwrap_err();
+    assert!(err.to_string().contains("nothing was written"), "{err}");
+    copy.rollback_batch().unwrap();
+    let team = pg_store(&url);
+    assert_eq!(sorted_edges(&team), edges_before, "the team's edge stands");
+    assert_eq!(team.all_embeddings().unwrap(), vectors_before);
+
+    // More rows than one chunk land whole.
+    let n = wicked_estate_store::postgres::MIGRATE_CHUNK * 2 + 1;
+    let many: Vec<_> = (0..n)
+        .map(|i| edge(&format!("n{i}"), "hub", 0.75))
+        .collect();
+    let vectors: Vec<(SymbolId, Vec<f32>)> = (0..n)
+        .map(|i| (SymbolId(format!("n{i}")), vec![i as f32, 1.0]))
+        .collect();
+    copy.begin_batch().unwrap();
+    copy.insert_new_edges(&many).unwrap();
+    copy.insert_new_embeddings(&vectors.iter().collect::<Vec<_>>())
+        .unwrap();
+    copy.commit_batch().unwrap();
+    let team = pg_store(&url);
+    assert_eq!(sorted_edges(&team).len(), n + 1);
+    assert_eq!(team.all_embeddings().unwrap().len(), n + 1);
 }
 
 #[test]

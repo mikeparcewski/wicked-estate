@@ -273,6 +273,27 @@ impl XedgeReader {
         self.query_by_endpoint(EndpointSide::Source, engine, id, rels)
     }
 
+    /// Run `f` on ONE read snapshot of the file: every read it makes through this handle sees the
+    /// store as of its first read, whatever another connection commits meanwhile, so a
+    /// whole-store copy (`wicked-estate migrate`) reads plain and typed rows of one state. Give
+    /// each thread its own handle: another thread's reads on this one would join the snapshot.
+    pub fn read_snapshot<R>(&self, f: impl FnOnce(&Self) -> R) -> Result<R> {
+        let exec = |sql: &str| {
+            self.conn
+                .lock()
+                .expect("xedge mutex poisoned")
+                .execute_batch(sql)
+                .map_err(map_err)
+        };
+        exec("BEGIN DEFERRED")?;
+        let r = f(self);
+        if let Err(e) = exec("COMMIT") {
+            exec("ROLLBACK")?;
+            return Err(e);
+        }
+        Ok(r)
+    }
+
     /// Every cross-edge, in key order.
     pub fn all_edges(&self) -> Result<Vec<XEdge>> {
         let conn = self.conn.lock().expect("xedge mutex poisoned");

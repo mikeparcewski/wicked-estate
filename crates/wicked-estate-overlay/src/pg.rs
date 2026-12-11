@@ -28,7 +28,8 @@ use crate::xedge::XEDGE_SCHEMA_VERSION;
 use crate::{Endpoint, TypedXEdge, XEdge};
 use wicked_estate_store::PgSchema;
 use wicked_estate_store::postgres::{
-    SCHEMA_DDL_KEY, SchemaDdl, bring_up, bump_data_version_sql, rt_block, shared_pool,
+    MIGRATE_CHUNK, SCHEMA_DDL_KEY, SchemaDdl, bring_up, bump_data_version_sql, rt_block,
+    shared_pool,
 };
 
 fn pg_err(e: sqlx::Error) -> Error {
@@ -257,7 +258,7 @@ impl PgXedgeStore {
         Ok(n as u64)
     }
     /// Insert `plain` and `typed` rows in ONE transaction under the writer lock
-    /// (`wicked-estate migrate`): all land or none. Every row is checked first, as
+    /// (`wicked-estate migrate`), [`MIGRATE_CHUNK`] rows per statement: all land or none. Every row is checked first, as
     /// [`XedgeWrite::put_edge`] and [`XedgeWrite::put_typed`] check it. Insert only: a row whose
     /// key the store already holds fails the whole call and nothing is written, so a copy planned
     /// against an earlier read never replaces a row another writer added since.
@@ -277,55 +278,93 @@ impl PgXedgeStore {
             |_| true,
             move |c, inner| {
                 Box::pin(async move {
-                    let held = |table: &str| {
+                    let held = |table: &str, rows: usize, inserted: u64| {
                         sqlx::Error::Protocol(format!(
-                            "a row to copy is already in {table} (written since the copy was \
-                             planned); nothing was written, re-run to plan again"
+                            "{} row(s) to copy are already in {table} (written since the copy \
+                             was planned); nothing was written, re-run to plan again",
+                            rows as u64 - inserted
                         ))
                     };
                     let sql = format!(
-                        "INSERT INTO {} ({PLAIN_COLS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
-                         ON CONFLICT DO NOTHING",
+                        "INSERT INTO {} ({PLAIN_COLS}) SELECT * FROM unnest($1::text[], \
+                         $2::text[], $3::bigint[], $4::text[], $5::text[], $6::bigint[], \
+                         $7::text[], $8::float8[], $9::text[]) ON CONFLICT DO NOTHING",
                         inner.t("xedges")
                     );
-                    for e in &plain {
+                    for chunk in plain.chunks(MIGRATE_CHUNK) {
+                        let text =
+                            |f: fn(&XEdge) -> &str| -> Vec<&str> { chunk.iter().map(f).collect() };
                         let done = sqlx::query(&sql)
-                            .bind(&e.source.engine)
-                            .bind(&e.source.stable_id)
-                            .bind(e.source.epoch as i64)
-                            .bind(&e.target.engine)
-                            .bind(&e.target.stable_id)
-                            .bind(e.target.epoch as i64)
-                            .bind(&e.rel)
-                            .bind(e.confidence as f64)
-                            .bind(&e.provenance)
+                            .bind(text(|e| &e.source.engine))
+                            .bind(text(|e| &e.source.stable_id))
+                            .bind(
+                                chunk
+                                    .iter()
+                                    .map(|e| e.source.epoch as i64)
+                                    .collect::<Vec<_>>(),
+                            )
+                            .bind(text(|e| &e.target.engine))
+                            .bind(text(|e| &e.target.stable_id))
+                            .bind(
+                                chunk
+                                    .iter()
+                                    .map(|e| e.target.epoch as i64)
+                                    .collect::<Vec<_>>(),
+                            )
+                            .bind(text(|e| &e.rel))
+                            .bind(
+                                chunk
+                                    .iter()
+                                    .map(|e| e.confidence as f64)
+                                    .collect::<Vec<_>>(),
+                            )
+                            .bind(text(|e| &e.provenance))
                             .execute(&mut *c)
                             .await?;
-                        if done.rows_affected() != 1 {
-                            return Err(held("xedges"));
+                        if done.rows_affected() != chunk.len() as u64 {
+                            return Err(held("xedges", chunk.len(), done.rows_affected()));
                         }
                     }
                     let sql = format!(
-                        "INSERT INTO {} ({TYPED_COLS}) \
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT DO NOTHING",
+                        "INSERT INTO {} ({TYPED_COLS}) SELECT * FROM unnest($1::text[], \
+                         $2::text[], $3::bigint[], $4::text[], $5::text[], $6::bigint[], \
+                         $7::text[], $8::text[], $9::float8[], $10::text[]) ON CONFLICT DO NOTHING",
                         inner.t("typed_xedges")
                     );
-                    for e in &typed {
+                    for chunk in typed.chunks(MIGRATE_CHUNK) {
+                        let text = |f: fn(&TypedXEdge) -> &str| -> Vec<&str> {
+                            chunk.iter().map(f).collect()
+                        };
                         let done = sqlx::query(&sql)
-                            .bind(&e.source.engine)
-                            .bind(&e.source.stable_id)
-                            .bind(e.source.epoch as i64)
-                            .bind(&e.target.engine)
-                            .bind(&e.target.stable_id)
-                            .bind(e.target.epoch as i64)
-                            .bind(&e.rel)
-                            .bind(&e.owner)
-                            .bind(e.confidence as f64)
-                            .bind(&e.meta)
+                            .bind(text(|e| &e.source.engine))
+                            .bind(text(|e| &e.source.stable_id))
+                            .bind(
+                                chunk
+                                    .iter()
+                                    .map(|e| e.source.epoch as i64)
+                                    .collect::<Vec<_>>(),
+                            )
+                            .bind(text(|e| &e.target.engine))
+                            .bind(text(|e| &e.target.stable_id))
+                            .bind(
+                                chunk
+                                    .iter()
+                                    .map(|e| e.target.epoch as i64)
+                                    .collect::<Vec<_>>(),
+                            )
+                            .bind(text(|e| &e.rel))
+                            .bind(text(|e| &e.owner))
+                            .bind(
+                                chunk
+                                    .iter()
+                                    .map(|e| e.confidence as f64)
+                                    .collect::<Vec<_>>(),
+                            )
+                            .bind(text(|e| &e.meta))
                             .execute(&mut *c)
                             .await?;
-                        if done.rows_affected() != 1 {
-                            return Err(held("typed_xedges"));
+                        if done.rows_affected() != chunk.len() as u64 {
+                            return Err(held("typed_xedges", chunk.len(), done.rows_affected()));
                         }
                     }
                     Ok(())

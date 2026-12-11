@@ -2100,6 +2100,101 @@ impl PostgresStore {
         .map_err(st)?;
         Ok(())
     }
+
+    /// Insert `edges` the store does not hold yet (`wicked-estate migrate`), [`MIGRATE_CHUNK`]
+    /// rows per statement. Insert only: a key the store already holds (another writer added it
+    /// since the copy was planned) fails the call, and the caller's batch, which this rides, rolls
+    /// back. Never replaces a row, unlike [`GraphWrite::upsert_edges`]'s confidence rule. For a
+    /// memory or knowledge store, which keeps no edge contributions or supports.
+    pub fn insert_new_edges(&mut self, edges: &[Edge]) -> Result<()> {
+        let edges =
+            &*wicked_estate_core::redact::scrub_all(edges, wicked_estate_core::redact::scrub_edge);
+        let mut h = self.conn()?;
+        for chunk in edges.chunks(MIGRATE_CHUNK) {
+            let mut cols: [Vec<String>; 5] = Default::default();
+            let mut confidence = Vec::with_capacity(chunk.len());
+            for e in chunk {
+                cols[0].push(e.source.0.clone());
+                cols[1].push(e.target.0.clone());
+                cols[2].push(serde_json::to_string(&e.kind)?);
+                cols[3].push(
+                    e.location
+                        .as_ref()
+                        .map_or_else(String::new, |l| l.file.clone()),
+                );
+                cols[4].push(serde_json::to_string(e)?);
+                confidence.push(e.confidence.get());
+            }
+            let done = rt_block(
+                sqlx::query(
+                    "INSERT INTO edges(source, target, kind, confidence, file, data) \
+                     SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::real[], \
+                                          $5::text[], $6::text[]) \
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(&cols[0])
+                .bind(&cols[1])
+                .bind(&cols[2])
+                .bind(&confidence)
+                .bind(&cols[3])
+                .bind(&cols[4])
+                .execute(h.as_conn()),
+            )
+            .map_err(st)?;
+            held_since_plan("edge", chunk.len(), done.rows_affected())?;
+        }
+        Ok(())
+    }
+
+    /// Insert embeddings for symbols that have none yet (`wicked-estate migrate`), stored as
+    /// [`set_embedding`](Self::set_embedding) stores them, [`MIGRATE_CHUNK`] rows per statement.
+    /// Insert only, as [`insert_new_edges`](Self::insert_new_edges): a symbol that already has
+    /// one fails the call. Rides the open batch.
+    pub fn insert_new_embeddings(&mut self, vectors: &[&(SymbolId, Vec<f32>)]) -> Result<()> {
+        if vectors.iter().any(|(_, v)| v.is_empty()) {
+            return Err(Error::Invalid("embedding vector must be non-empty".into()));
+        }
+        let mut h = self.conn()?;
+        for chunk in vectors.chunks(MIGRATE_CHUNK) {
+            let symbols: Vec<&str> = chunk.iter().map(|(s, _)| s.0.as_str()).collect();
+            let dims: Vec<i64> = chunk.iter().map(|(_, v)| v.len() as i64).collect();
+            let blobs: Vec<Vec<u8>> = chunk
+                .iter()
+                .map(|(_, v)| v.iter().flat_map(|f| f.to_le_bytes()).collect())
+                .collect();
+            let done = rt_block(
+                sqlx::query(
+                    "INSERT INTO embeddings(symbol, dim, vec) \
+                     SELECT * FROM unnest($1::text[], $2::bigint[], $3::bytea[]) \
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(&symbols)
+                .bind(&dims)
+                .bind(&blobs)
+                .execute(h.as_conn()),
+            )
+            .map_err(st)?;
+            held_since_plan("embedding", chunk.len(), done.rows_affected())?;
+        }
+        Ok(())
+    }
+}
+
+/// Rows per statement of a whole-store copy's batch inserts (`wicked-estate migrate`): one round
+/// trip per chunk, so the writer lock is held for the copy's data, not its row count.
+pub const MIGRATE_CHUNK: usize = 500;
+
+/// An insert-only chunk that did not insert every row: another writer added some since the copy
+/// was planned.
+fn held_since_plan(what: &str, rows: usize, inserted: u64) -> Result<()> {
+    if inserted == rows as u64 {
+        return Ok(());
+    }
+    Err(Error::Invalid(format!(
+        "{} {what} row(s) to copy are already in the store (written since the copy was \
+         planned); nothing was written, re-run to plan again",
+        rows as u64 - inserted
+    )))
 }
 
 /// Whether `schema` on the team database at `url` holds any table. A dry run (`wicked-estate

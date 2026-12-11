@@ -785,10 +785,10 @@ mod imp {
             let write = |s: &mut PostgresStore| -> wicked_estate_core::Result<()> {
                 s.upsert_nodes(&nodes)?;
                 s.set_symbol_gens(&epochs)?;
-                s.upsert_edges(&edges)?;
-                for (id, v) in &vectors {
-                    s.set_embedding(id, v)?;
-                }
+                // Insert only, in chunks: a row another writer (knowledge `relate` takes no
+                // writer lock) added since the plan fails the run instead of being replaced.
+                s.insert_new_edges(&edges)?;
+                s.insert_new_embeddings(&vectors)?;
                 if !target_had_nodes && !nodes.is_empty() {
                     // Every node now in the store came from a source written under the current
                     // policy (checked above), so the store is too.
@@ -912,10 +912,12 @@ mod imp {
         let shown_from = display_spec(&o.from);
         let src = XedgeReader::open_read_only(&o.from)
             .map_err(|e| anyhow!("--from {shown_from}: {e}"))?;
-        let plain = src.all_edges().map_err(|e| {
+        // Both tables from one read snapshot: a local writer's commit is in both or in neither.
+        let (plain, typed) = src.read_snapshot(|r| (r.all_edges(), r.all_typed()))?;
+        let plain = plain.map_err(|e| {
             anyhow!("--from {shown_from} is not an xedge store (no readable xedges table): {e}")
         })?;
-        let typed = src.all_typed()?;
+        let typed = typed?;
         let (src_plain, src_typed) = (plain_side(&plain), typed_side(&typed));
 
         let store = if o.dry_run {
