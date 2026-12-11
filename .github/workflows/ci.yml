@@ -358,6 +358,15 @@ jobs:
         run: |
           docker exec ${{ job.services.postgres.id }} createdb -U wicked estate_team_provision
           cargo test -p wicked-estate --features postgres --test team_provision_pg_cli
+      # D1/D2: `wicked-estate migrate` copies local memory, knowledge and xedge stores (written
+      # through the engines) into a live Postgres: zero loss read back, a re-run copies nothing, a
+      # conflict fails the run and writes nothing, two engineers' stores merge. A database of its own.
+      - name: cargo test wicked-estate --features postgres --test migrate_pg_cli (D1/D2 migration)
+        env:
+          TEST_POSTGRES_URL: postgres://wicked:wicked@localhost:5432/estate_migrate
+        run: |
+          docker exec ${{ job.services.postgres.id }} createdb -U wicked estate_migrate
+          cargo test -p wicked-estate --features postgres --test migrate_pg_cli
       # C1: the knowledge engine's write/ingest/recall/relate/forget round trip on a live Postgres
       # through `KnowledgeEngine::with_backend`. A database of its own, for the same reason.
       # C6: multi_writer_pg races knowledge writers (replace_source, citation replacement,
