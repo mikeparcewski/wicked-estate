@@ -202,6 +202,52 @@ impl XedgeStore {
         Ok(n)
     }
 
+    /// [`XedgeWrite::delete_links`](crate::XedgeWrite::delete_links): the plain rows of `src_ids`
+    /// under `src_engines` and the typed rows they own, in one `BEGIN IMMEDIATE` transaction. The
+    /// connection's busy timeout is `bound` for the call (then back to
+    /// [`BUSY_TIMEOUT`](crate::xedge::BUSY_TIMEOUT)), so a write lock another connection holds
+    /// fails the call after `bound`. The deletes run one id at a time inside that transaction.
+    pub fn delete_links(
+        &self,
+        src_engines: &[&str],
+        src_ids: &[String],
+        bound: std::time::Duration,
+    ) -> Result<u64> {
+        if src_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().expect("xedge mutex poisoned");
+        conn.busy_timeout(bound).map_err(map_err)?;
+        let deleted = (|| -> rusqlite::Result<u64> {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let mut n = 0u64;
+            for engine in src_engines {
+                for id in src_ids {
+                    n += tx.execute(
+                        "DELETE FROM xedges WHERE src_engine = ?1 AND src_id = ?2",
+                        params![engine, id],
+                    )? as u64;
+                }
+            }
+            let typed: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'typed_xedges'",
+                [],
+                |r| r.get(0),
+            )?;
+            if typed > 0 {
+                for owner in src_ids {
+                    n += tx.execute("DELETE FROM typed_xedges WHERE owner = ?1", params![owner])?
+                        as u64;
+                }
+            }
+            tx.commit()?;
+            Ok(n)
+        })();
+        conn.busy_timeout(crate::xedge::BUSY_TIMEOUT)
+            .map_err(map_err)?;
+        deleted.map_err(map_err)
+    }
+
     /// Delete every typed edge `owner` asserted. Returns the number of rows removed.
     pub fn delete_typed_by_owner(&self, owner: &str) -> Result<u64> {
         let conn = self.conn.lock().expect("xedge mutex poisoned");

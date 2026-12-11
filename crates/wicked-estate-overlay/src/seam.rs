@@ -26,13 +26,6 @@ pub trait XedgeWrite: Send + Sync {
     }
     /// Delete every plain row whose source is `(src_engine, src_id)`; returns rows removed.
     fn delete_by_src_id(&self, src_engine: &str, src_id: &str) -> Result<u64>;
-    /// [`delete_by_src_id`](Self::delete_by_src_id) for many ids of one engine; returns rows
-    /// removed. The default deletes them one by one; the stores here do it in one transaction.
-    fn delete_by_src_ids(&self, src_engine: &str, src_ids: &[String]) -> Result<u64> {
-        src_ids
-            .iter()
-            .try_fold(0, |n, id| Ok(n + self.delete_by_src_id(src_engine, id)?))
-    }
     /// Insert or update one typed edge; refuses an unknown rel, an empty owner and a self-loop.
     fn put_typed(&self, e: &TypedXEdge) -> Result<()>;
     /// [`put_typed`](Self::put_typed) for many edges: all are checked first, then all land or none.
@@ -41,6 +34,26 @@ pub trait XedgeWrite: Send + Sync {
     fn delete_typed_by_owners(&self, owners: &[String]) -> Result<u64>;
     /// Delete every typed edge `owner` asserted; returns rows removed.
     fn delete_typed_by_owner(&self, owner: &str) -> Result<u64>;
+    /// Delete every link of `src_ids`, in ONE transaction that gives up after `bound`: every plain
+    /// row whose source is one of `src_ids` under one of `src_engines`, and every typed row one of
+    /// `src_ids` owns. Returns rows removed. A lock wait longer than `bound` (on Postgres also a
+    /// statement running that long) fails the call, and then nothing is deleted. The default
+    /// runs the existing deletes one after another, unbounded; both stores here override it.
+    fn delete_links(
+        &self,
+        src_engines: &[&str],
+        src_ids: &[String],
+        bound: std::time::Duration,
+    ) -> Result<u64> {
+        let _ = bound;
+        let mut n = 0;
+        for engine in src_engines {
+            for id in src_ids {
+                n += self.delete_by_src_id(engine, id)?;
+            }
+        }
+        Ok(n + self.delete_typed_by_owners(src_ids)?)
+    }
     /// Typed edge row count.
     fn typed_len(&self) -> Result<u64>;
     /// A read handle on the same store.
@@ -102,9 +115,6 @@ impl XedgeWrite for XedgeStore {
     fn delete_by_src_id(&self, src_engine: &str, src_id: &str) -> Result<u64> {
         XedgeStore::delete_by_src_id(self, src_engine, src_id)
     }
-    fn delete_by_src_ids(&self, src_engine: &str, src_ids: &[String]) -> Result<u64> {
-        XedgeStore::delete_by_src_ids(self, src_engine, src_ids)
-    }
     fn put_typed(&self, e: &TypedXEdge) -> Result<()> {
         XedgeStore::put_typed(self, e)
     }
@@ -116,6 +126,14 @@ impl XedgeWrite for XedgeStore {
     }
     fn delete_typed_by_owner(&self, owner: &str) -> Result<u64> {
         XedgeStore::delete_typed_by_owner(self, owner)
+    }
+    fn delete_links(
+        &self,
+        src_engines: &[&str],
+        src_ids: &[String],
+        bound: std::time::Duration,
+    ) -> Result<u64> {
+        XedgeStore::delete_links(self, src_engines, src_ids, bound)
     }
     fn typed_len(&self) -> Result<u64> {
         XedgeStore::typed_len(self)

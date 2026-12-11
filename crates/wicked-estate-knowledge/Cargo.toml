@@ -28,6 +28,8 @@ tempfile = { version = "3", optional = true }
 tempfile = "3"
 # multi_writer_pg races memory approvals that call the knowledge writer.
 wicked-estate-memory = { path = "../wicked-estate-memory", version = "0.40.0" }
+# The suite's lockable overlay (`testing::LockableXedge`) holds a writer lock from another transaction.
+wicked-estate-overlay = { path = "../wicked-estate-overlay", version = "0.40.0", features = ["test-support"] }
 
 [features]
 default = []
@@ -35,6 +37,6 @@ default = []
 postgres = ["wicked-estate-store/postgres", "wicked-estate-overlay/postgres"]
 # `testing`: the knowledge suite's SQLite/Postgres backend switch (C8), for other crates' tests
 # (the MCP server's). Never enabled by a release build.
-test-support = ["dep:tempfile"]
+test-support = ["dep:tempfile", "wicked-estate-overlay/test-support"]
 semantic = ["wicked-estate-retrieve/model2vec"]
 semantic-bge = ["wicked-estate-retrieve/fastembed"]

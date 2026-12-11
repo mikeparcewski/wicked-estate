@@ -285,9 +285,6 @@ pub struct KnowledgeEngine {
     /// This engine's latest approval attempt per proposal id (DES-KNOWLEDGE-DATA-001 §10.1): its
     /// own failure path rolls back exactly that attempt and no other process's.
     pub(crate) attempts: std::collections::HashMap<String, String>,
-    /// After a failed link-cleanup pass, writes skip the queue until then (#744), so a failing
-    /// overlay does not cost every later write an overlay timeout under the writer lock.
-    pub(crate) unlink_retry_after: Option<std::time::Instant>,
     /// Test failpoint: `replace_source` writes this many more nodes, then fails (proves a failed
     /// generation writes and tombstones nothing).
     #[cfg(test)]
@@ -313,14 +310,6 @@ pub struct KnowledgeEngine {
     /// document (#744: the old document and its links must survive).
     #[cfg(test)]
     pub(crate) fail_ingest_after_forget: bool,
-    /// Test failpoint: a removal stops right after its knowledge write commits, before its link
-    /// cleanup (a crash there; the cleanup stays queued).
-    #[cfg(test)]
-    pub(crate) stop_after_removal_commit: bool,
-    /// Test failpoint: writes skip the queued link cleanups (a write whose cleanup failed and
-    /// went ahead).
-    #[cfg(test)]
-    pub(crate) skip_pre_write_cleanup: bool,
     /// Test hook: called inside the link cleanup after a removal, under the writer lock, between
     /// its absence check and its deletes (a test races another writer there).
     #[cfg(test)]
@@ -354,68 +343,11 @@ type Embedded = (KNode, Vec<f32>);
 /// ([`DomainStore::begin_serialized_write`]).
 const KNOWLEDGE_WRITER: &str = "knowledge";
 
-/// The node kind of a queued link cleanup (#744): one row per knowledge node a write removed
-/// whose cross-store links still have to go. Never a knowledge kind, so never read as knowledge.
-pub const UNLINK_QUEUE_KIND: &str = "kunlink";
-
-/// The most queued link cleanups one pass runs (#744). A pass holds the knowledge writer lock
-/// for at most this many absence checks, then three overlay deletes whatever its size (each
-/// plain-edge engine label, then the typed edges), and stops at the first that fails.
-pub(crate) const UNLINK_PASS_CAP: usize = 256;
-
-/// After a failed pass, this engine's writes skip the queue for this long.
-pub(crate) const UNLINK_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// The symbol of `id`'s queued link cleanup: derived from the id, so queuing an id twice leaves
-/// one row.
-pub(crate) fn unlink_symbol(id: &SymbolId) -> SymbolId {
-    Symbol::synthetic(UNLINK_QUEUE_KIND, id.as_str()).id()
-}
-
-/// The queued link cleanup of `id`. Its name is the id in hex: redaction can rewrite a node's
-/// name (`redact_text_node`, and `redact-store` on an older store), never a hex string.
-pub(crate) fn unlink_entry(id: &SymbolId) -> Node {
-    let hex: String = id.as_str().bytes().map(|b| format!("{b:02x}")).collect();
-    Node::new(
-        unlink_symbol(id),
-        NodeKind::Other(UNLINK_QUEUE_KIND.into()),
-        hex,
-        Language::new("knowledge"),
-        Location::new("knowledge", Span::ZERO),
-    )
-}
-
-/// The id a queued cleanup is for; `None` when its name does not decode to the id its symbol
-/// derives from (there is then nothing it can clean).
-fn unlink_target(entry: &Node) -> Option<SymbolId> {
-    let hex = entry.name.as_bytes();
-    if hex.len() % 2 != 0 {
-        return None;
-    }
-    let bytes = hex
-        .chunks(2)
-        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
-        .collect::<Option<Vec<u8>>>()?;
-    let id = SymbolId(String::from_utf8(bytes).ok()?);
-    (unlink_symbol(&id) == entry.symbol).then_some(id)
-}
-
-/// The queued link cleanups (at most `limit`).
-fn unlink_queue(limit: Option<usize>) -> SymbolQuery {
-    SymbolQuery {
-        kinds: vec![NodeKind::Other(UNLINK_QUEUE_KIND.into())],
-        limit,
-        ..SymbolQuery::default()
-    }
-}
-
-/// A link cleanup that failed after its knowledge write committed: the error says the write
-/// stands (`what` names what it wrote) and what is left.
-fn committed_but(what: &str, cleanup: String) -> wicked_estate_core::Error {
-    wicked_estate_core::Error::Storage(format!(
-        "the knowledge write committed{what}, but {cleanup}"
-    ))
-}
+/// The longest a removal's link cleanup waits on the overlay (#744 r2): its one overlay
+/// transaction gives up after this long waiting for a lock (on Postgres also running a
+/// statement), so it never holds the knowledge writer lock without bound. A cleanup that gives
+/// up fails like any other: the removal stays committed and the error names the ids.
+pub(crate) const UNLINK_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl KnowledgeEngine {
     /// Run one knowledge write transaction serialized against every other knowledge writer of
@@ -423,21 +355,8 @@ impl KnowledgeEngine {
     /// anything, then the write commits, or rolls back on any error. `f` may open the batch
     /// itself (a SQLite batch is `BEGIN IMMEDIATE`, the lock SQLite serializes writers with); on
     /// Postgres the batch is already open, holding an advisory lock, and `f`'s `begin_batch`
-    /// joins it. `f` must not start another serialized write. Link cleanups an earlier write
-    /// left queued run first ([`Self::unlink_queued_before_write`]).
+    /// joins it. `f` must not start another serialized write.
     pub(crate) fn serialized<T, E>(
-        &mut self,
-        f: impl FnOnce(&mut Self) -> std::result::Result<T, E>,
-    ) -> std::result::Result<T, E>
-    where
-        E: From<wicked_estate_core::Error> + std::fmt::Display,
-    {
-        self.unlink_queued_before_write();
-        self.serialized_now(f)
-    }
-
-    /// [`Self::serialized`] without the queued link cleanups first (the cleanup itself).
-    fn serialized_now<T, E>(
         &mut self,
         f: impl FnOnce(&mut Self) -> std::result::Result<T, E>,
     ) -> std::result::Result<T, E>
@@ -500,7 +419,6 @@ impl KnowledgeEngine {
             misses: Vec::new(),
             xedge: None,
             attempts: std::collections::HashMap::new(),
-            unlink_retry_after: None,
             #[cfg(test)]
             fail_replace_after: None,
             #[cfg(test)]
@@ -515,10 +433,6 @@ impl KnowledgeEngine {
             fail_links_cleanup: false,
             #[cfg(test)]
             fail_ingest_after_forget: false,
-            #[cfg(test)]
-            stop_after_removal_commit: false,
-            #[cfg(test)]
-            skip_pre_write_cleanup: false,
             #[cfg(test)]
             unlink_hook: None,
             #[cfg(test)]
@@ -568,7 +482,6 @@ impl KnowledgeEngine {
         deps: &[String],
         untrusted: bool,
     ) -> Result<SymbolId> {
-        self.unlink_queued_before_write();
         let sym = k.symbol();
         let mut node = k.to_node();
         crate::plane::stamp(&mut node, deps, untrusted);
@@ -582,7 +495,6 @@ impl KnowledgeEngine {
     /// Write ONE knowledge node (the single-writer path). Node-before-edge ordering (G3) is the
     /// caller's contract for `relate`. Returns the node's stable symbol.
     pub fn write(&mut self, k: &KNode) -> Result<SymbolId> {
-        self.unlink_queued_before_write();
         let vec = self.embed(&k.content);
         self.write_embedded(k, &vec)
     }
@@ -605,7 +517,6 @@ impl KnowledgeEngine {
         source: &str,
         now: i64,
     ) -> Result<(SymbolId, Vec<SymbolId>)> {
-        self.unlink_queued_before_write();
         let (doc, chunks) = self.embed_ingest(title, chunks, scope, source, now);
         self.write_ingest(&doc, &chunks)
     }
@@ -650,29 +561,23 @@ impl KnowledgeEngine {
         Ok((doc_sym, chunk_syms))
     }
 
-    /// Erase knowledge in one knowledge-store batch, which also queues the link cleanup of every
-    /// removed node, then run that cleanup once the batch commits. Live-source structure belongs
-    /// to `knowledge.replace_source`; other node kinds are never deletion candidates.
+    /// Erase knowledge in one knowledge-store batch, then its owned links once that commits.
+    /// Live-source structure belongs to `knowledge.replace_source`; other node kinds are never
+    /// deletion candidates.
     pub fn forget(&mut self, target: &ForgetTarget) -> Result<ForgetReport> {
         let (report, gone) = self.serialized(|eng| {
             eng.store.begin_batch()?;
             eng.forget_in_batch(target, None)
         })?;
-        #[cfg(test)]
-        if self.stop_after_removal_commit {
-            return Ok(report);
-        }
-        self.unlink_removed(&gone)
-            .map_err(|e| committed_but("", e))?;
+        self.unlink_forgotten(&gone, "")?;
         Ok(report)
     }
 
     /// Shared deletion path. The caller owns the batch, including its commit and rollback, so
     /// replacement ingest cannot accidentally commit the deletion before writing the new doc.
     /// `within` bounds the match to one whole-segment scope subtree (replacement ingest, #558);
-    /// `None` matches in every scope. Returns the ids removed. With an overlay, their link
-    /// cleanup is queued in the same batch (#744), so it commits with the removal and the caller
-    /// runs it with [`Self::unlink_removed`] after the commit.
+    /// `None` matches in every scope. Returns the ids removed, whose cross-store links the
+    /// caller deletes with [`Self::unlink_forgotten`] after the batch commits.
     fn forget_in_batch(
         &mut self,
         target: &ForgetTarget,
@@ -758,10 +663,6 @@ impl KnowledgeEngine {
         }
         let ids: Vec<SymbolId> = ids.into_iter().collect();
         let forgotten = self.store.remove_nodes(&ids)?;
-        if self.xedge.is_some() && !ids.is_empty() {
-            let queued: Vec<Node> = ids.iter().map(unlink_entry).collect();
-            self.store.upsert_nodes(&queued)?;
-        }
         Ok((
             ForgetReport {
                 forgotten,
@@ -771,149 +672,68 @@ impl KnowledgeEngine {
         ))
     }
 
-    /// One link-cleanup pass (#744), in its own transaction under the knowledge writer lock: the
-    /// queued entries of `ids` (a removal's own), or else at most [`UNLINK_PASS_CAP`] entries of
-    /// the queue. The overlay is another store whose deletes commit on their own, so they wait for
-    /// the knowledge commit (a write that fails keeps its nodes and their links), and the queue is
-    /// in the knowledge store, committed with the removal: a process that stops after the commit,
-    /// or an overlay that fails, leaves the cleanup queued for a later pass. Links are deleted
-    /// only for an id still absent under the lock: an id written again since the commit (an
-    /// approval completed from its journal re-puts `proposal:<id>` and its links under that lock)
-    /// keeps them. The pass stops at the first overlay failure, leaving the rest queued, and drops
-    /// in the same transaction only the entries it finished. Returns how many it finished, or the
-    /// failure.
-    pub(crate) fn unlink_pass(
-        &mut self,
-        ids: Option<&[SymbolId]>,
-    ) -> std::result::Result<usize, String> {
-        let Some(xedge) = self.xedge.clone() else {
-            return Ok(0);
-        };
-        let outcome = self.serialized_now(|eng| {
+    /// Delete the cross-store links of `ids`, which a knowledge write removed and COMMITTED
+    /// (#744). The overlay is another store whose deletes commit on their own, so they wait for
+    /// the knowledge commit: a write that fails keeps its nodes and their links. They run under
+    /// the knowledge writer lock, and only for an id still absent: an id written again since the
+    /// commit (an approval completed from its journal re-puts `proposal:<id>` and its links under
+    /// that lock) keeps its links. The deletes are one overlay transaction (all of them or none)
+    /// that gives up after [`UNLINK_BOUND`]. A failure says the write committed (`committed`
+    /// names what it wrote) and names the ids whose links remain. Readers skip a link whose
+    /// knowledge node is gone, and a leftover row never displaces a live one in a read (the
+    /// `neighbors` walk limits rows only after its owner check), so leftovers cost storage only.
+    fn unlink_forgotten(&mut self, ids: &[SymbolId], committed: &str) -> Result<()> {
+        if ids.is_empty() || self.xedge.is_none() {
+            return Ok(());
+        }
+        let outcome = self.serialized(|eng| {
             // SQLite takes its write lock here (`BEGIN IMMEDIATE`); Postgres joins the open one.
             eng.store.begin_batch()?;
-            let entries = match ids {
-                Some(ids) => {
-                    let mut entries = Vec::new();
-                    for id in ids {
-                        entries.extend(eng.store.get_node(&unlink_symbol(id))?);
-                    }
-                    entries
-                }
-                None => eng
-                    .store
-                    .find_symbols(&unlink_queue(Some(UNLINK_PASS_CAP)))?,
-            };
-            let mut done = Vec::new();
-            let mut absent = Vec::new();
-            for entry in &entries {
-                match unlink_target(entry) {
-                    Some(id) if eng.store.get_node(&id)?.is_none() => {
-                        absent.push((entry.symbol.clone(), id.0))
-                    }
-                    _ => done.push(entry.symbol.clone()),
+            let mut gone = Vec::new();
+            for id in ids {
+                if eng.store.get_node(id)?.is_none() {
+                    gone.push(id.0.clone());
                 }
             }
             #[cfg(test)]
             if let Some(hook) = eng.unlink_hook.take() {
                 hook();
             }
-            // Three overlay statements per pass, whatever its size: both plain-edge engine labels
-            // (XEdge::about, the existing knowledge writer, uses the memory one), then the typed
-            // edges. The first failure stops the pass; its absent entries all stay queued.
-            let ids: Vec<String> = absent.iter().map(|(_, id)| id.clone()).collect();
-            let mut failure = None;
-            if !ids.is_empty() {
-                let deleted = ["knowledge", "memory"]
-                    .iter()
-                    .try_for_each(|engine| xedge.delete_by_src_ids(engine, &ids).map(drop))
-                    .and_then(|()| xedge.delete_typed_by_owners(&ids).map(drop));
-                match deleted {
-                    Ok(()) => done.extend(absent.into_iter().map(|(entry, _)| entry)),
-                    Err(e) => failure = Some(e.to_string()),
-                }
-            }
-            eng.store.remove_nodes(&done)?;
-            Ok::<_, wicked_estate_core::Error>((done.len(), failure))
+            let Some(xedge) = eng.xedge.as_ref() else {
+                return Ok((Vec::new(), None));
+            };
+            // One overlay transaction, bounded (#744 r2): it never holds the knowledge writer lock
+            // longer than UNLINK_BOUND waiting on another overlay writer. XEdge::about (the
+            // existing knowledge writer) uses the memory engine label.
+            let (failed, first) =
+                match xedge.delete_links(&["knowledge", "memory"], &gone, UNLINK_BOUND) {
+                    Ok(_) => (Vec::new(), None),
+                    Err(e) => (gone.clone(), Some(e.to_string())),
+                };
+            Ok::<_, wicked_estate_core::Error>((failed, first))
         });
-        match outcome {
-            Ok((finished, None)) => Ok(finished),
-            Ok((_, Some(cause))) => Err(cause),
-            Err(e) => Err(e.to_string()),
-        }
-    }
-
-    /// The link cleanup a committed removal queued for `ids`, run right after its commit: its own
-    /// entries, in passes of at most [`UNLINK_PASS_CAP`], each its own locked transaction, until
-    /// the first failure. The error names the removal's ids still queued; another write's entries
-    /// never fail this call.
-    fn unlink_removed(&mut self, ids: &[SymbolId]) -> std::result::Result<(), String> {
-        if self.xedge.is_none() || ids.is_empty() {
-            return Ok(());
-        }
-        let Some(cause) = ids
-            .chunks(UNLINK_PASS_CAP)
-            .find_map(|chunk| self.unlink_pass(Some(chunk)).err())
-        else {
-            return Ok(());
+        let (failed, cause) = match outcome {
+            Ok((_, None)) => return Ok(()),
+            Ok((failed, Some(cause))) => (failed, cause),
+            Err(e) => (ids.iter().map(|id| id.0.clone()).collect(), e.to_string()),
         };
-        self.unlink_retry_after = Some(std::time::Instant::now() + UNLINK_RETRY_BACKOFF);
-        // The ids still queued (every id whose entry cannot be read).
-        let left: Vec<&str> = ids
-            .iter()
-            .filter(|id| !matches!(self.store.get_node(&unlink_symbol(id)), Ok(None)))
-            .map(|id| id.as_str())
-            .collect();
-        if left.is_empty() {
-            return Ok(());
-        }
         const SHOWN: usize = 10;
-        let mut named = left[..left.len().min(SHOWN)].join(", ");
-        if left.len() > SHOWN {
-            named.push_str(&format!(" and {} more", left.len() - SHOWN));
+        let more = failed.len().saturating_sub(SHOWN);
+        let mut named = failed
+            .iter()
+            .take(SHOWN)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        if more > 0 {
+            named.push_str(&format!(" and {more} more"));
         }
-        Err(format!(
-            "deleting the cross-store links of {} of its {} removed node(s) failed ({named}): \
-             {cause}; they stay queued, and a later knowledge write retries them",
-            left.len(),
+        Err(wicked_estate_core::Error::Storage(format!(
+            "the knowledge write committed{committed}, but deleting the cross-store links of \
+             {} of its {} removed node(s) failed ({named}): {cause}",
+            failed.len(),
             ids.len()
-        ))
-    }
-
-    /// At the start of every knowledge write: one cleanup pass over the queue ([`Self::unlink_pass`],
-    /// at most [`UNLINK_PASS_CAP`] entries) when it holds anything, so links an earlier removal
-    /// left (its process stopped after the commit, or the overlay failed) go at the next write,
-    /// and a backlog shrinks by a pass per write. One indexed lookup when nothing is queued. It
-    /// never fails the write: a failed pass is reported on stderr, its entries stay queued, and
-    /// this engine's writes skip the queue for [`UNLINK_RETRY_BACKOFF`].
-    pub(crate) fn unlink_queued_before_write(&mut self) {
-        #[cfg(test)]
-        if self.skip_pre_write_cleanup {
-            return;
-        }
-        if self.xedge.is_none()
-            || self
-                .unlink_retry_after
-                .is_some_and(|until| std::time::Instant::now() < until)
-        {
-            return;
-        }
-        if matches!(self.store.find_symbols(&unlink_queue(Some(1))), Ok(q) if q.is_empty()) {
-            return;
-        }
-        match self.unlink_pass(None) {
-            Ok(_) => self.unlink_retry_after = None,
-            Err(e) => {
-                self.unlink_retry_after = Some(std::time::Instant::now() + UNLINK_RETRY_BACKOFF);
-                use std::io::Write as _;
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "knowledge: a queued cross-store link cleanup failed ({e}); it stays queued, \
-                     and a write after {}s retries it",
-                    UNLINK_RETRY_BACKOFF.as_secs()
-                );
-            }
-        }
+        )))
     }
 
     /// Replace citation-sourced knowledge atomically with a newly ingested document. SQLite's
@@ -950,12 +770,7 @@ impl KnowledgeEngine {
             let (doc, _) = eng.write_ingest(&doc, &chunks)?;
             Ok::<_, wicked_estate_core::Error>((doc.0, report, gone))
         })?;
-        #[cfg(test)]
-        if self.stop_after_removal_commit {
-            return Ok((doc, report));
-        }
-        self.unlink_removed(&gone)
-            .map_err(|e| committed_but(&format!(" (new document {doc})"), e))?;
+        self.unlink_forgotten(&gone, &format!(" (new document {doc})"))?;
         Ok((doc, report))
     }
 
@@ -1344,7 +1159,6 @@ impl KnowledgeEngine {
         evidence_count: u32,
         prov: &str,
     ) -> Result<()> {
-        self.unlink_queued_before_write();
         // node-before-edge (G3): both endpoints MUST resolve to a live node, else this is a dangling
         // edge that hydrates to nothing.
         if self.store.get_node(src)?.is_none() {
@@ -1664,25 +1478,9 @@ mod tests {
         );
     }
 
-    /// Queue the link cleanup of `ids` the way a removal does (in a committed batch).
-    fn queue(eng: &mut KnowledgeEngine, ids: &[SymbolId]) {
-        let entries: Vec<Node> = ids.iter().map(unlink_entry).collect();
-        eng.serialized_now(|e| {
-            e.store.begin_batch()?;
-            e.store.upsert_nodes(&entries)
-        })
-        .unwrap();
-    }
-
-    /// The queued link cleanups.
-    fn queued(eng: &KnowledgeEngine) -> usize {
-        eng.store.find_symbols(&unlink_queue(None)).unwrap().len()
-    }
-
     /// #744: the links are deleted after the commit, under the writer lock, and only for an id
-    /// still absent then: an id written again since the commit (an approval completed from its
-    /// journal re-puts `proposal:<id>` with its links) keeps them. Either way its entry leaves
-    /// the queue.
+    /// still absent then: an id written again since (an approval completed from its journal
+    /// re-puts `proposal:<id>` with its links) keeps them.
     #[test]
     fn links_of_an_id_written_again_since_the_commit_are_kept() {
         let xedge = crate::testing::xedge();
@@ -1693,79 +1491,21 @@ mod tests {
             .write(&KNode::new(KClass::Concept, "refunds", "", "s", 1))
             .unwrap();
         link3(&xedge, &id.0);
-        queue(&mut eng, std::slice::from_ref(&id));
-        eng.unlink_pass(None).unwrap();
+        eng.unlink_forgotten(std::slice::from_ref(&id), "").unwrap();
         assert_eq!(links(&xedge, &id.0), 3, "a live id keeps its links");
-        assert_eq!(queued(&eng), 0, "and leaves the queue");
         eng.store.remove_nodes(std::slice::from_ref(&id)).unwrap();
-        queue(&mut eng, std::slice::from_ref(&id));
-        eng.unlink_pass(None).unwrap();
+        eng.unlink_forgotten(std::slice::from_ref(&id), "").unwrap();
         assert_eq!(links(&xedge, &id.0), 0, "an absent one's go");
-        assert_eq!(queued(&eng), 0);
-    }
-
-    /// #744: a process that stops between a removal's commit and its link cleanup leaves the
-    /// cleanup queued in the store, and the next knowledge write (another engine on the same
-    /// store, as after a restart) runs it before it writes. On the suite's backend.
-    #[test]
-    fn links_left_by_a_stop_after_the_commit_go_at_the_next_write() {
-        let store = crate::testing::Durable::new();
-        let xedge = crate::testing::xedge();
-        let mut first = store.open().with_xedge_store(xedge.clone());
-        let (doc, chunks) = first
-            .ingest(
-                "refunds",
-                &["refunds within 30 days".into()],
-                "",
-                "cite:r",
-                1,
-            )
-            .unwrap();
-        let ids = [doc.0.clone(), chunks[0].0.clone()];
-        for id in &ids {
-            link3(&xedge, id);
-        }
-        first.stop_after_removal_commit = true;
-        let report = first
-            .forget(&ForgetTarget::Source("cite:r".into()))
-            .unwrap();
-        assert_eq!(report.forgotten, 2);
-        drop(first);
-        for id in &ids {
-            assert_eq!(links(&xedge, id), 3, "{id}: the stop left its links");
-        }
-
-        let mut next = store.open().with_xedge_store(xedge.clone());
-        assert_eq!(queued(&next), 2, "the cleanup is queued in the store");
-        next.write(&KNode::new(KClass::Concept, "unrelated", "", "s", 2))
-            .unwrap();
-        for id in &ids {
-            assert_eq!(links(&xedge, id), 0, "{id}: the next write removed them");
-        }
-        assert_eq!(queued(&next), 0);
     }
 
     /// An overlay whose deletes fail while `fail` is set: a link delete after the commit.
     struct FailingDeletes {
         inner: std::sync::Arc<dyn wicked_estate_overlay::XedgeWrite>,
         fail: std::sync::atomic::AtomicBool,
-        /// Delete calls made (failed or not).
-        calls: std::sync::atomic::AtomicUsize,
     }
 
     impl FailingDeletes {
-        fn new(inner: std::sync::Arc<dyn wicked_estate_overlay::XedgeWrite>) -> Self {
-            Self {
-                inner,
-                fail: std::sync::atomic::AtomicBool::new(true),
-                calls: std::sync::atomic::AtomicUsize::new(0),
-            }
-        }
-        fn calls(&self) -> usize {
-            self.calls.load(std::sync::atomic::Ordering::SeqCst)
-        }
         fn check(&self) -> Result<()> {
-            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(wicked_estate_core::Error::Storage(
                     "injected delete failure".into(),
@@ -1789,10 +1529,6 @@ mod tests {
             self.check()?;
             self.inner.delete_by_src_id(src_engine, src_id)
         }
-        fn delete_by_src_ids(&self, src_engine: &str, src_ids: &[String]) -> Result<u64> {
-            self.check()?;
-            self.inner.delete_by_src_ids(src_engine, src_ids)
-        }
         fn put_typed(&self, e: &wicked_estate_overlay::TypedXEdge) -> Result<()> {
             self.inner.put_typed(e)
         }
@@ -1807,6 +1543,15 @@ mod tests {
             self.check()?;
             self.inner.delete_typed_by_owner(owner)
         }
+        fn delete_links(
+            &self,
+            src_engines: &[&str],
+            src_ids: &[String],
+            bound: std::time::Duration,
+        ) -> Result<u64> {
+            self.check()?;
+            self.inner.delete_links(src_engines, src_ids, bound)
+        }
         fn typed_len(&self) -> Result<u64> {
             self.inner.typed_len()
         }
@@ -1816,14 +1561,14 @@ mod tests {
     }
 
     /// #744: a link delete that fails after the knowledge commit is an error that says the
-    /// write committed and names the ids whose links remain; the write stays committed and the
-    /// cleanup stays queued. The pass stops at the first overlay failure. Later writes go ahead:
-    /// within the backoff they make no overlay call; after it they retry, and the first write
-    /// once the overlay works removes the links.
+    /// write committed and names the ids whose links remain; the write stays committed.
     #[test]
-    fn a_failed_unlink_after_the_commit_names_the_ids_and_the_next_write_retries() {
+    fn a_failed_unlink_after_the_commit_names_the_ids_and_the_write_stays() {
         let inner = crate::testing::xedge();
-        let failing = std::sync::Arc::new(FailingDeletes::new(inner.clone()));
+        let failing = std::sync::Arc::new(FailingDeletes {
+            inner: inner.clone(),
+            fail: std::sync::atomic::AtomicBool::new(true),
+        });
         let mut eng = crate::testing::engine()
             .unwrap()
             .with_xedge_store(failing.clone());
@@ -1846,12 +1591,7 @@ mod tests {
             "{err}"
         );
         assert!(err.contains("2 of its 2 removed node(s)"), "{err}");
-        assert!(
-            err.contains("they stay queued, and a later knowledge write retries them"),
-            "{err}"
-        );
         assert!(err.contains(&doc.0) && err.contains(&chunks[0].0), "{err}");
-        assert_eq!(failing.calls(), 1, "the pass stops at the first failure");
         assert!(
             eng.node(&doc).unwrap().is_none(),
             "the replacement stays committed"
@@ -1861,141 +1601,77 @@ mod tests {
             3,
             "its links remain, as the error says"
         );
-        assert_eq!(queued(&eng), 2, "the cleanup stays queued");
-        // Within the backoff a write goes ahead without an overlay call.
+        // Nothing removed: no link delete is attempted, so no error.
         let report = eng
             .forget(&ForgetTarget::Source("cite:none".into()))
             .unwrap();
         assert_eq!(report.forgotten, 0);
-        assert_eq!(failing.calls(), 1);
-        // After it, a write retries, fails at the first call again, and still goes ahead.
-        eng.unlink_retry_after = None;
-        let id = eng
-            .write(&KNode::new(KClass::Concept, "kept", "", "s", 3))
-            .unwrap();
-        assert!(eng.node(&id).unwrap().is_some(), "the write went ahead");
-        assert_eq!(failing.calls(), 2);
-        assert_eq!(queued(&eng), 2);
-        assert_eq!(links(&inner, &doc.0), 3);
-        // The overlay works again: the next write after the backoff runs the cleanup first.
-        failing
-            .fail
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        eng.unlink_retry_after = None;
-        eng.write(&KNode::new(KClass::Concept, "unrelated", "", "s", 4))
-            .unwrap();
-        for id in [&doc.0, &chunks[0].0] {
-            assert_eq!(links(&inner, id), 0, "{id}: the retry removed them");
-        }
-        assert_eq!(queued(&eng), 0);
     }
 
-    /// #744: a pass runs at most UNLINK_PASS_CAP entries under the writer lock, so a backlog
-    /// costs each write one capped pass and shrinks by one pass per write. Prints the pass time
-    /// (run with --nocapture for the number).
+    /// #744 r2: a removal's link cleanup blocked by another overlay transaction's lock gives up
+    /// within UNLINK_BOUND. The removal stays committed, the error names the ids, the links stay
+    /// (readers skip them), and the knowledge writer lock is free again: another engine writes
+    /// at once while the overlay is still locked. On the suite's backend (a SQLite xedge file, or
+    /// a Postgres schema whose writer row another transaction holds). NEGATIVE CONTROL: the
+    /// overlay delete unbounded (it waits until the holder lets go, 3 x UNLINK_BOUND later).
     #[test]
-    fn a_cleanup_pass_is_capped_and_a_backlog_drains_across_writes() {
-        let xedge = crate::testing::xedge();
-        let mut eng = crate::testing::engine()
-            .unwrap()
-            .with_xedge_store(xedge.clone());
-        let extra = 44;
-        let ids: Vec<SymbolId> = (0..UNLINK_PASS_CAP + extra)
-            .map(|i| SymbolId(format!("gone-{i:04}")))
-            .collect();
-        for id in &ids {
-            link3(&xedge, &id.0);
-        }
-        queue(&mut eng, &ids);
+    fn a_blocked_unlink_gives_up_within_the_bound_and_frees_the_writer() {
+        let store = crate::testing::Durable::new();
+        let overlay = crate::testing::LockableXedge::new();
+        let mut eng = store.open().with_xedge_store(overlay.xedge.clone());
+        let (doc, chunks) = eng
+            .ingest(
+                "refunds",
+                &["refunds within 30 days".into()],
+                "",
+                "cite:r",
+                1,
+            )
+            .unwrap();
+        link3(&overlay.xedge, &doc.0);
+
+        let hold = overlay.hold_writer_lock();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _ = released.recv_timeout(3 * UNLINK_BOUND);
+            drop(hold);
+        });
         let started = std::time::Instant::now();
-        eng.write(&KNode::new(KClass::Concept, "first", "", "s", 1))
-            .unwrap();
-        let first = started.elapsed();
-        assert_eq!(
-            queued(&eng),
-            extra,
-            "one pass ran {UNLINK_PASS_CAP} entries"
-        );
-        eng.write(&KNode::new(KClass::Concept, "second", "", "s", 2))
-            .unwrap();
-        assert_eq!(queued(&eng), 0, "the next write ran the rest");
-        for id in &ids {
-            assert_eq!(links(&xedge, &id.0), 0, "{id}");
-        }
-        println!(
-            "unlink pass: {UNLINK_PASS_CAP} entries ({} links) in {} ms, write included",
-            3 * UNLINK_PASS_CAP,
-            first.as_millis()
-        );
-    }
-
-    /// #744: a queued entry survives redaction (`redact-store` rewrites node names): its name
-    /// is the id in hex, and the id decodes back from it.
-    #[test]
-    fn a_queued_entry_survives_redaction() {
-        // A made-up id with a secret-shaped assignment in it; not a real credential.
-        let id = SymbolId("note password=example-not-a-secret-123".into()); // ggignore
-        let entry = unlink_entry(&id);
-        let mut raw = entry.clone();
-        raw.name = id.0.clone();
+        let err = eng
+            .forget(&ForgetTarget::Source("cite:r".into()))
+            .unwrap_err()
+            .to_string();
+        let took = started.elapsed();
         assert!(
-            wicked_estate_core::redact::redact_text_node(&raw).is_some(),
-            "redaction rewrites this id as a plain name"
+            took < UNLINK_BOUND + std::time::Duration::from_secs(4),
+            "the cleanup gave up within the bound: {took:?}"
         );
-        let entry = wicked_estate_core::redact::redact_text_node(&entry).unwrap_or(entry);
-        assert_eq!(unlink_target(&entry), Some(id));
-    }
+        assert!(
+            took >= UNLINK_BOUND / 2,
+            "it waited on the held lock: {took:?}"
+        );
+        assert!(err.contains("the knowledge write committed"), "{err}");
+        assert!(err.contains(&doc.0) && err.contains(&chunks[0].0), "{err}");
+        assert!(eng.node(&doc).unwrap().is_none(), "the removal stays");
 
-    /// #744: every kind of knowledge write runs the queue before it writes.
-    #[test]
-    fn every_knowledge_write_runs_the_queue_first() {
-        type Step = fn(&mut KnowledgeEngine, &SymbolId, &SymbolId);
-        let kinds: [(&str, Step); 6] = [
-            ("write", |e, _, _| {
-                e.write(&KNode::new(KClass::Concept, "w", "", "s", 9))
-                    .map(drop)
-                    .unwrap()
-            }),
-            ("write_with_deps", |e, _, _| {
-                e.write_with_deps(&KNode::new(KClass::Concept, "d", "", "s", 9), &[], false)
-                    .map(drop)
-                    .unwrap()
-            }),
-            ("ingest", |e, _, _| {
-                e.ingest("t", &["c".into()], "", "cite:i", 9)
-                    .map(drop)
-                    .unwrap()
-            }),
-            ("relate", |e, a, b| {
-                e.relate(a, b, "supports", 0.5, 0, "test").unwrap()
-            }),
-            ("forget", |e, _, _| {
-                e.forget(&ForgetTarget::Source("cite:none".into()))
-                    .map(drop)
-                    .unwrap()
-            }),
-            ("finish_proposal", |e, _, _| {
-                e.finish_proposal("none").unwrap()
-            }),
-        ];
-        for (kind, step) in kinds {
-            let xedge = crate::testing::xedge();
-            let mut eng = crate::testing::engine()
-                .unwrap()
-                .with_xedge_store(xedge.clone());
-            let a = eng
-                .write(&KNode::new(KClass::Concept, "a", "", "s", 1))
-                .unwrap();
-            let b = eng
-                .write(&KNode::new(KClass::Concept, "b", "", "s", 1))
-                .unwrap();
-            let gone = SymbolId("gone".into());
-            link3(&xedge, &gone.0);
-            queue(&mut eng, std::slice::from_ref(&gone));
-            step(&mut eng, &a, &b);
-            assert_eq!(links(&xedge, &gone.0), 0, "{kind} ran the queue");
-            assert_eq!(queued(&eng), 0, "{kind}");
-        }
+        // The knowledge writer is free while the overlay is still locked.
+        let mut other = store.open();
+        let started = std::time::Instant::now();
+        other
+            .forget(&ForgetTarget::Source("cite:none".into()))
+            .unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "another knowledge write was not held: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            links(&overlay.xedge, &doc.0),
+            3,
+            "the links stay, as the error says"
+        );
+        release.send(()).unwrap();
+        holder.join().unwrap();
     }
 
     #[test]

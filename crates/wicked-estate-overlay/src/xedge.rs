@@ -98,6 +98,26 @@ impl XEdge {
     }
 }
 
+/// Test support (feature `test-support`): another connection holding `xedge.db`'s write lock
+/// (`BEGIN IMMEDIATE`), as a concurrent writer does, until it is dropped.
+#[cfg(feature = "test-support")]
+pub struct SqliteWriterLockHold(#[allow(dead_code)] Connection);
+
+#[cfg(feature = "test-support")]
+impl XedgeStore {
+    /// Test support (feature `test-support`): take the write lock of the `xedge.db` at `path` on
+    /// another connection and keep it until the returned guard is dropped.
+    pub fn hold_writer_lock(path: &str) -> Result<SqliteWriterLockHold> {
+        let conn = Connection::open(path).map_err(map_err)?;
+        conn.execute_batch("BEGIN IMMEDIATE").map_err(map_err)?;
+        Ok(SqliteWriterLockHold(conn))
+    }
+}
+
+/// How long a write waits for another connection's lock on `xedge.db` before it fails
+/// (rusqlite's default, set explicitly so [`XedgeStore::delete_links`] can restore it).
+pub const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The single-writer `xedge.db` store. Holds the only write connection (OQ-X8: single writer; an
 /// in-process [`Mutex`] is the advisory lock for this build — a file lock / writer actor is the
 /// multi-process upgrade, not load-bearing for the read-union). Clone-cheap [`XedgeReader`]s are
@@ -122,6 +142,7 @@ impl XedgeStore {
     }
 
     fn from_conn(conn: Connection) -> Result<Self> {
+        conn.busy_timeout(BUSY_TIMEOUT).map_err(map_err)?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              CREATE TABLE IF NOT EXISTS meta (
@@ -222,27 +243,6 @@ impl XedgeStore {
             )
             .map_err(map_err)?;
         Ok(n as u64)
-    }
-
-    /// [`delete_by_src_id`](Self::delete_by_src_id) for many ids, in ONE transaction. Returns the
-    /// number of rows removed.
-    pub fn delete_by_src_ids(&self, src_engine: &str, src_ids: &[String]) -> Result<u64> {
-        if src_ids.is_empty() {
-            return Ok(0);
-        }
-        let mut conn = self.conn.lock().expect("xedge mutex poisoned");
-        let tx = conn.transaction().map_err(map_err)?;
-        let mut n = 0u64;
-        for id in src_ids {
-            n += tx
-                .execute(
-                    "DELETE FROM xedges WHERE src_engine = ?1 AND src_id = ?2",
-                    rusqlite::params![src_engine, id],
-                )
-                .map_err(map_err)? as u64;
-        }
-        tx.commit().map_err(map_err)?;
-        Ok(n)
     }
 
     /// Mint a cheap, owned, `Send` reader sharing this store's database (D-X2 — the read seam the

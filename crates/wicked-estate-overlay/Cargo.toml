@@ -18,6 +18,9 @@ sqlx = { version = "0.8", features = ["postgres", "runtime-tokio-rustls"], optio
 default = []
 # The xedge overlay on a team Postgres (`PgXedgeStore`).
 postgres = ["dep:sqlx", "wicked-estate-store/postgres"]
+# Test support for other crates' tests: hold a store's writer lock from another transaction.
+# Never enabled by a release build.
+test-support = []
 
 [dev-dependencies]
 tempfile = "3"
