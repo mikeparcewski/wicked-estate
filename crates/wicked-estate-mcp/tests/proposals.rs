@@ -56,7 +56,7 @@ fn result_payload(resp: &Value) -> Value {
 fn knowledge_proposal_submit_readonly_preserves_payload_and_facets() {
     let store = SqliteStore::in_memory().unwrap();
     let mut mem = MemoryEngine::in_memory().unwrap();
-    let mut know = KnowledgeEngine::in_memory().unwrap();
+    let mut know = wicked_estate_knowledge::testing::engine().unwrap();
     let payload = json!({
         "content": "The ledger is rebuilt nightly from the journal.",
         "class": "concept",
@@ -109,7 +109,7 @@ fn knowledge_proposal_submit_readonly_preserves_payload_and_facets() {
 fn knowledge_proposal_submit_requires_source_and_content() {
     let store = SqliteStore::in_memory().unwrap();
     let mut mem = MemoryEngine::in_memory().unwrap();
-    let mut know = KnowledgeEngine::in_memory().unwrap();
+    let mut know = wicked_estate_knowledge::testing::engine().unwrap();
     for field in ["source", "content"] {
         for bad in [
             None,
@@ -150,7 +150,7 @@ fn knowledge_proposal_submit_requires_source_and_content() {
 fn knowledge_proposal_approve_writes_recallable_node_with_source() {
     let store = SqliteStore::in_memory().unwrap();
     let mut mem = MemoryEngine::in_memory().unwrap();
-    let mut know = KnowledgeEngine::in_memory().unwrap();
+    let mut know = wicked_estate_knowledge::testing::engine().unwrap();
     let submitted = call(
         &store,
         &mut mem,
@@ -217,7 +217,7 @@ fn knowledge_proposal_approve_writes_recallable_node_with_source() {
 fn knowledge_proposal_retry_after_write_keeps_one_node() {
     let store = SqliteStore::in_memory().unwrap();
     let mut mem = MemoryEngine::in_memory().unwrap();
-    let mut know = KnowledgeEngine::in_memory().unwrap();
+    let mut know = wicked_estate_knowledge::testing::engine().unwrap();
     let pid = mem
         .submit_proposal(
             "knowledge",
@@ -269,7 +269,7 @@ fn knowledge_proposal_retry_after_write_keeps_one_node() {
 fn knowledge_proposal_reject_writes_nothing() {
     let store = SqliteStore::in_memory().unwrap();
     let mut mem = MemoryEngine::in_memory().unwrap();
-    let mut know = KnowledgeEngine::in_memory().unwrap();
+    let mut know = wicked_estate_knowledge::testing::engine().unwrap();
     let submitted = call(
         &store,
         &mut mem,
@@ -319,7 +319,7 @@ fn knowledge_proposal_reject_writes_nothing() {
 fn knowledge_proposal_submit_validates_optional_fields_and_facets() {
     let store = SqliteStore::in_memory().unwrap();
     let mut mem = MemoryEngine::in_memory().unwrap();
-    let mut know = KnowledgeEngine::in_memory().unwrap();
+    let mut know = wicked_estate_knowledge::testing::engine().unwrap();
     for (field, bad) in [
         ("class", json!("wiki")),
         ("class", json!(null)),
@@ -364,7 +364,7 @@ fn knowledge_proposal_submit_validates_optional_fields_and_facets() {
 fn knowledge_proposal_approve_supports_all_classes() {
     let store = SqliteStore::in_memory().unwrap();
     let mut mem = MemoryEngine::in_memory().unwrap();
-    let mut know = KnowledgeEngine::in_memory().unwrap();
+    let mut know = wicked_estate_knowledge::testing::engine().unwrap();
     for class in ["doc", "section", "chunk", "concept"] {
         let submitted = call(
             &store,
@@ -407,7 +407,7 @@ fn knowledge_proposal_approve_supports_all_classes() {
 fn proposal_approve_memory_and_policy_routing_unchanged() {
     let store = SqliteStore::in_memory().unwrap();
     let mut mem = MemoryEngine::in_memory().unwrap();
-    let mut know = KnowledgeEngine::in_memory().unwrap();
+    let mut know = wicked_estate_knowledge::testing::engine().unwrap();
     for (kind, payload, outcome) in [
         (
             "memory",
@@ -489,7 +489,7 @@ fn proposal_approve_memory_and_policy_routing_unchanged() {
 fn readonly_allows_proposal_submit_but_refuses_approve_and_reject() {
     let store = SqliteStore::in_memory().unwrap();
     let mut mem = MemoryEngine::in_memory().unwrap();
-    let mut know = KnowledgeEngine::in_memory().unwrap();
+    let mut know = wicked_estate_knowledge::testing::engine().unwrap();
 
     // ── 1. proposal.submit under --readonly SUCCEEDS (the safe-write exception) ──
     let resp = call(
@@ -591,7 +591,7 @@ fn proposal_submit_stamps_provenance_from_env_not_args() {
     // so provenance is the empty map — and an attacker-supplied provenance arg does not leak in.
     let store = SqliteStore::in_memory().unwrap();
     let mut mem = MemoryEngine::in_memory().unwrap();
-    let mut know = KnowledgeEngine::in_memory().unwrap();
+    let mut know = wicked_estate_knowledge::testing::engine().unwrap();
 
     let resp = call(
         &store,
@@ -628,7 +628,7 @@ fn proposal_submit_stamps_provenance_from_env_not_args() {
 fn proposal_submit_rejects_invalid_kind_type_and_missing_payload() {
     let store = SqliteStore::in_memory().unwrap();
     let mut mem = MemoryEngine::in_memory().unwrap();
-    let mut know = KnowledgeEngine::in_memory().unwrap();
+    let mut know = wicked_estate_knowledge::testing::engine().unwrap();
 
     // invalid kind_type (uppercase) ⇒ -32602
     let resp = call(
@@ -663,7 +663,7 @@ fn proposal_submit_rejects_invalid_kind_type_and_missing_payload() {
 fn proposal_submit_validates_memory_tier_and_policy_severity_enums() {
     let store = SqliteStore::in_memory().unwrap();
     let mut mem = MemoryEngine::in_memory().unwrap();
-    let mut know = KnowledgeEngine::in_memory().unwrap();
+    let mut know = wicked_estate_knowledge::testing::engine().unwrap();
 
     // A drifted memory tier ("long_term"/"durable") fails loud at SUBMIT (so the worker corrects
     // now, not silently at approval).
@@ -805,7 +805,7 @@ fn proposal_submit_validates_memory_tier_and_policy_severity_enums() {
 fn proposal_submit_validates_reach_per_kind() {
     let store = SqliteStore::in_memory().unwrap();
     let mut mem = MemoryEngine::in_memory().unwrap();
-    let mut know = KnowledgeEngine::in_memory().unwrap();
+    let mut know = wicked_estate_knowledge::testing::engine().unwrap();
     let cases = [
         (
             "memory",

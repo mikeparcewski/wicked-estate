@@ -1,14 +1,16 @@
 //! The invisible-until-complete protocol through the real binary (DES-KNOWLEDGE-DATA-001 §10.1):
 //! an approval interrupted after its node was written (its journal still there, the proposal still
 //! pending) is hidden by a `--readonly` server, which writes nothing, and rolled back by the next
-//! write-mode server's start-up sweep before it answers a single read. On-disk stores, a real
-//! process per phase.
+//! write-mode server's start-up sweep before it answers a single read. Durable stores, a real
+//! process per phase. The knowledge store is on the suite's backend (`WICKED_TEST_KNOWLEDGE_BACKEND`:
+//! a file, or a Postgres schema the servers reach through `WICKED_KNOWLEDGE_DB`, C7/C8).
 
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use wicked_estate_knowledge::testing::Durable;
 use wicked_estate_knowledge::{KnowledgeApi, KnowledgeEngine};
 use wicked_estate_memory::MemoryEngine;
 use wicked_estate_memory_core::ProposalState;
@@ -16,12 +18,13 @@ use wicked_estate_overlay::XedgeStore;
 
 /// Run one server process over `home`, send `requests` (after initialize), return the responses
 /// by id. Stdin closes after the last request; the server exits.
-fn serve(home: &Path, readonly: bool, requests: &[Value]) -> Vec<Value> {
+fn serve(home: &Path, knowledge: &Durable, readonly: bool, requests: &[Value]) -> Vec<Value> {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_wicked-estate-mcp"));
     cmd.env_clear()
         .env("HOME", home)
         .env("WICKED_HOME", home)
         .env("WICKED_ESTATE_DB", home.join("graph.db"))
+        .env("WICKED_KNOWLEDGE_DB", knowledge.spec())
         .current_dir(home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -64,14 +67,12 @@ fn items(resp: &Value) -> Vec<Value> {
     v["items"].as_array().cloned().unwrap_or_default()
 }
 
-fn engines(home: &Path) -> (MemoryEngine, KnowledgeEngine) {
+fn engines(home: &Path, knowledge: &Durable) -> (MemoryEngine, KnowledgeEngine) {
     let xedge = Arc::new(XedgeStore::open(home.join("xedge.db").to_str().unwrap()).unwrap());
     let mem = MemoryEngine::open(home.join("memory.db").to_str().unwrap())
         .unwrap()
         .with_xedge_store(xedge.clone());
-    let know = KnowledgeEngine::open(home.join("knowledge.db").to_str().unwrap())
-        .unwrap()
-        .with_xedge_store(xedge);
+    let know = knowledge.open().with_xedge_store(xedge);
     (mem, know)
 }
 
@@ -79,9 +80,10 @@ fn engines(home: &Path) -> (MemoryEngine, KnowledgeEngine) {
 fn readonly_hides_an_interrupted_approval_and_the_write_mode_startup_sweep_rolls_it_back() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
+    let knowledge = Durable::new();
     // An approval that died after writing its node (journal at t=1: long past the grace).
     let pid = {
-        let (mut mem, mut know) = engines(home);
+        let (mut mem, mut know) = engines(home, &knowledge);
         let pid = mem
             .submit_proposal(
                 "knowledge",
@@ -101,7 +103,7 @@ fn readonly_hides_an_interrupted_approval_and_the_write_mode_startup_sweep_rolls
     };
 
     // A read-only server writes nothing, so it cannot sweep: it hides the node instead.
-    let ro = serve(home, true, &[recall(1)]);
+    let ro = serve(home, &knowledge, true, &[recall(1)]);
     assert_eq!(ro.len(), 1, "{ro:?}");
     assert!(
         items(&ro[0]).is_empty(),
@@ -109,7 +111,7 @@ fn readonly_hides_an_interrupted_approval_and_the_write_mode_startup_sweep_rolls
         ro[0]
     );
     {
-        let (_, know) = engines(home);
+        let (_, know) = engines(home, &knowledge);
         assert_eq!(
             know.applying_proposals().unwrap().len(),
             1,
@@ -118,9 +120,9 @@ fn readonly_hides_an_interrupted_approval_and_the_write_mode_startup_sweep_rolls
     }
 
     // The write-mode server sweeps before its first read: rolled back, still pending.
-    let rw = serve(home, false, &[recall(1)]);
+    let rw = serve(home, &knowledge, false, &[recall(1)]);
     assert!(items(&rw[0]).is_empty(), "{:?}", rw[0]);
-    let (mut mem, mut know) = engines(home);
+    let (mut mem, mut know) = engines(home, &knowledge);
     assert!(know.applying_proposals().unwrap().is_empty(), "swept");
     let pending = mem
         .list_proposals(Some("knowledge"), Some(ProposalState::Pending))
@@ -134,6 +136,6 @@ fn readonly_hides_an_interrupted_approval_and_the_write_mode_startup_sweep_rolls
         .unwrap();
     know.finish_proposal(&pid).unwrap();
     drop((mem, know));
-    let after = serve(home, true, &[recall(1)]);
+    let after = serve(home, &knowledge, true, &[recall(1)]);
     assert_eq!(items(&after[0]).len(), 1, "{:?}", after[0]);
 }

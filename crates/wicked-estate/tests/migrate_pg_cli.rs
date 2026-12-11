@@ -20,7 +20,7 @@ use wicked_estate_knowledge::{
 };
 use wicked_estate_memory::MemoryEngine;
 use wicked_estate_memory_core::{Facets, MemKind, Memory, Proposal, ProposalState, Scope, Tier};
-use wicked_estate_overlay::{XEdge, XedgeRead, XedgeStore, XedgeWrite};
+use wicked_estate_overlay::{XEdge, XedgeStore, XedgeWrite};
 use wicked_estate_store::postgres::schema_has_tables;
 use wicked_estate_store::{PostgresStore, SqliteStore, split_pg_spec};
 
@@ -541,7 +541,9 @@ fn xedge_rows_migrate_with_their_epochs() {
     assert_eq!(counts(&s, "typed_xedges", "copied"), all_typed.len() as u64);
     assert_eq!(s["verified"], json!(true));
     let (base, sch) = split_pg_spec(&url).unwrap();
-    let team = wicked_estate_overlay::PgXedgeStore::open_readonly(&base, &sch).unwrap();
+    let team = wicked_estate_overlay::XedgeWrite::reader(
+        &wicked_estate_overlay::PgXedgeStore::open_readonly(&base, &sch).unwrap(),
+    );
     // Every row, with its epochs, confidence, provenance and meta.
     assert_eq!(team.all_edges().unwrap(), all_plain);
     assert_eq!(team.all_typed().unwrap(), all_typed);

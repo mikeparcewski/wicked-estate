@@ -45,7 +45,7 @@ impl Rig {
         Self {
             store: SqliteStore::in_memory().unwrap(),
             memory: MemoryEngine::with_backend(Box::new(backend), ":memory:").unwrap(),
-            knowledge: KnowledgeEngine::in_memory().unwrap(),
+            knowledge: wicked_estate_knowledge::testing::engine().unwrap(),
         }
     }
 

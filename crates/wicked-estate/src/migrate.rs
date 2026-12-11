@@ -930,7 +930,7 @@ mod imp {
             {
                 let r = PgXedgeStore::open_readonly(&target.url, &target.schema)
                     .map_err(|e| target.err(e))?;
-                Some(std::sync::Arc::new(r) as std::sync::Arc<dyn XedgeRead>)
+                Some(wicked_estate_overlay::XedgeWrite::reader(&r))
             }
             None => None,
         };
