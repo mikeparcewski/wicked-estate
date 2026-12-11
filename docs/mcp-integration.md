@@ -100,8 +100,8 @@ serves the local graph it names and warns (on stderr, in the `initialize` instru
 `tools/list` `_meta`). To have the team profile win, name the graph with
 `WICKED_ESTATE_DB` instead of `--db`, for example
 `claude mcp add wicked-estate -s project -e WICKED_ESTATE_DB="$PWD/.wicked-estate/graph.db" -- wicked-estate-mcp`.
-The server cannot serve the shared Postgres store yet, so that launch then refuses to start with a
-clear message ([team-runtime.md](team-runtime.md)).
+That launch then serves the shared Postgres graph (its memory and knowledge stores stay local for
+now; [team-runtime.md](team-runtime.md)).
 
 **Or a project `.mcp.json`** (repo root):
 

@@ -832,11 +832,17 @@ pub struct ServerStatus {
     /// The confirmed-missing memory path served by an in-memory stand-in under `--readonly`.
     /// A proposal submitted there would be lost, so the unified dispatcher refuses it.
     pub memory_store_absent: Option<String>,
-    /// Why the code-graph tools are refused, when a `--readonly` server would not serve its graph
-    /// (wicked-crew#1497): a schema older than this build's, or a graph it cannot open read-only.
-    /// The tools stay advertised; every call is refused with this reason, and the `initialize`
-    /// `instructions` and the `tools/list` `_meta` carry it. `None` = the graph is served.
+    /// Why the code-graph tools are refused, when the server would not serve its graph: a graph
+    /// that did not open (wicked-estate#491), or, under `--readonly`, a schema older than this
+    /// build's or a graph it cannot open read-only (wicked-crew#1497). The tools stay advertised;
+    /// every call is refused with this reason, and the `initialize` `instructions` and the
+    /// `tools/list` `_meta` carry it. `None` = the graph is served.
     pub graph_unavailable: Option<String>,
+    /// Why `SemanticSearch` is not served although the graph is: the graph store keeps no
+    /// embeddings (a Postgres team graph), or its vector store did not open. A call is refused with
+    /// this reason and the `tools/list` `_meta` carries it. `None` = nothing to report (the
+    /// dim-guard alone decides).
+    pub semantic_unavailable: Option<String>,
     /// Set when an explicit `--db` outranks `WICKED_RUNTIME=team`, or an unrecognized
     /// `WICKED_RUNTIME` value (wicked-estate#725): the server serves that store, not a shared team
     /// store. Never silent: it rides the `initialize` `instructions` and the `tools/list` `_meta`.
@@ -885,6 +891,12 @@ impl ServerStatus {
     /// This status with the code-graph tools refused for `reason` (wicked-crew#1497).
     pub fn with_graph_unavailable(mut self, reason: impl Into<String>) -> Self {
         self.graph_unavailable = Some(reason.into());
+        self
+    }
+
+    /// This status with `SemanticSearch` refused for `reason` (a graph without a vector store).
+    pub fn with_semantic_unavailable(mut self, reason: impl Into<String>) -> Self {
+        self.semantic_unavailable = Some(reason.into());
         self
     }
 }
@@ -1192,6 +1204,11 @@ pub fn handle_request_unified_status(
                     return err_response(&id, -32603, &format!("tool '{tool}' refused: {reason}"));
                 }
             }
+            if tool == "SemanticSearch" {
+                if let Some(reason) = &status.semantic_unavailable {
+                    return err_response(&id, -32603, &format!("tool '{tool}' refused: {reason}"));
+                }
+            }
             match tool {
                 "SearchEntity" | "RetrieveEntity" | "TraverseGraph" | "ExportScope" | "Path"
                 | "BlastRadius" | "FetchContent" | "ContextBundle" | "RulesInventory"
@@ -1327,15 +1344,24 @@ pub fn refuse_incomplete_export(resp: &mut Value, markers: &GraphMarkers) {
 /// an index, overlay or evidence write another process commits meanwhile is wholly in or wholly
 /// out of the answer. No snapshot, no answer.
 pub fn export_in_snapshot(
-    store: &wicked_estate_store::SqliteStore,
+    store: &dyn wicked_estate_store::GraphStoreMutExt,
     id: &Value,
-    call: impl FnOnce(&wicked_estate_store::SqliteStore) -> Value,
+    call: impl FnOnce(&dyn wicked_estate_store::GraphStoreMutExt) -> Value,
 ) -> Value {
+    let mut call = Some(call);
+    let mut answer = None;
     store
-        .read_snapshot(|s| {
-            let mut resp = call(s);
-            refuse_incomplete_export(&mut resp, &graph_markers(s));
-            resp
+        .with_read_snapshot(&mut |s| {
+            if let Some(call) = call.take() {
+                let mut resp = call(s);
+                refuse_incomplete_export(&mut resp, &graph_markers(s));
+                answer = Some(resp);
+            }
+        })
+        .and_then(|()| {
+            answer.ok_or_else(|| {
+                wicked_estate_core::Error::Invalid("the snapshot never ran the export".into())
+            })
         })
         .unwrap_or_else(|e| {
             json!({
@@ -1602,6 +1628,12 @@ fn tools_list_unified(
                 "notice": memory_unavailable_notice(reason),
             });
         }
+    }
+    if let Some(reason) = &status.semantic_unavailable {
+        result["_meta"]["wicked-estate/semantic"] = json!({
+            "available": false,
+            "reason": reason,
+        });
     }
     if !domains_available {
         if let Some(reason) = &status.domains_unavailable {
