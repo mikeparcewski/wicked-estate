@@ -216,7 +216,7 @@ wicked-estate watch ./my-project --db graph.db
   **Postgres** (`--db postgres://…?schema=<name>`; the release binaries include the backend, a source build
   needs `--features postgres`) for a shared team graph with concurrent writers and
   server-side traversal. The MCP server serves a Postgres code graph too, and memory and knowledge
-  on the same Postgres when `WICKED_MEMORY_DB` and `WICKED_KNOWLEDGE_DB` name it ([docs/team-runtime.md](./docs/team-runtime.md)). No re-index, no query changes — storage is a backend, not a rewrite. The DB
+  on the same Postgres when `WICKED_MEMORY_DB` and `WICKED_KNOWLEDGE_DB` name it, each with its own `?schema=` ([docs/team-runtime.md](./docs/team-runtime.md)). No re-index, no query changes — storage is a backend, not a rewrite. The DB
   layer is swappable (the same seam SurrealDB will land behind).
 
 ## Architecture

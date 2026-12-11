@@ -1131,13 +1131,13 @@ function Storage() {
     ['Writers', 'one writer, no daemon', 'the whole team, concurrently'],
     ['Setup', 'nothing to run', 'WICKED_STORE_URL=postgres://…?schema=…, on a --features postgres build'],
     ['MCP server', 'serves it', 'serves the team graph; a local --db or WICKED_ESTATE_DB outranks it, with a warning'],
-    ['Memory and knowledge', 'local SQLite', 'on the team Postgres too, served by the MCP server'],
+    ['Memory and knowledge', 'local SQLite', 'the MCP server serves them from the team Postgres when WICKED_MEMORY_DB and WICKED_KNOWLEDGE_DB name it'],
   ]
   const mode = shared ? 'team' : 'solo'
   return (
     <Section id="storage">
       <Head n="04" label="Where it lives" title="Local by default." wide
-        sub={<>The CLI and the MCP server keep the graph, memory and knowledge in local SQLite, with no database server to run. <span className="sub-fine">A team can share all three on one PostgreSQL instead; the MCP server serves them, the CLI the graph. Given a local --db in team mode, either warns and serves it.</span></>} />
+        sub={<>The CLI and the MCP server keep the graph, memory and knowledge in local SQLite, with no database server to run. <span className="sub-fine">A team can share all three on one PostgreSQL instead, each store opting in. Given a local --db in team mode, either warns and serves it.</span></>} />
       <div className="seg-row" role="group" aria-label="Storage">
         <button type="button" className="seg" aria-pressed={!shared} data-on={!shared} onClick={() => setShared(false)}>SQLite · solo</button>
         <button type="button" className="seg" aria-pressed={shared} data-on={shared} onClick={() => setShared(true)}>PostgreSQL · team</button>
@@ -1146,7 +1146,7 @@ function Storage() {
       <div className="sd-grid">
         <div className="rock-panel sd" data-mode={mode} role="img"
           aria-label={shared
-            ? 'Team: the code graph, memory and knowledge move to a shared PostgreSQL; the CLI and the MCP server serve the graph, and the MCP server serves memory and knowledge'
+            ? 'Team: the code graph moves to a shared PostgreSQL that the CLI and the MCP server serve; memory and knowledge join it, served by the MCP server, when WICKED_MEMORY_DB and WICKED_KNOWLEDGE_DB name it'
             : 'Solo: one machine holds graph.db, memory and knowledge in SQLite, with the CLI and the MCP server attached'}>
           <div className="sd-box sd-box--local">
             <p className="sd-label">Your machine</p>
@@ -1168,7 +1168,7 @@ function Storage() {
             <div className="sd-dbs sd-dbs--shared">
               {/* solo shows the team picture as a dimmed outline */}
               <span className="sd-shared-cyls">
-                <span className="cyl cyl--graph sd-shared-db sd-shared-graph"><i />graph</span>
+                <span className="cyl cyl--graph sd-shared-db"><i />graph</span>
                 <span className="cyl cyl--memory sd-shared-db"><i />memory</span>
                 <span className="cyl cyl--knowledge sd-shared-db"><i />knowledge</span>
               </span>
