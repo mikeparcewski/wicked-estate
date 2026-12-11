@@ -100,11 +100,6 @@ impl DomainStore for crate::PostgresStore {
         crate::PostgresStore::begin_serialized_write(self, writer)
     }
     fn data_version(&self) -> Result<u64> {
-        // No exact equivalent yet: PG has no per-database commit counter, and a version row the
-        // writers bump is store DDL (scope item C4). A guessed value could not see another
-        // session's commit, so a reader that needs it is refused instead of answered mixed.
-        Err(wicked_estate_core::Error::Invalid(
-            "data_version is not available on the Postgres store yet (scope item C4)".into(),
-        ))
+        crate::PostgresStore::data_version(self)
     }
 }

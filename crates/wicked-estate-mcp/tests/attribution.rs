@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use wicked_estate_core::RetrievalTool;
-use wicked_estate_knowledge::{KnowledgeApi, KnowledgeEngine};
+use wicked_estate_knowledge::KnowledgeApi;
 use wicked_estate_mcp::{DomainHandles, McpContext, handle_request_unified};
 use wicked_estate_memory::MemoryEngine;
 use wicked_estate_memory_core::MemoryApi;
@@ -64,7 +64,7 @@ fn knowledge_recall_items_carry_source_on_wire() {
     let mut memory = MemoryEngine::in_memory()
         .unwrap()
         .with_xedge_store(xedge.clone());
-    let mut knowledge = KnowledgeEngine::in_memory()
+    let mut knowledge = wicked_estate_knowledge::testing::engine()
         .unwrap()
         .with_xedge_store(xedge.clone());
 
@@ -142,7 +142,7 @@ fn memory_recall_items_carry_item_scope_not_query_scope() {
     let mut memory = MemoryEngine::in_memory()
         .unwrap()
         .with_xedge_store(xedge.clone());
-    let mut knowledge = KnowledgeEngine::in_memory()
+    let mut knowledge = wicked_estate_knowledge::testing::engine()
         .unwrap()
         .with_xedge_store(xedge.clone());
 

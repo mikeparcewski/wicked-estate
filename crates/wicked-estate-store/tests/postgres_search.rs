@@ -607,11 +607,11 @@ fn readonly_open_detects_pg_trgm_and_never_builds_its_index() {
 }
 
 /// The `schema_ddl_sha1` that main 524f04d (#731) records: the SHA-1 of its `SCHEMA`, which is this
-/// build's list without the two X1 statements (the `search_tsv` column and its GIN index).
+/// build's list without the two X1 statements (the search column and its GIN index).
 const MAIN_524F04D_DDL: &str = "41abaf02ae7edc5cb658e99919976dc003eab966";
 
 /// R-B r2 (W12): a read-only open runs no DDL, so it refuses a store that is not at this build's
-/// DDL, naming the fix, instead of opening one whose text queries fail on a missing `search_tsv`.
+/// DDL, naming the fix, instead of opening one whose text queries fail on a missing `search_tsv2`.
 /// One writable open brings the store up; it then opens read-only and searches.
 #[test]
 fn readonly_open_refuses_a_store_older_than_this_build() {
@@ -621,8 +621,8 @@ fn readonly_open_refuses_a_store_older_than_this_build() {
     let mut store = s.open().expect("create");
     seed(&mut store);
     drop(store);
-    // The store as main 524f04d leaves it. Dropping the column drops idx_nodes_search_tsv too.
-    s.sql(&s.admin, "ALTER TABLE nodes DROP COLUMN search_tsv");
+    // The store as main 524f04d leaves it. Dropping the column drops its GIN index too.
+    s.sql(&s.admin, "ALTER TABLE nodes DROP COLUMN search_tsv2");
     s.sql(
         &s.admin,
         &format!("UPDATE meta SET v = '{MAIN_524F04D_DDL}' WHERE k = 'schema_ddl_sha1'"),
@@ -650,10 +650,94 @@ fn readonly_open_refuses_a_store_older_than_this_build() {
     assert_eq!(ids(&ro, text("settle")), vec!["x1::a_payment"]);
 }
 
+/// The search column as #730 added it and every build up to #745 kept it (`SCHEMA` in
+/// src/postgres.rs at 845eef6, lines 960-965): the name read only to its 10922nd character.
+const SEARCH_TSV_BEFORE_745: [&str; 2] = [
+    r#"ALTER TABLE nodes ADD COLUMN IF NOT EXISTS search_tsv tsvector GENERATED ALWAYS AS (
+  setweight(to_tsvector('simple'::regconfig, regexp_replace(left(name, 10922), '[\x01-\x2f\x3a-\x40\x5b-\x60\x7b-\x7f]+', ' ', 'g')), 'A')
+  || setweight(to_tsvector('simple'::regconfig, regexp_replace(left(COALESCE(replace(data, '\u0000', '�')::jsonb->>'signature', ''), 10922), '[\x01-\x2f\x3a-\x40\x5b-\x60\x7b-\x7f]+', ' ', 'g')), 'B')
+  || setweight(to_tsvector('simple'::regconfig, regexp_replace(left(COALESCE(replace(data, '\u0000', '�')::jsonb->>'doc', ''), 10922), '[\x01-\x2f\x3a-\x40\x5b-\x60\x7b-\x7f]+', ' ', 'g')), 'C')
+) STORED"#,
+    "CREATE INDEX IF NOT EXISTS idx_nodes_search_tsv ON nodes USING GIN (search_tsv)",
+];
+
+/// #745: a store written before the fix, holding a name whose last word is past character 10922,
+/// is upgraded by one writable open: the old search column and its index are gone, and the last
+/// word is found.
+#[test]
+fn an_upgrade_indexes_a_long_name_to_its_end() {
+    let Some(s) = Scratch::new("tsvup") else {
+        return;
+    };
+    let words: String = (0..2_000).map(|i| format!("w{i:05} ")).collect();
+    let name = format!("headwordzq {words}tailwordzq");
+    assert!(name.chars().count() > 10_922);
+    let mut store = s.open().expect("create");
+    store
+        .upsert_nodes(&[node(
+            "x1::long",
+            NodeKind::Function,
+            &name,
+            "src/a.rs",
+            None,
+        )])
+        .expect("write");
+    drop(store);
+    // The store as the build before #745 left it.
+    s.sql(&s.admin, "ALTER TABLE nodes DROP COLUMN search_tsv2");
+    for stmt in SEARCH_TSV_BEFORE_745 {
+        s.sql(&s.admin, stmt);
+    }
+    s.sql(
+        &s.admin,
+        "UPDATE meta SET v = 'before-745' WHERE k = 'schema_ddl_sha1'",
+    );
+    let hits = |word: &str| {
+        s.sql(
+            &s.admin,
+            &format!("SELECT count(*)::text FROM nodes WHERE search_tsv @@ '{word}'::tsquery"),
+        )
+    };
+    assert_eq!(
+        hits("headwordzq"),
+        vec!["1"],
+        "the old column reads the head"
+    );
+    assert_eq!(
+        hits("tailwordzq"),
+        vec!["0"],
+        "the old column misses the tail"
+    );
+
+    let store = s.open().expect("a writable open upgrades the store");
+    assert_eq!(ids(&store, text("tailwordzq")), vec!["x1::long"]);
+    assert_eq!(ids(&store, text("headwordzq")), vec!["x1::long"]);
+    let left = |sql: &str| {
+        s.sql(
+            &s.admin,
+            &format!("{sql} AND schemaname = '{STORE_SCHEMA}'"),
+        )
+    };
+    assert_eq!(
+        left("SELECT indexname::text FROM pg_indexes WHERE indexname LIKE 'idx_nodes_search%'"),
+        vec!["idx_nodes_search_tsv2"]
+    );
+    assert_eq!(
+        s.sql(
+            &s.admin,
+            &format!(
+                "SELECT column_name::text FROM information_schema.columns WHERE table_schema = \
+                 '{STORE_SCHEMA}' AND table_name = 'nodes' AND column_name LIKE 'search%'"
+            ),
+        ),
+        vec!["search_tsv2"]
+    );
+}
+
 /// R-B r1 (W12): concurrent opens that each find DDL to run all succeed, and the store answers
 /// text queries afterwards. The search DDL (the generated column, its GIN index and, with pg_trgm
 /// installed, the trigram index) runs once, under the store's DDL lock; `CREATE ... IF NOT
-/// EXISTS` alone races. `pre_x1` turns the store back into one written before `search_tsv`
+/// EXISTS` alone races. `pre_x1` turns the store back into one written before the search column
 /// existed; `with_trgm` installs pg_trgm before the opens.
 fn concurrent_upgrade_opens(tag: &str, pre_x1: bool, with_trgm: bool) {
     let Some(s) = Scratch::new(tag) else {
@@ -678,7 +762,7 @@ fn concurrent_upgrade_opens(tag: &str, pre_x1: bool, with_trgm: bool) {
     }
     if pre_x1 {
         // The store as the build before X1 left it: no search column, no search indexes.
-        s.sql(&s.admin, "ALTER TABLE nodes DROP COLUMN search_tsv");
+        s.sql(&s.admin, "ALTER TABLE nodes DROP COLUMN search_tsv2");
         s.sql(
             &s.admin,
             "UPDATE meta SET v = 'pre-x1' WHERE k = 'schema_ddl_sha1'",

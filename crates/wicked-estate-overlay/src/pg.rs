@@ -27,7 +27,9 @@ use crate::typed::{check_typed, prefix_upper};
 use crate::xedge::XEDGE_SCHEMA_VERSION;
 use crate::{Endpoint, TypedXEdge, XEdge};
 use wicked_estate_store::PgSchema;
-use wicked_estate_store::postgres::{SCHEMA_DDL_KEY, SchemaDdl, bring_up, rt_block, shared_pool};
+use wicked_estate_store::postgres::{
+    SCHEMA_DDL_KEY, SchemaDdl, bring_up, bump_data_version_sql, rt_block, shared_pool,
+};
 
 fn pg_err(e: sqlx::Error) -> Error {
     Error::Invalid(format!("xedge (postgres): {e}"))
@@ -37,6 +39,8 @@ struct Inner {
     pool: sqlx::PgPool,
     /// The quoted schema name, e.g. `"estate_xedge"`.
     schema: String,
+    /// Opened by [`PgXedgeStore::open_readonly`]: every write is refused.
+    read_only: bool,
 }
 
 impl Inner {
@@ -154,16 +158,19 @@ impl PgXedgeStore {
             inner: Arc::new(Inner {
                 pool: bring_up(url, schema, &overlay_ddl())?,
                 schema: schema.quoted(),
+                read_only: false,
             }),
         })
     }
 
-    /// Open an existing overlay for reading only: no DDL, no `meta` write. A schema missing any
-    /// overlay table, or not at this build's [`OVERLAY_DDL`] version, is an error.
-    pub fn open_readonly(url: &str, schema: &PgSchema) -> Result<PgXedgeReader> {
+    /// Open an existing overlay for reading only: no DDL, no `meta` write, and every write
+    /// through the handle is refused (a `--readonly` MCP server holds one; C7). A schema missing
+    /// any overlay table, or not at this build's [`OVERLAY_DDL`] version, is an error.
+    pub fn open_readonly(url: &str, schema: &PgSchema) -> Result<Self> {
         let inner = Inner {
             pool: shared_pool(url)?,
             schema: schema.quoted(),
+            read_only: true,
         };
         let missing = inner.missing_tables()?;
         if !missing.is_empty() {
@@ -196,7 +203,7 @@ impl PgXedgeStore {
                 short(&version)
             )));
         }
-        Ok(PgXedgeReader {
+        Ok(Self {
             inner: Arc::new(inner),
         })
     }
@@ -216,14 +223,17 @@ impl PgXedgeStore {
         >,
     {
         let inner = &*self.inner;
+        if inner.read_only {
+            return Err(Error::Invalid(
+                "xedge (postgres): this handle was opened read-only; nothing was written".into(),
+            ));
+        }
         let lock = format!(
             "SELECT v FROM {} WHERE k = 'data_version' FOR UPDATE",
             inner.t("meta")
         );
-        let bump = format!(
-            "UPDATE {} SET v = (v::BIGINT + 1)::TEXT WHERE k = 'data_version'",
-            inner.t("meta")
-        );
+        // The store's one data_version bump (C4 shares it), run last before COMMIT.
+        let bump = bump_data_version_sql(&inner.t("meta"));
         rt_block(async {
             let mut tx = inner.pool.begin().await?;
             sqlx::query("SET TRANSACTION READ WRITE")

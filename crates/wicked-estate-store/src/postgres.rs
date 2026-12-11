@@ -22,7 +22,7 @@
 //!   an f32-epsilon tolerance (see `graph_store_suite`'s annotation block).
 //! - `TEXT` for JSON columns (same round-trip fidelity as SQLite)
 //! - No zstd compression for content — Postgres applies page-level compression internally
-//! - Ranked text search (wicked-estate X1, operator ruling D-5): a generated `search_tsv` column
+//! - Ranked text search (wicked-estate X1, operator ruling D-5): a generated `search_tsv2` column
 //!   over name / signature / doc with a GIN index, ranked by `ts_rank_cd`. That is NOT BM25 (the
 //!   SQLite store's FTS5 ranker): the two agree on the orders `conformance::text_search_suite`
 //!   pins, not on every score. No extension is needed. When an admin has installed `pg_trgm`
@@ -492,54 +492,87 @@ fn bring_up_with<P, T>(
     Ok((pool, out))
 }
 
-/// The ASCII-only fold of `name` that `idx_nodes_name_folded` indexes, in byte order (#577).
+/// The ASCII-only fold of `name`, in byte order (#577).
 macro_rules! folded_name {
     () => {
         "translate(name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE \"C\""
     };
 }
 
-/// The name-prefix lookup statement (#358, #577): `$1` the folded prefix, then (when `bounded`)
-/// `$2` its successor as the exclusive upper bound, then the limit. Both bounds are plain range
-/// conditions on the indexed expression, so the planner searches `idx_nodes_name_folded`.
+/// The first [`NAME_HEAD_CHARS`] characters of the folded name: what `idx_nodes_name_folded_head`
+/// indexes (a whole name may be too long for a B-tree entry).
+macro_rules! folded_head {
+    () => {
+        "left(translate(name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 256) COLLATE \"C\""
+    };
+}
+
+/// The length of the indexed name head, in characters (the `256` in [`folded_head`]).
+const NAME_HEAD_CHARS: usize = 256;
+
+/// The name-prefix lookup statement (#358, #577). `bounded`: `$1`/`$2` bound the head (the
+/// prefix's head and its successor), `$3`/`$4` the whole folded name (the prefix and its
+/// successor), `$5` the limit. Open above: `$1` the head, `$2` the prefix, `$3` the limit. The
+/// head bounds are range conditions on the indexed expression, so the planner searches
+/// `idx_nodes_name_folded_head`. For a prefix of at most [`NAME_HEAD_CHARS`] characters the head
+/// bounds are exact, and the whole-name bounds a filter that drops nothing. A longer prefix ranges
+/// over one head, and the filter keeps the names that go on with the rest of it. The order is the
+/// whole folded name's: the head first, then the rest.
 fn name_prefix_sql(bounded: bool) -> &'static str {
     if bounded {
         concat!(
             "SELECT data FROM nodes WHERE ",
-            folded_name!(),
+            folded_head!(),
             " >= $1 AND ",
+            folded_head!(),
+            " < $2 AND ",
             folded_name!(),
-            " < $2 ORDER BY ",
+            " >= $3 AND ",
             folded_name!(),
-            ", name COLLATE \"C\", symbol COLLATE \"C\" LIMIT $3"
+            " < $4 ORDER BY ",
+            folded_head!(),
+            ", ",
+            folded_name!(),
+            ", name COLLATE \"C\", symbol COLLATE \"C\" LIMIT $5"
         )
     } else {
         concat!(
             "SELECT data FROM nodes WHERE ",
+            folded_head!(),
+            " >= $1 AND ",
             folded_name!(),
-            " >= $1 ORDER BY ",
+            " >= $2 ORDER BY ",
+            folded_head!(),
+            ", ",
             folded_name!(),
-            ", name COLLATE \"C\", symbol COLLATE \"C\" LIMIT $2"
+            ", name COLLATE \"C\", symbol COLLATE \"C\" LIMIT $3"
         )
     }
 }
 
+/// The first [`SCOPE_HEAD_CHARS`] characters of a node's scope, in byte order: what
+/// `idx_nodes_scope_head` indexes (a whole scope may be too long for a B-tree entry).
+const SCOPE_HEAD: &str = "left(n.scope, 256) COLLATE \"C\"";
+
+/// The length of the indexed scope head, in characters (the `256` in [`SCOPE_HEAD`]).
+const SCOPE_HEAD_CHARS: usize = 256;
+
 /// The token separators of the text search: every ASCII character that is not a letter or digit
 /// (FTS5's unicode61 separators, ASCII part). Non-ASCII text goes to Postgres' parser as is. The
-/// generated `search_tsv` column in [`SCHEMA`] spells the same class; a unit test pins that.
+/// generated `search_tsv2` column in [`SCHEMA`] spells the same class; a unit test pins that.
 const TOKEN_SPLIT: &str = r"[\x01-\x2f\x3a-\x40\x5b-\x60\x7b-\x7f]+";
 
 /// A text query matches a node when the phrase occurs inside ONE field: the whole vector is
 /// searched first (that uses the GIN index), then each field's weight on its own.
-const TEXT_HIT: &str = "(n.search_tsv @@ q.q AND (ts_filter(n.search_tsv, '{a}') @@ q.q \
-     OR ts_filter(n.search_tsv, '{b}') @@ q.q OR ts_filter(n.search_tsv, '{c}') @@ q.q))";
+const TEXT_HIT: &str = "(n.search_tsv2 @@ q.q AND (ts_filter(n.search_tsv2, '{a}') @@ q.q \
+     OR ts_filter(n.search_tsv2, '{b}') @@ q.q OR ts_filter(n.search_tsv2, '{c}') @@ q.q))";
 
 /// How a [`PostgresStore`] answers a text query (operator ruling D-5). Fixed when the store opens
 /// and reported by [`PostgresStore::search_mode`]: installing or dropping `pg_trgm` changes it
 /// for processes started afterwards, never under a running one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchMode {
-    /// The baseline, on any Postgres with no extension: the `search_tsv` phrase match, ranked by
+    /// The baseline, on any Postgres with no extension: the `search_tsv2` phrase match, ranked by
     /// `ts_rank_cd` (cover density with log-length normalization; not BM25).
     Tsvector,
     /// The baseline plus a fuzzy name leg from `pg_trgm` (installed in `schema`): names that
@@ -592,7 +625,7 @@ async fn pg_trgm_schema<'e, E: sqlx::PgExecutor<'e>>(ex: E) -> sqlx::Result<Opti
 /// test's `EXPLAIN `). One statement
 /// for every query shape: `kinds`, `language`, `scope_prefix` and `limit` are all SQL predicates,
 /// so the limit cuts the filtered, ordered list. A `text` query is the [`TEXT_HIT`] phrase match
-/// over `search_tsv` (name / signature / doc only, never the stored JSON), ordered by
+/// over `search_tsv2` (name / signature / doc only, never the stored JSON), ordered by
 /// `ts_rank_cd` and then symbol; `exact_name` does not apply to it, as on SQLite. In
 /// [`SearchMode::TsvectorTrgm`] the fuzzy name leg's rows follow every phrase match, ordered by
 /// `word_similarity`; an empty text gets no fuzzy leg (its `%%` pattern would match every name).
@@ -642,17 +675,35 @@ fn symbol_query(
     // `Scope::path_in_prefix` on the stored `scope.as_path()`, as its string form
     // (`scope::path_in_prefix`, which the struct walk is pinned to): the prefix itself or a
     // descendant at a segment boundary; the empty prefix is every scope.
+    // Each arm first bounds the indexed scope head (`idx_nodes_scope_head`, in byte order whatever
+    // the database's collation), then checks the whole scope: exact for a scope of up to
+    // [`SCOPE_HEAD_CHARS`] characters, a recheck past it.
     if let Some(prefix) = query.scope_prefix.as_deref().filter(|p| !p.is_empty()) {
-        qb.push(" AND (n.scope = ")
+        let head = |s: &str| -> String { s.chars().take(SCOPE_HEAD_CHARS).collect() };
+        let below = format!("{prefix}/");
+        let below_head = head(&below);
+        qb.push(" AND ((")
+            .push(SCOPE_HEAD)
+            .push(" = ")
+            .push_bind(head(prefix))
+            .push(" AND n.scope = ")
             .push_bind(prefix.to_string())
-            .push(" OR starts_with(n.scope, ")
-            .push_bind(format!("{prefix}/"))
-            .push("))");
+            .push(") OR (")
+            .push(SCOPE_HEAD)
+            .push(" >= ")
+            .push_bind(below_head.clone());
+        // A head of all-maximal code points has no successor: the range is open above.
+        if let Some(hi) = crate::sqlite::prefix_successor(&below_head) {
+            qb.push(" AND ").push(SCOPE_HEAD).push(" < ").push_bind(hi);
+        }
+        qb.push(" AND starts_with(n.scope, ")
+            .push_bind(below)
+            .push(")))");
     }
     if let Some(text) = &query.text {
         // Equal field weights, as FTS5's bm25() without weights; normalization 1 divides by
         // 1 + log(length), so at one match a short node ranks above a long one.
-        let rank = "ts_rank_cd('{1,1,1,1}', n.search_tsv, q.q, 1)";
+        let rank = "ts_rank_cd('{1,1,1,1}', n.search_tsv2, q.q, 1)";
         qb.push(" ORDER BY ");
         match &trgm {
             None => {
@@ -872,38 +923,54 @@ CREATE TABLE IF NOT EXISTS nodes (
 );
 -- Idempotent migration for DBs created before `scope` existed. MUST run BEFORE any index on
 -- `scope` (DDL is split on semicolons, comment lines stripped first, executed in order): on a legacy nodes table the CREATE TABLE
--- is a no-op, so the column must be ADDed before `idx_nodes_scope` references it.
+-- is a no-op, so the column must be ADDed before `idx_nodes_scope_head` references it.
 ALTER TABLE nodes ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL DEFAULT '';
 -- A validated requirement must name WHO validated it, so the flag never travels alone. Added
 -- independently of each other and of `scope`: on a legacy nodes table the CREATE TABLE above is a
 -- no-op, so every column added after the original schema needs its own ADD.
 ALTER TABLE nodes ADD COLUMN IF NOT EXISTS requirement_validated_by TEXT;
 ALTER TABLE nodes ADD COLUMN IF NOT EXISTS requirement_validated_at BIGINT;
-CREATE INDEX IF NOT EXISTS idx_nodes_name ON nodes(name);
+-- A name can be long (a knowledge chunk or a memory is its node's name), and a B-tree entry over
+-- 2704 bytes fails the write. So no B-tree holds a whole name: exact-name lookups use a hash
+-- index, and prefix lookups a B-tree over the name's first 256 characters. The full-name B-trees
+-- of earlier builds are dropped (a store that holds no long name yet still has them).
+DROP INDEX IF EXISTS idx_nodes_name;
+DROP INDEX IF EXISTS idx_nodes_name_folded;
+CREATE INDEX IF NOT EXISTS idx_nodes_name_hash ON nodes USING hash (name);
 -- (#358, #577) Name-prefix lookups (`find_symbols_by_name_prefix`): a range over the ASCII-folded
--- name in byte order. The expression and collation must match the query's exactly for the planner
--- to use it; a database created before this gets it on its next open.
-CREATE INDEX IF NOT EXISTS idx_nodes_name_folded ON nodes ((translate(name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')) COLLATE "C");
+-- name's head in byte order. The expression and collation must match the query's exactly for the
+-- planner to use it, and a database created before this gets it on its next open.
+CREATE INDEX IF NOT EXISTS idx_nodes_name_folded_head ON nodes ((left(translate(name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 256)) COLLATE "C");
 CREATE INDEX IF NOT EXISTS idx_nodes_kind ON nodes(kind);
 CREATE INDEX IF NOT EXISTS idx_nodes_file ON nodes(file);
-CREATE INDEX IF NOT EXISTS idx_nodes_scope ON nodes(scope);
+-- Scopes come from callers with no length cap, and a scope-prefix lookup is a range, so the
+-- B-tree holds a scope's first 256 characters, in byte order whatever the database collation.
+DROP INDEX IF EXISTS idx_nodes_scope;
+CREATE INDEX IF NOT EXISTS idx_nodes_scope_head ON nodes ((left(scope, 256)) COLLATE "C");
 -- X1 ranked text search: one tsvector per node over the fields SQLite's FTS5 table indexes (name,
 -- signature, doc; never the rest of the JSON). Each field gets its own weight (A, B, C) so a phrase
 -- can be held to one field, as FTS5 holds it to one column. ASCII punctuation (the class is
 -- TOKEN_SPLIT below) becomes a space first, so `prompt_submit.py` is the tokens prompt, submit,
 -- py, as FTS5's unicode61 splits it; Postgres' own parser would keep it as one file-name token.
--- Each field is capped at 10922 characters: at most 5461 tokens each, so the three together stay
--- within tsvector's 16383 positions (a phrase near the end of the doc keeps distinct positions)
--- and far under its 1 MB size, so an oversized doc comment can never fail a node write. The JSON
--- escape \u0000 (a NUL, which the TEXT column holds but jsonb refuses anywhere in a document)
--- is read as \uFFFD; the replacement keeps the JSON valid whatever precedes it. Adding the
--- column rewrites an existing nodes table once, on the first writer open after an upgrade.
-ALTER TABLE nodes ADD COLUMN IF NOT EXISTS search_tsv tsvector GENERATED ALWAYS AS (
-  setweight(to_tsvector('simple'::regconfig, regexp_replace(left(name, 10922), '[\x01-\x2f\x3a-\x40\x5b-\x60\x7b-\x7f]+', ' ', 'g')), 'A')
+-- Each field is capped so no node write can fail on tsvector's 1 MB limit (on its lexemes and
+-- positions: at most 4 bytes per character of input, reached by distinct one-character words).
+-- The name holds a knowledge chunk, note or memory whole, so it is read up to 200000 characters
+-- (#745; 800 KB at worst). Signature and doc are read up to 10922 characters each (88 KB at worst
+-- together), so a code node's three fields stay within tsvector's 16383 positions and a phrase
+-- near the end of its doc keeps distinct positions. The JSON escape \u0000 (a NUL, which the TEXT
+-- column holds but jsonb refuses anywhere in a document) is read as \uFFFD; the replacement keeps
+-- the JSON valid whatever precedes it.
+-- Postgres 16 cannot change a generated column's expression, so the column's name carries its
+-- version: search_tsv (name read to 10922 characters) is dropped, with its GIN index, and
+-- search_tsv2 added. Adding it rewrites an existing nodes table once, on the first writable open
+-- after an upgrade, holding the table's lock until done.
+ALTER TABLE nodes DROP COLUMN IF EXISTS search_tsv;
+ALTER TABLE nodes ADD COLUMN IF NOT EXISTS search_tsv2 tsvector GENERATED ALWAYS AS (
+  setweight(to_tsvector('simple'::regconfig, regexp_replace(left(name, 200000), '[\x01-\x2f\x3a-\x40\x5b-\x60\x7b-\x7f]+', ' ', 'g')), 'A')
   || setweight(to_tsvector('simple'::regconfig, regexp_replace(left(COALESCE(replace(data, '\u0000', '\uFFFD')::jsonb->>'signature', ''), 10922), '[\x01-\x2f\x3a-\x40\x5b-\x60\x7b-\x7f]+', ' ', 'g')), 'B')
   || setweight(to_tsvector('simple'::regconfig, regexp_replace(left(COALESCE(replace(data, '\u0000', '\uFFFD')::jsonb->>'doc', ''), 10922), '[\x01-\x2f\x3a-\x40\x5b-\x60\x7b-\x7f]+', ' ', 'g')), 'C')
 ) STORED;
-CREATE INDEX IF NOT EXISTS idx_nodes_search_tsv ON nodes USING GIN (search_tsv);
+CREATE INDEX IF NOT EXISTS idx_nodes_search_tsv2 ON nodes USING GIN (search_tsv2);
 
 -- Multi-file symbol contributions (M4 / Option A — wicked-estate#152), mirroring the SQLite
 -- node_files table (see schema.sql there for the full rationale). One (symbol, file) row per
@@ -1014,7 +1081,9 @@ CREATE TABLE IF NOT EXISTS unresolved_refs (
 -- pre-existing rows read back span-zero until their file is re-persisted — no data rewrite.
 ALTER TABLE unresolved_refs ADD COLUMN IF NOT EXISTS start_byte BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE unresolved_refs ADD COLUMN IF NOT EXISTS end_byte BIGINT NOT NULL DEFAULT 0;
-CREATE INDEX IF NOT EXISTS idx_unresolved_refs_name ON unresolved_refs(raw_name);
+-- The name as written at a reference site: no length cap, matched whole only (hash, as nodes.name).
+DROP INDEX IF EXISTS idx_unresolved_refs_name;
+CREATE INDEX IF NOT EXISTS idx_unresolved_refs_name_hash ON unresolved_refs USING hash (raw_name);
 CREATE INDEX IF NOT EXISTS idx_unresolved_refs_file ON unresolved_refs(file);
 -- Path's reached-set unresolved count (estate#348) looks rows up by source symbol.
 CREATE INDEX IF NOT EXISTS idx_unresolved_refs_from ON unresolved_refs(from_sym);
@@ -1073,8 +1142,11 @@ CREATE TABLE IF NOT EXISTS annotations (
   last_verified     BIGINT  NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_annotations_node ON annotations(node_sym);
-CREATE INDEX IF NOT EXISTS idx_annotations_key  ON annotations(key);
-CREATE INDEX IF NOT EXISTS idx_annotations_type ON annotations("type");
+-- Annotation keys and types are free text (`wicked-estate annotate --key`), matched whole only.
+DROP INDEX IF EXISTS idx_annotations_key;
+DROP INDEX IF EXISTS idx_annotations_type;
+CREATE INDEX IF NOT EXISTS idx_annotations_key_hash  ON annotations USING hash (key);
+CREATE INDEX IF NOT EXISTS idx_annotations_type_hash ON annotations USING hash ("type");
 CREATE INDEX IF NOT EXISTS idx_annotations_last_verified ON annotations(last_verified);
 
 -- Embeddings (C2 phase 1, no extension): one vector per symbol, packed exactly as SQLite's
@@ -1201,11 +1273,7 @@ impl Drop for ConnHandle<'_> {
 }
 
 impl PostgresStore {
-    /// Run `f` inside a transaction of its own when no batch is open (TS-S2A). The support lock is
-    /// transaction-scoped, so an unbatched base-plane write would otherwise hold it only for the
-    /// one statement that takes it — and a replacement could interleave between that writer's
-    /// support check and its write. With a batch open, `f` simply joins it. On error the implicit
-    /// transaction is dropped, which rolls it back.
+    /// True while a batch (explicit or implicit) is open on this handle.
     fn batch_open(&mut self) -> bool {
         self.batch
             .get_mut()
@@ -1213,6 +1281,14 @@ impl PostgresStore {
             .is_some()
     }
 
+    /// Run `f` inside a transaction of its own when no batch is open (TS-S2A). The support lock is
+    /// transaction-scoped, so an unbatched base-plane write would otherwise hold it only for the
+    /// one statement that takes it — and a replacement could interleave between that writer's
+    /// support check and its write. With a batch open, `f` simply joins it. On error the implicit
+    /// transaction is dropped, which rolls it back. Every write method runs through here when no
+    /// batch is open, so every write commits through `commit_batch` with its `data_version`
+    /// bump (C4); the response cache (`cache_put`) is the one write that does not: it is derived
+    /// data, keyed by `graph_version`.
     fn in_implicit_batch<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let open = self
             .batch
@@ -1290,7 +1366,7 @@ impl PostgresStore {
     /// write, and every session and batch is a read-only transaction, so a write fails at the
     /// server. A schema that lacks any store table is refused; it is never created here. So is a
     /// store not at this build's DDL ([`ddl_version`] of [`SCHEMA`] in `meta`, absent or different):
-    /// this build's statements may read a column it lacks (X1's `search_tsv`), and a read-only
+    /// this build's statements may read a column it lacks (X1's `search_tsv2`), and a read-only
     /// open cannot add it. One writable open by this build brings the store up to date. The
     /// session flag is the app's own guard; a read-only database role is the deployment's.
     pub fn open_readonly(url: &str, schema: &crate::PgSchema) -> Result<Self> {
@@ -1524,6 +1600,9 @@ impl PostgresStore {
 
     /// Write an arbitrary string value to the `meta` table (insert or replace).
     pub fn meta_set(&mut self, key: &str, value: &str) -> Result<()> {
+        if !self.batch_open() {
+            return self.in_implicit_batch(|s| s.meta_set(key, value));
+        }
         let value = &*wicked_estate_core::redact::scrub(value);
         let mut h = self.conn()?;
         rt_block(
@@ -1549,6 +1628,9 @@ impl PostgresStore {
 
     /// Increment the graph version. All cache entries at prior versions become stale.
     pub fn bump_version(&mut self) -> Result<()> {
+        if !self.batch_open() {
+            return self.in_implicit_batch(|s| s.bump_version());
+        }
         let mut h = self.conn()?;
         rt_block(
             sqlx::query("UPDATE meta SET v = (v::BIGINT + 1)::TEXT WHERE k = 'graph_version'")
@@ -1556,6 +1638,21 @@ impl PostgresStore {
         )
         .map_err(st)?;
         Ok(())
+    }
+
+    /// C4: a value that moves whenever a write to this store commits, from any connection: the
+    /// `data_version` row of `meta`, bumped by `commit_batch` as the last statement of every
+    /// write transaction (every write method runs in one, [`Self::in_implicit_batch`]). A reader
+    /// compares it before and after a multi-step read, as with SQLite's `PRAGMA data_version`.
+    /// Unlike SQLite's, it also moves on this connection's own commits: that only makes such a
+    /// reader read again. `0` on a store no write has committed to since this build.
+    pub fn data_version(&self) -> Result<u64> {
+        match self.meta_get("data_version")? {
+            None => Ok(0),
+            Some(v) => v
+                .parse::<u64>()
+                .map_err(|e| Error::Storage(format!("data_version {v:?}: {e}"))),
+        }
     }
 
     // ── cache helpers ────────────────────────────────────────────────────────
@@ -1667,6 +1764,9 @@ impl PostgresStore {
     /// `upsert_unresolved_refs` writes; `from_sym` is stored as TEXT on this backend). Returns
     /// rows deleted. Backs the trait method of the same name on `GraphStoreMutExt`.
     pub fn delete_unresolved_refs(&mut self, refs: &[UnresolvedRef]) -> Result<usize> {
+        if !self.batch_open() {
+            return self.in_implicit_batch(|s| s.delete_unresolved_refs(refs));
+        }
         let mut h = self.conn()?;
         let mut deleted = 0usize;
         for r in refs {
@@ -1788,8 +1888,12 @@ impl PostgresStore {
     /// the symbol strings directly, so no sid indirection is needed.) Returns the number of node
     /// rows removed.
     pub fn remove_nodes(&mut self, ids: &[SymbolId]) -> Result<usize> {
+        // Before the guard: removing nothing is no write and moves no data_version.
         if ids.is_empty() {
             return Ok(0);
+        }
+        if !self.batch_open() {
+            return self.in_implicit_batch(|s| s.remove_nodes(ids));
         }
         let syms: Vec<String> = ids.iter().map(|i| i.0.clone()).collect();
         let mut h = self.conn()?;
@@ -1853,6 +1957,9 @@ impl PostgresStore {
     pub fn set_embedding(&mut self, symbol: &SymbolId, vec: &[f32]) -> Result<()> {
         if vec.is_empty() {
             return Err(Error::Invalid("embedding vector must be non-empty".into()));
+        }
+        if !self.batch_open() {
+            return self.in_implicit_batch(|s| s.set_embedding(symbol, vec));
         }
         let blob: Vec<u8> = vec.iter().flat_map(|f| f.to_le_bytes()).collect();
         let mut h = self.conn()?;
@@ -2427,6 +2534,19 @@ impl PostgresStore {
     }
 }
 
+/// The one `data_version` counter of every Postgres store kind (C4 for the graph, memory and
+/// knowledge stores, C5 for the cross-edge overlay): the statement that bumps the `data_version`
+/// row of the `meta` table `meta` (as written in SQL, schema-qualified or not). A write
+/// transaction runs it as its LAST statement, so the bump commits with the write and only with
+/// it, and its row lock is held only from here to COMMIT. An upsert, so a store with no row yet
+/// (one created before C4) starts counting at its first write.
+pub fn bump_data_version_sql(meta: &str) -> String {
+    format!(
+        "INSERT INTO {meta} AS m (k, v) VALUES ('data_version', '1') \
+         ON CONFLICT (k) DO UPDATE SET v = (m.v::BIGINT + 1)::TEXT"
+    )
+}
+
 /// How long [`PostgresStore::begin_serialized_write`] waits for the writer lock: SQLite's
 /// `busy_timeout` (30 000 ms).
 const WRITER_LOCK_TIMEOUT: &str = "30s";
@@ -2475,18 +2595,32 @@ impl GraphWrite for PostgresStore {
 
     fn commit_batch(&mut self) -> Result<()> {
         // No open batch → no-op (mirrors SqliteStore).
+        let read_only = self.read_only;
         let tx = self
             .batch
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        if let Some(tx) = tx {
-            rt_block(tx.commit()).map_err(st)?;
+        if let Some(mut tx) = tx {
+            rt_block(async {
+                // C4: the write's last statement bumps `data_version`, so the bump commits with
+                // the write and only with it (`PostgresStore::data_version`).
+                if !read_only {
+                    sqlx::query(&bump_data_version_sql("meta"))
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                tx.commit().await
+            })
+            .map_err(st)?;
         }
         Ok(())
     }
 
     fn upsert_nodes(&mut self, nodes: &[Node]) -> Result<()> {
+        if !self.batch_open() {
+            return self.in_implicit_batch(|s| s.upsert_nodes(nodes));
+        }
         let nodes =
             &*wicked_estate_core::redact::scrub_all(nodes, wicked_estate_core::redact::scrub_node);
         let mut h = self.conn()?;
@@ -2707,6 +2841,9 @@ impl GraphWrite for PostgresStore {
     }
 
     fn upsert_unresolved_refs(&mut self, refs: &[UnresolvedRef]) -> Result<()> {
+        if !self.batch_open() {
+            return self.in_implicit_batch(|s| s.upsert_unresolved_refs(refs));
+        }
         let refs =
             &*wicked_estate_core::redact::scrub_all(refs, wicked_estate_core::redact::scrub_ref);
         let mut h = self.conn()?;
@@ -3053,6 +3190,9 @@ impl GraphWrite for PostgresStore {
     }
 
     fn set_file_digest(&mut self, file: &str, digest: &str) -> Result<()> {
+        if !self.batch_open() {
+            return self.in_implicit_batch(|s| s.set_file_digest(file, digest));
+        }
         let mut h = self.conn()?;
         rt_block(
             sqlx::query(
@@ -3068,6 +3208,9 @@ impl GraphWrite for PostgresStore {
     }
 
     fn set_file_content(&mut self, file: &str, text: &str) -> Result<()> {
+        if !self.batch_open() {
+            return self.in_implicit_batch(|s| s.set_file_content(file, text));
+        }
         let text = &*wicked_estate_core::redact::scrub(text);
         let sha = git_blob_sha(text);
         let mut h = self.conn()?;
@@ -3138,6 +3281,9 @@ impl GraphWrite for PostgresStore {
     }
 
     fn log_change(&mut self, op: ChangeOp, target: &str) -> Result<()> {
+        if !self.batch_open() {
+            return self.in_implicit_batch(|s| s.log_change(op, target));
+        }
         let op_str = match op {
             ChangeOp::Upsert => "upsert",
             ChangeOp::Remove => "remove",
@@ -3160,6 +3306,11 @@ impl GraphWrite for PostgresStore {
         requirement: Option<&str>,
         validation: Option<&wicked_estate_core::ValidationClaim>,
     ) -> Result<()> {
+        if !self.batch_open() {
+            return self.in_implicit_batch(|s| {
+                s.set_node_semantics(symbol, description, requirement, validation)
+            });
+        }
         let description = wicked_estate_core::redact::scrub_opt(description);
         let requirement = wicked_estate_core::redact::scrub_opt(requirement);
         let (description, requirement) = (description.as_deref(), requirement.as_deref());
@@ -3255,6 +3406,9 @@ impl GraphWrite for PostgresStore {
         symbol: &SymbolId,
         semantics: &NodeSemantics,
     ) -> Result<()> {
+        if !self.batch_open() {
+            return self.in_implicit_batch(|s| s.restore_node_semantics(symbol, semantics));
+        }
         // All five columns in one statement: the original validator and time kept (not
         // re-stamped), while description/requirement pass through the same redaction backstop
         // `set_node_semantics` uses (#438). No-op when the symbol is not a node.
@@ -3281,6 +3435,9 @@ impl GraphWrite for PostgresStore {
     }
 
     fn annotate(&mut self, symbol: &SymbolId, mut annotation: Annotation) -> Result<()> {
+        if !self.batch_open() {
+            return self.in_implicit_batch(|s| s.annotate(symbol, annotation));
+        }
         wicked_estate_core::redact::scrub_annotation(&mut annotation);
         let mut h = self.conn()?;
         rt_block(async {
@@ -3343,6 +3500,9 @@ impl GraphWrite for PostgresStore {
         ty: Option<&str>,
         key: &str,
     ) -> Result<usize> {
+        if !self.batch_open() {
+            return self.in_implicit_batch(|s| s.delete_annotations(symbol, ty, key));
+        }
         let mut h = self.conn()?;
         let n = rt_block(async {
             // $2 IS NULL → key-only (all types); otherwise scope to (type = $2, key = $3).
@@ -3368,6 +3528,9 @@ impl GraphWrite for PostgresStore {
         generation: u64,
         facts: &[SupportFact],
     ) -> Result<SupportReplacement> {
+        if !self.batch_open() {
+            return self.in_implicit_batch(|s| s.replace_edge_supports(owner, generation, facts));
+        }
         let facts = wicked_estate_core::support::scrub_facts(facts)?;
         let incoming = normalize_facts(&facts)?;
         let mut h = self.conn()?;
@@ -3540,19 +3703,23 @@ impl GraphRead for PostgresStore {
 
     /// (#358) `translate` folds A-Z only — the exact ASCII fold `query::name_has_prefix` defines
     /// (Postgres `lower()`/`ILIKE` fold Unicode too, which would admit rows the other stores do
-    /// not). (#577) A byte-order range on `idx_nodes_name_folded`, bounded above by the prefix's
-    /// successor when it has one ([`name_prefix_sql`]); a `LIKE` on the folded name had no index
-    /// to use, so every lookup scanned `nodes`.
+    /// not). (#577) A byte-order range on `idx_nodes_name_folded_head`, bounded above by the
+    /// successor when there is one ([`name_prefix_sql`]); a `LIKE` on the folded name had no
+    /// index to use, so every lookup scanned `nodes`.
     fn find_symbols_by_name_prefix(&self, prefix: &str, limit: Option<usize>) -> Result<Vec<Node>> {
         let mut h = self.conn()?;
         let lo = prefix.to_ascii_lowercase();
-        let hi = crate::sqlite::prefix_successor(&lo);
+        let head: String = lo.chars().take(NAME_HEAD_CHARS).collect();
+        // Every successor of the head is one of the prefix too. Only a head of all-maximal code
+        // points has none; then the statement is open above and the retain below cuts the rest.
+        let bounds =
+            crate::sqlite::prefix_successor(&head).zip(crate::sqlite::prefix_successor(&lo));
         let sql_limit: Option<i64> = limit.map(|l| l as i64);
         let mut nodes = rt_block(async {
-            let q = sqlx::query(name_prefix_sql(hi.is_some())).bind(&lo);
-            let q = match &hi {
-                Some(hi) => q.bind(hi),
-                None => q,
+            let q = sqlx::query(name_prefix_sql(bounds.is_some())).bind(&head);
+            let q = match &bounds {
+                Some((head_hi, hi)) => q.bind(head_hi).bind(&lo).bind(hi),
+                None => q.bind(&lo),
             };
             let rows = q.bind(sql_limit).fetch_all(h.as_conn()).await?;
             let mut v = Vec::new();
@@ -4070,7 +4237,7 @@ impl GraphRead for PostgresStore {
     fn annotations_by_type(&self, ty: &str) -> Result<Vec<(SymbolId, Annotation)>> {
         let mut h = self.conn()?;
         rt_block(async {
-            // idx_annotations_type backs the WHERE; ordered by symbol then ts for determinism.
+            // idx_annotations_type_hash backs the WHERE; ordered by symbol then ts for determinism.
             let rows = sqlx::query(
                 "SELECT node_sym, key, value, confidence, provenance, author, ts, \"type\", source_type, extraction_method, last_verified \
                  FROM annotations \
@@ -4200,13 +4367,41 @@ impl SymbolIndex for PostgresStore {
 
 #[cfg(test)]
 mod ddl_tests {
-    use super::{SCHEMA, TOKEN_SPLIT, like_contains, split_ddl};
+    use super::{
+        NAME_HEAD_CHARS, SCHEMA, SCOPE_HEAD, SCOPE_HEAD_CHARS, TOKEN_SPLIT, like_contains,
+        split_ddl,
+    };
 
-    /// The generated `search_tsv` column splits each of its three fields on the class the query
+    /// The generated `search_tsv2` column splits each of its three fields on the class the query
     /// splits on, so a query token and a stored token are cut the same way.
     #[test]
     fn search_tsv_splits_on_the_query_token_class() {
         assert_eq!(SCHEMA.matches(&format!("'{TOKEN_SPLIT}'")).count(), 3);
+    }
+
+    /// The prefix statement ranges on the expression the head index holds, spelled the same, and
+    /// its length is the one the lookup cuts the prefix to.
+    #[test]
+    fn the_head_index_is_the_expression_the_prefix_statement_ranges_on() {
+        let expr = folded_head!().trim_end_matches(" COLLATE \"C\"");
+        assert!(
+            SCHEMA.contains(&format!("(({expr}) COLLATE \"C\")")),
+            "{expr}"
+        );
+        assert!(expr.ends_with(&format!(", {NAME_HEAD_CHARS})")), "{expr}");
+    }
+
+    /// The scope lookup ranges on the expression the scope head index holds.
+    #[test]
+    fn the_scope_head_index_is_the_expression_the_scope_lookup_ranges_on() {
+        let expr = SCOPE_HEAD
+            .trim_end_matches(" COLLATE \"C\"")
+            .replace("n.scope", "scope");
+        assert!(
+            SCHEMA.contains(&format!("(({expr}) COLLATE \"C\")")),
+            "{expr}"
+        );
+        assert!(expr.ends_with(&format!(", {SCOPE_HEAD_CHARS})")), "{expr}");
     }
 
     #[test]
@@ -4252,20 +4447,21 @@ mod ddl_tests {
 
 /// X1 on a live Postgres (skips without `TEST_POSTGRES_URL`; holds the conformance suite's
 /// advisory lock): the statement `find_symbols` runs for a text query is answered from
-/// `idx_nodes_search_tsv`, not a scan of `nodes`.
+/// `idx_nodes_search_tsv2`, not a scan of `nodes`.
 #[cfg(test)]
 mod text_query_plan_tests {
     use super::{PostgresStore, SearchMode, symbol_query};
     use sqlx::Row;
-    use wicked_estate_core::SymbolQuery;
+    use wicked_estate_core::{NodeKind, SymbolQuery};
 
-    #[test]
-    fn the_text_query_searches_the_gin_index() {
+    /// The plans of `queries` on a fresh store in `schema`, with sequential scans off (so a
+    /// `Seq Scan` means no index can answer); `None` without `TEST_POSTGRES_URL`.
+    fn plans(schema: &str, queries: &[SymbolQuery]) -> Option<Vec<String>> {
         let url = match std::env::var("TEST_POSTGRES_URL") {
             Ok(u) => u,
             Err(_) => {
                 eprintln!("text_query_plan_tests: TEST_POSTGRES_URL not set — skipping");
-                return;
+                return None;
             }
         };
         const LEASE_KEY: i64 = 0x5749_434B; // "WICK", the key tests/postgres_conformance.rs holds
@@ -4283,16 +4479,9 @@ mod text_query_plan_tests {
                 .execute(&pool),
         )
         .expect("lease");
-        let schema = crate::PgSchema::parse("pgt_text_query_plan").expect("schema");
+        let schema = crate::PgSchema::parse(schema).expect("schema");
         drop(PostgresStore::open(&url, &schema).expect("open postgres store"));
-        // No other indexed predicate (a `kinds` filter on a small table may rightly plan
-        // `idx_nodes_kind` instead): with sequential scans off, only the GIN index can answer.
-        let query = SymbolQuery {
-            text: Some("prompt_submit".into()),
-            limit: Some(10),
-            ..Default::default()
-        };
-        let plan: Vec<String> = rt.block_on(async {
+        let plans = rt.block_on(async {
             let mut conn = pool.acquire().await.expect("conn");
             // Two statements: the simple query protocol (`raw_sql`), not a prepared one.
             let set = format!(
@@ -4300,23 +4489,30 @@ mod text_query_plan_tests {
                 schema.quoted()
             );
             sqlx::raw_sql(&set).execute(&mut *conn).await.expect("set");
-            let rows = symbol_query(
-                &query,
-                &SearchMode::Tsvector,
-                sqlx::QueryBuilder::new("EXPLAIN "),
-            )
-            .expect("statement")
-            .build()
-            .fetch_all(&mut *conn)
-            .await
-            .expect("explain");
+            let mut plans = Vec::new();
+            for query in queries {
+                let rows = symbol_query(
+                    query,
+                    &SearchMode::Tsvector,
+                    sqlx::QueryBuilder::new("EXPLAIN "),
+                )
+                .expect("statement")
+                .build()
+                .fetch_all(&mut *conn)
+                .await
+                .expect("explain");
+                plans.push(
+                    rows.iter()
+                        .map(|r| r.try_get::<String, _>(0).expect("plan line"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+            }
             sqlx::raw_sql("RESET enable_seqscan; RESET search_path")
                 .execute(&mut *conn)
                 .await
                 .expect("reset");
-            rows.iter()
-                .map(|r| r.try_get::<String, _>(0).expect("plan line"))
-                .collect()
+            plans
         });
         rt.block_on(
             sqlx::query("SELECT pg_advisory_unlock($1)")
@@ -4324,8 +4520,99 @@ mod text_query_plan_tests {
                 .execute(&pool),
         )
         .expect("unlock");
-        let plan = plan.join("\n");
-        assert!(plan.contains("idx_nodes_search_tsv"), "{plan}");
+        Some(plans)
+    }
+
+    #[test]
+    fn the_text_query_searches_the_gin_index() {
+        // No other indexed predicate (a `kinds` filter on a small table may rightly plan
+        // `idx_nodes_kind` instead): with sequential scans off, only the GIN index can answer.
+        let query = SymbolQuery {
+            text: Some("prompt_submit".into()),
+            limit: Some(10),
+            ..Default::default()
+        };
+        let Some(plans) = plans("pgt_text_query_plan", &[query]) else {
+            return;
+        };
+        assert!(plans[0].contains("idx_nodes_search_tsv2"), "{}", plans[0]);
+    }
+
+    /// An exact-name lookup searches `idx_nodes_name_hash`, for a short name and for one longer
+    /// than any B-tree entry could hold.
+    #[test]
+    fn the_exact_name_lookup_searches_the_name_hash_index() {
+        let exact = |name: String| SymbolQuery {
+            exact_name: Some(name),
+            limit: Some(10),
+            ..Default::default()
+        };
+        let Some(plans) = plans(
+            "pgt_exact_name_plan",
+            &[exact("alpha".into()), exact("a".repeat(10_000))],
+        ) else {
+            return;
+        };
+        for (shape, plan) in [("short", &plans[0]), ("long", &plans[1])] {
+            assert!(!plan.contains("Seq Scan"), "{shape}: {plan}");
+            assert!(
+                plan.contains("idx_nodes_name_hash"),
+                "{shape}: the lookup searches the name hash index: {plan}"
+            );
+        }
+    }
+
+    /// A scope-prefix lookup searches `idx_nodes_scope_head` in both of its arms (the scope
+    /// itself, and its descendants as a byte-order range), for a prefix inside the 256-character
+    /// head and for one past it. Knowledge recall's statement (its text, kinds and scope prefix)
+    /// scans no table either.
+    #[test]
+    fn the_scope_prefix_lookup_searches_the_scope_head_index() {
+        let scoped = |prefix: String, text: Option<&str>| SymbolQuery {
+            text: text.map(str::to_string),
+            scope_prefix: Some(prefix),
+            limit: Some(10),
+            ..Default::default()
+        };
+        let long = format!("wiki:{}", "a".repeat(300));
+        // Knowledge recall's statement (`fts_list`, crates/wicked-estate-knowledge/src/engine.rs):
+        // the query text, recall's three kinds (`recall_kinds`: chunk, section, concept, in that
+        // order) and a canonical scope prefix. Memory recall sends no scope prefix to the store
+        // (it filters scope in Rust).
+        let recall = SymbolQuery {
+            kinds: ["kchunk", "ksection", "kconcept"]
+                .into_iter()
+                .map(|k| NodeKind::Other(k.into()))
+                .collect(),
+            limit: None,
+            ..scoped("wiki:architecture".into(), Some("billing"))
+        };
+        let Some(plans) = plans(
+            "pgt_scope_query_plan",
+            &[
+                scoped("org:acme".into(), None),
+                scoped(long.clone(), None),
+                recall,
+            ],
+        ) else {
+            return;
+        };
+        for (shape, plan) in [("short", &plans[0]), ("long", &plans[1])] {
+            assert!(!plan.contains("Seq Scan"), "{shape}: {plan}");
+            assert_eq!(
+                plan.matches("Index Scan on idx_nodes_scope_head").count(),
+                2,
+                "{shape}: both arms search the scope head: {plan}"
+            );
+        }
+        assert!(
+            plans[0].contains("'org:acme/'") && plans[0].contains("'org:acme0'"),
+            "{}",
+            plans[0]
+        );
+        let head = &long[..256];
+        assert!(plans[1].contains(&format!("= '{head}'")), "{}", plans[1]);
+        assert!(!plans[2].contains("Seq Scan"), "recall: {}", plans[2]);
     }
 }
 
@@ -4336,8 +4623,8 @@ mod name_prefix_plan_tests {
     use super::{PostgresStore, name_prefix_sql};
     use sqlx::Row;
 
-    /// Both name-prefix statements search `idx_nodes_name_folded`, which a writer open creates
-    /// on an existing database. Before #577 the lookup was a `LIKE` on the folded name with no
+    /// Both name-prefix statements search `idx_nodes_name_folded_head`, which a writer open
+    /// creates on an existing database. Before #577 the lookup was a `LIKE` on the folded name with no
     /// index to match it, so every lookup scanned `nodes`. `enable_seqscan = off` makes the
     /// planner take the index whenever it can, so a `Seq Scan` here means it cannot.
     #[test]
@@ -4366,7 +4653,8 @@ mod name_prefix_plan_tests {
         .expect("lease");
         let schema = crate::PgSchema::parse("pgf1_name_prefix_577").expect("schema");
         drop(PostgresStore::open(&url, &schema).expect("open postgres store"));
-        let plan = |bounded: bool| -> String {
+        // (head, head successor, prefix, prefix successor): the binds the lookup makes.
+        let plan = |bounded: bool, binds: [&str; 4]| -> String {
             let sql = format!("EXPLAIN {}", name_prefix_sql(bounded));
             rt.block_on(async {
                 let mut conn = pool.acquire().await.expect("conn");
@@ -4376,8 +4664,13 @@ mod name_prefix_plan_tests {
                     schema.quoted()
                 );
                 sqlx::raw_sql(&set).execute(&mut *conn).await.expect("set");
-                let q = sqlx::query(&sql).bind("alp");
-                let q = if bounded { q.bind("alq") } else { q };
+                let [head, head_hi, lo, hi] = binds;
+                let q = sqlx::query(&sql).bind(head);
+                let q = if bounded {
+                    q.bind(head_hi).bind(lo).bind(hi)
+                } else {
+                    q.bind(lo)
+                };
                 let rows = q
                     .bind(Some(10_i64))
                     .fetch_all(&mut *conn)
@@ -4393,22 +4686,26 @@ mod name_prefix_plan_tests {
                     .join("\n")
             })
         };
-        let bounded = plan(true);
-        let open_above = plan(false);
+        let bounded = plan(true, ["alp", "alq", "alp", "alq"]);
+        let open_above = plan(false, ["alp", "", "alp", ""]);
+        // A prefix longer than the 256-character head: the head bounds the index scan.
+        let (long, long_hi) = ("a".repeat(300), format!("{}b", "a".repeat(299)));
+        let (head, head_hi) = ("a".repeat(256), format!("{}b", "a".repeat(255)));
+        let long_plan = plan(true, [&head, &head_hi, &long, &long_hi]);
         let _ = rt.block_on(
             sqlx::query("SELECT pg_advisory_unlock($1)")
                 .bind(LEASE_KEY)
                 .execute(&pool),
         );
-        // The `Index Cond` of the scan on idx_nodes_name_folded: a bound the planner only
+        // The `Index Cond` of the scan on idx_nodes_name_folded_head: a bound the planner only
         // applies as a `Filter` would still walk every name past the prefix.
         let index_cond = |p: &str| -> String {
             let mut lines = p
                 .lines()
-                .skip_while(|l| !l.contains("idx_nodes_name_folded"));
+                .skip_while(|l| !l.contains("idx_nodes_name_folded_head"));
             assert!(
                 lines.next().is_some(),
-                "no scan on idx_nodes_name_folded: {p}"
+                "no scan on idx_nodes_name_folded_head: {p}"
             );
             lines
                 .find(|l| l.trim_start().starts_with("Index Cond:"))
@@ -4423,13 +4720,22 @@ mod name_prefix_plan_tests {
             cond.contains(">= 'alp'") && cond.contains("< 'alq'"),
             "both bounds are index conditions: {bounded}"
         );
+        // The whole-name bounds are a filter (the recheck past the head); the head's are not.
         assert!(
-            !bounded.lines().any(|l| l.contains("Filter:")),
-            "no bound left to a filter: {bounded}"
+            !bounded
+                .lines()
+                .any(|l| l.contains("Filter:") && l.contains("left(")),
+            "no head bound left to a filter: {bounded}"
         );
         assert!(
             index_cond(&open_above).contains(">= 'alp'"),
             "the lower bound is an index condition: {open_above}"
+        );
+        assert!(!long_plan.contains("Seq Scan"), "long prefix: {long_plan}");
+        let cond = index_cond(&long_plan);
+        assert!(
+            cond.contains(&format!(">= '{head}'")) && cond.contains(&format!("< '{head_hi}'")),
+            "a long prefix's head bounds are index conditions: {long_plan}"
         );
     }
 }
