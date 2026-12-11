@@ -663,6 +663,44 @@ mod postgres {
         let w = PgXedgeStore::open(&url, &schema).unwrap();
         w.put_edge(&XEdge::about("m", "c", 1)).unwrap();
         let r = PgXedgeStore::open_readonly(&url, &schema).unwrap();
-        assert_eq!(r.in_edges("estate", "c", &[]).unwrap().len(), 1);
+        assert_eq!(r.reader().in_edges("estate", "c", &[]).unwrap().len(), 1);
+        // C7: the read-only handle refuses every write, and writes nothing.
+        w.put_typed(&typed("doc:a", "T", "describes", "shape:a"))
+            .unwrap();
+        let v = r.reader().data_version().unwrap();
+        let refused: [(&str, wicked_estate_core::Result<()>); 6] = [
+            ("put_edge", r.put_edge(&XEdge::about("m2", "c", 1))),
+            (
+                "delete_by_src_id",
+                r.delete_by_src_id("memory", "m").map(drop),
+            ),
+            (
+                "put_typed",
+                r.put_typed(&typed("doc:b", "T", "describes", "shape:b")),
+            ),
+            (
+                "put_typed_batch",
+                r.put_typed_batch(&[typed("doc:c", "T", "describes", "shape:c")]),
+            ),
+            (
+                "delete_typed_by_owners",
+                r.delete_typed_by_owners(&["shape:a".into()]).map(drop),
+            ),
+            (
+                "delete_typed_by_owner",
+                r.delete_typed_by_owner("shape:a").map(drop),
+            ),
+        ];
+        for (what, result) in refused {
+            let err = result.expect_err(what).to_string();
+            assert!(err.contains("read-only"), "{what}: {err}");
+        }
+        assert_eq!(r.len().unwrap(), 1, "nothing was written");
+        assert_eq!(r.typed_len().unwrap(), 1, "nothing was written or deleted");
+        assert_eq!(
+            r.reader().data_version().unwrap(),
+            v,
+            "and nothing was counted"
+        );
     }
 }

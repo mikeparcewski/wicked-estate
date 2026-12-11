@@ -22,7 +22,7 @@ impl Rig {
         Rig {
             store: SqliteStore::in_memory().unwrap(),
             memory: MemoryEngine::in_memory().unwrap(),
-            knowledge: KnowledgeEngine::in_memory().unwrap(),
+            knowledge: wicked_estate_knowledge::testing::engine().unwrap(),
         }
     }
 

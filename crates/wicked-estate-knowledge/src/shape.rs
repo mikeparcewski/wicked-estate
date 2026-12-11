@@ -1372,7 +1372,7 @@ mod tests {
     use wicked_estate_store::SqliteStore;
 
     fn engine_with_catalog() -> KnowledgeEngine {
-        let mut e = KnowledgeEngine::in_memory()
+        let mut e = crate::testing::engine()
             .unwrap()
             .with_xedge_store(Arc::new(XedgeStore::in_memory().unwrap()));
         let doc = |key: &str| SourceDoc {
@@ -1712,7 +1712,7 @@ mod r1_tests {
     use wicked_estate_store::SqliteStore;
 
     fn engine() -> KnowledgeEngine {
-        KnowledgeEngine::in_memory()
+        crate::testing::engine()
             .unwrap()
             .with_xedge_store(Arc::new(XedgeStore::in_memory().unwrap()))
     }
@@ -1857,7 +1857,7 @@ mod r2_tests {
     /// between is never undone (the sweep-versus-retry interleaving, made deterministic).
     #[test]
     fn a_stale_attempt_never_rolls_back_a_fresh_retry() {
-        let mut e = KnowledgeEngine::in_memory()
+        let mut e = crate::testing::engine()
             .unwrap()
             .with_xedge_store(Arc::new(XedgeStore::in_memory().unwrap()));
         let target = e
@@ -1902,7 +1902,7 @@ mod r2_tests {
     /// r2 C8: a shape connecting more sources and repos than an item can carry is refused.
     #[test]
     fn a_shape_with_too_many_deps_is_refused() {
-        let mut e = KnowledgeEngine::in_memory()
+        let mut e = crate::testing::engine()
             .unwrap()
             .with_xedge_store(Arc::new(XedgeStore::in_memory().unwrap()));
         let links: Vec<Value> = (0..40)
@@ -1929,7 +1929,7 @@ mod r2_tests {
     #[test]
     fn about_links_refuse_catalog_structure_and_approvals_in_flight() {
         use crate::source::{SourceDoc, SourceGeneration, SourceSection, doc_symbol};
-        let mut e = KnowledgeEngine::in_memory()
+        let mut e = crate::testing::engine()
             .unwrap()
             .with_xedge_store(Arc::new(XedgeStore::in_memory().unwrap()));
         e.replace_source(
@@ -2020,7 +2020,7 @@ mod pm_r1_tests {
     /// NEGATIVE CONTROL: the pin not kept (each owner re-reads the live generation).
     #[test]
     fn a_walk_pins_each_documents_generation() {
-        let mut e = KnowledgeEngine::in_memory()
+        let mut e = crate::testing::engine()
             .unwrap()
             .with_xedge_store(Arc::new(XedgeStore::in_memory().unwrap()));
         e.replace_source_linked(&generation(1), &to("project:proj_P"), 1)
@@ -2060,19 +2060,16 @@ mod pm_r1_tests {
         );
     }
 
-    /// Two engines on one pair of files: a writer and a reader, as crew's projector and a
+    /// Two engines on one pair of stores (the knowledge store on the suite's backend, the xedge
+    /// file on SQLite): a writer and a reader, as crew's projector and a
     /// per-call reader process are.
     fn on_disk() -> (tempfile::TempDir, impl Fn() -> KnowledgeEngine) {
         let dir = tempfile::tempdir().unwrap();
-        let k = dir
-            .path()
-            .join("knowledge.db")
-            .to_string_lossy()
-            .to_string();
+        let knowledge = crate::testing::Durable::new();
         let x = dir.path().join("xedge.db").to_string_lossy().to_string();
         let open = move || {
-            KnowledgeEngine::open(&k)
-                .unwrap()
+            knowledge
+                .open()
                 .with_xedge_store(Arc::new(XedgeStore::open(&x).unwrap()))
         };
         (dir, open)
@@ -2237,7 +2234,7 @@ mod pm_r1_tests {
     fn a_proposal_cannot_name_a_control_endpoint() {
         use std::collections::BTreeMap as Map;
         use wicked_estate_memory_core::{Facets, ProposalState};
-        let mut e = KnowledgeEngine::in_memory()
+        let mut e = crate::testing::engine()
             .unwrap()
             .with_xedge_store(Arc::new(XedgeStore::in_memory().unwrap()));
         let p = Proposal {

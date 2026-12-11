@@ -977,7 +977,7 @@ mod tests {
     }
 
     fn engine() -> KnowledgeEngine {
-        KnowledgeEngine::in_memory()
+        crate::testing::engine()
             .unwrap()
             .with_xedge_store(Arc::new(XedgeStore::in_memory().unwrap()))
     }
@@ -1379,15 +1379,11 @@ mod r1_tests {
         Visible::from_deps(["source:s1"]).unwrap()
     }
 
-    fn open(path: &std::path::Path) -> KnowledgeEngine {
-        KnowledgeEngine::open(path.to_str().unwrap()).unwrap()
-    }
-
     /// C3: the same generation number with different content is refused; the same content is an
     /// idempotent retry.
     #[test]
     fn the_same_generation_must_be_the_same_content() {
-        let mut e = KnowledgeEngine::in_memory().unwrap();
+        let mut e = crate::testing::engine().unwrap();
         e.replace_source(&generation(3, vec![doc("t", "id int8")]), 1)
             .unwrap();
         let err = e
@@ -1416,7 +1412,7 @@ mod r1_tests {
     /// epoch, so the old edge stays hidden in neighbors.
     #[test]
     fn orphaned_edges_count_once_and_a_re_added_key_does_not_inherit_them() {
-        let mut e = KnowledgeEngine::in_memory()
+        let mut e = crate::testing::engine()
             .unwrap()
             .with_xedge_store(Arc::new(XedgeStore::in_memory().unwrap()));
         e.replace_source(
@@ -1492,7 +1488,7 @@ mod r1_tests {
     /// committing mid-read) is an error, never a mixed page.
     #[test]
     fn a_page_read_across_a_commit_is_refused() {
-        let mut e = KnowledgeEngine::in_memory().unwrap();
+        let mut e = crate::testing::engine().unwrap();
         e.replace_source(&generation(1, vec![doc("t", "id int8")]), 1)
             .unwrap();
         // Simulate the interleaving: a section already rewritten by generation 2.
@@ -1511,7 +1507,7 @@ mod r1_tests {
     /// largest accepted docs stays inside R4.
     #[test]
     fn pages_stay_inside_r4() {
-        let mut e = KnowledgeEngine::in_memory().unwrap();
+        let mut e = crate::testing::engine().unwrap();
         let huge = doc("wide", &"c text, ".repeat(2_000)); // 16 KB of columns
         let mut too_big = huge.clone();
         too_big.sections[1].text = "k ".repeat(2_000);
@@ -1549,10 +1545,9 @@ mod r1_tests {
     /// all of it back — content, FTS, generation and the tombstoned doc — durably (reopened).
     #[test]
     fn a_failure_after_an_update_or_a_tombstone_rolls_everything_back_durably() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("knowledge.db");
+        let store = crate::testing::Durable::new();
         {
-            let mut e = open(&path);
+            let mut e = store.open();
             e.replace_source(
                 &generation(
                     1,
@@ -1575,17 +1570,17 @@ mod r1_tests {
         // Node order: crm.accounts (doc + 2 sections), then support.tickets (doc...). Fail after
         // the 4th write: the EXISTING support.tickets doc has been rewritten.
         {
-            let mut e = open(&path);
+            let mut e = store.open();
             e.fail_replace_after = Some(4);
             assert!(e.replace_source(&next, 2).is_err());
         }
         // Fail after the tombstones (support.refunds is gone inside the transaction).
         {
-            let mut e = open(&path);
+            let mut e = store.open();
             e.fail_replace_before_manifest = true;
             assert!(e.replace_source(&next, 2).is_err());
         }
-        let mut e = open(&path);
+        let mut e = store.open();
         let tickets = e
             .store
             .get_node(&doc_symbol("s1", "support.tickets"))

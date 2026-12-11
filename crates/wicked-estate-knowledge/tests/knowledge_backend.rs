@@ -14,15 +14,9 @@ use wicked_estate_knowledge::{
 use wicked_estate_overlay::{Endpoint, TypedXEdge};
 use wicked_estate_store::{DomainStore, SqliteStore};
 
-/// `neighbors_ok`: whether the typed-neighbourhood walk can answer on this backend. It needs
-/// `data_version`, which Postgres refuses until scope item C4.
-fn round_trip(
-    store: Box<dyn DomainStore>,
-    spec: &str,
-    tag: &str,
-    neighbors_ok: bool,
-    xedge: Arc<dyn XedgeWrite>,
-) {
+/// The round trip, the typed-neighbourhood walk included: it answers on every backend (C4 gave
+/// Postgres the `data_version` the walk compares).
+fn round_trip(store: Box<dyn DomainStore>, spec: &str, tag: &str, xedge: Arc<dyn XedgeWrite>) {
     let mut e = KnowledgeEngine::with_backend(store, spec)
         .expect("engine on the backend")
         .with_xedge_store(xedge.clone());
@@ -99,22 +93,15 @@ fn round_trip(
         visible: Visible::from_deps(["repo:r1"]).unwrap(),
     };
     let walk = e.neighbors(&q, &SqliteStore::in_memory().unwrap());
-    if neighbors_ok {
-        let n = walk
-            .expect("the walk answers on this backend")
-            .expect("the note is known and visible");
-        let edges: Vec<(&str, &str, &str)> = n
-            .edges
-            .iter()
-            .map(|x| (x.rel.as_str(), x.to.1.as_str(), x.owner.as_str()))
-            .collect();
-        assert_eq!(edges, vec![("describes", "code", note_sym.0.as_str())]);
-    } else {
-        let err = walk
-            .expect_err("the walk refuses without data_version")
-            .to_string();
-        assert!(err.contains("data_version"), "names the gap: {err}");
-    }
+    let n = walk
+        .expect("the walk answers on this backend")
+        .expect("the note is known and visible");
+    let edges: Vec<(&str, &str, &str)> = n
+        .edges
+        .iter()
+        .map(|x| (x.rel.as_str(), x.to.1.as_str(), x.owner.as_str()))
+        .collect();
+    assert_eq!(edges, vec![("describes", "code", note_sym.0.as_str())]);
 
     let report = e
         .forget(&ForgetTarget::ScopePrefix(scope.clone()))
@@ -143,7 +130,6 @@ fn sqlite_backend_round_trips() {
         store,
         spec,
         "sqlite",
-        true,
         Arc::new(XedgeStore::in_memory().unwrap()),
     );
 }
@@ -175,7 +161,6 @@ fn postgres_backend_round_trips() {
         store,
         &format!("{url}{sep}schema={schema}"),
         &tag,
-        false,
         pg_xedge(&url, "estate_xedge_ktest_pg"),
     );
 }
@@ -213,7 +198,6 @@ fn sqlite_knowledge_with_postgres_xedge_round_trips() {
         store,
         spec,
         &tag,
-        true,
         pg_xedge(&url, "estate_xedge_ktest_sqlite"),
     );
 }
