@@ -989,7 +989,7 @@ fn main() -> Result<()> {
     // D1/D2: copy a local store into the team Postgres WICKED_STORE_URL names. Before the store
     // resolves: it opens no graph, and its target is that URL alone (no --db, no profile).
     if cmd == "migrate" {
-        match cli_flags::parse("migrate", rest, "").map_err(anyhow::Error::msg)? {
+        match cli_flags::parse("migrate", rest, "").map_err(migrate::parse_error)? {
             cli_flags::Parsed::Args(a) => std::process::exit(migrate::run(&a)?),
             _ => {
                 println!("usage:");

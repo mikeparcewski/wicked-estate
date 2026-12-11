@@ -2521,6 +2521,34 @@ impl SqliteStore {
         Ok(out)
     }
 
+    /// The number of rows in `embeddings`, corrupt ones included: a whole-store copy (`wicked-estate
+    /// migrate`) compares it with [`all_embeddings`](Self::all_embeddings), which skips those.
+    pub fn embedding_rows(&self) -> Result<u64> {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0))
+            .map_err(st)?;
+        Ok(n as u64)
+    }
+
+    /// Every id that had a node and has none now, with its epoch (`symbols.gen`): the store's
+    /// deleted ids. A node re-created under one bumps past that epoch, so cross-edges stamped for
+    /// the deleted node stay stale; a whole-store copy (`wicked-estate migrate`) carries them.
+    pub fn deleted_symbol_gens(&self) -> Result<Vec<(SymbolId, u64)>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT s.sym, s.gen FROM symbols s WHERE s.had_node = 1 \
+                 AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.symbol = s.sid) ORDER BY s.sym",
+            )
+            .map_err(st)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .map_err(st)?;
+        rows.map(|r| r.map(|(s, g)| (SymbolId(s), g as u64)).map_err(st))
+            .collect()
+    }
+
     /// Compact the store: prune dangling edges, stale cache rows, orphan embeddings and content,
     /// edge-history beyond the 20-row-per-file retention window, then checkpoint the WAL and VACUUM.
     ///

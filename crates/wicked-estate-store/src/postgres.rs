@@ -2040,8 +2040,10 @@ impl PostgresStore {
         Ok(out)
     }
 
-    /// Set each symbol's epoch to the given value (a node another store wrote under it, copied
-    /// with the epoch its cross-edges are stamped with). Rides the open batch.
+    /// Raise each symbol's epoch to at least the given value and mark it as having had a node: a
+    /// node another store wrote under it, copied with the epoch its cross-edges are stamped with,
+    /// or an id that store deleted (so a node re-created under it here starts past every epoch
+    /// either store gave out). Never lowers an epoch. Rides the open batch.
     pub fn set_symbol_gens(&mut self, gens: &[(SymbolId, u64)]) -> Result<()> {
         if gens.is_empty() {
             return Ok(());
@@ -2053,7 +2055,8 @@ impl PostgresStore {
             sqlx::query(
                 "INSERT INTO symbol_gen(symbol, gen, had_node) \
                  SELECT s, g, 1 FROM unnest($1::text[], $2::bigint[]) AS u(s, g) \
-                 ON CONFLICT(symbol) DO UPDATE SET gen = EXCLUDED.gen, had_node = 1",
+                 ON CONFLICT(symbol) DO UPDATE \
+                 SET gen = GREATEST(symbol_gen.gen, EXCLUDED.gen), had_node = 1",
             )
             .bind(&syms)
             .bind(&values)
@@ -2064,14 +2067,14 @@ impl PostgresStore {
     }
 }
 
-/// Whether `schema` exists on the team database at `url`. A dry run (`wicked-estate migrate
-/// --dry-run`) asks before its read-only open, so an absent target reads as empty instead of
-/// being created.
-pub fn schema_exists(url: &str, schema: &crate::PgSchema) -> Result<bool> {
+/// Whether `schema` on the team database at `url` holds any table. A dry run (`wicked-estate
+/// migrate --dry-run`) asks before its read-only open, so an absent target, or a schema created
+/// ahead and still empty, reads as empty instead of being created or refused.
+pub fn schema_has_tables(url: &str, schema: &crate::PgSchema) -> Result<bool> {
     let pool = shared_pool(url)?;
     rt_block(
         sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1)",
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_tables WHERE schemaname = $1)",
         )
         .bind(schema.name())
         .fetch_one(&pool),

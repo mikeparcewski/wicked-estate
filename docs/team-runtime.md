@@ -176,13 +176,20 @@ wicked-estate migrate xedge     --from ~/.wicked/xedge.db     --to-env
 - **Source.** One local file per run, opened read-only and never written. These
   sources are refused: a store with code-graph rows, a store whose text was
   written before secret redaction (run `wicked-estate redact-store` on it first),
-  and a store holding the other engine's node kinds.
+  a store holding the other engine's node kinds, and a store with an embedding
+  row that does not decode (copying would drop it). Every row is read in one
+  snapshot, so a local server writing the file meanwhile cannot split the copy.
+  A target holding a code graph is refused whatever its schema is named.
 - **What is copied.** For memory and knowledge: every node of every kind
   (including the `ksource` data-source manifests and the `kapply` approval
-  journals), every edge and embedding, and each node's symbol epoch. The copy is
-  one transaction that holds the store's writer lock. For xedge: every plain and
-  typed row with its epochs, in one transaction. memory's `.memext` index is not
-  copied, because a store many hosts share keeps none.
+  journals), every edge and embedding, each node's symbol epoch, and the epoch
+  of each id the source deleted (so a node written again under that id on the
+  team store starts past it, and links stamped for the deleted node stay stale;
+  a deleted id the target holds a live node under keeps the target's node). The
+  copy is one transaction that holds the store's writer lock. For xedge: every
+  plain and typed row with its epochs, inserted in one transaction; if a row to
+  copy appeared in the target since the run read it, nothing is written. memory's
+  `.memext` index is not copied, because a store many hosts share keeps none.
 - **Order: memory, then knowledge, then xedge.** An approval that was in flight
   locally (a `kapply` journal) is copied as it is. The team MCP server's start-up
   sweep then completes it or rolls it back, by the proposal's state in the team
@@ -192,20 +199,25 @@ wicked-estate migrate xedge     --from ~/.wicked/xedge.db     --to-env
   content, the row is skipped and counted. With different content (for a node,
   this includes its symbol epoch), the run fails and writes nothing. This also
   applies to a node id the target held before and then deleted. The run lists
-  the ids, never the content. `--on-conflict skip` keeps the target's version of
-  each conflicting row and copies the rest. Deterministic ids, such as a
-  proposal's, follow the same rule.
+  the ids, never the content. A conflicting node's edges and embedding are
+  listed as conflicts too. `--on-conflict skip` keeps the target's version of
+  each conflicting row, copies none of a skipped node's edges or embedding, and
+  copies the rest. Deterministic ids, such as a proposal's, follow the same rule.
 - **Re-runs and merges.** A re-run copies nothing and reports each row as
   identical. To merge several engineers' stores, run once per engineer's store
   into the same target: rows they share with identical content are copied once,
   and a row they changed differently is a conflict that stops the second run.
-- **Verification.** After the commit, the run reads the target back. For each
-  kind, it compares the row count and a sha256 of the source's rows with the
-  same rows in the target. `--json` prints the summary as one JSON document.
-  Exit codes: 0 copied and verified, 2 conflicts (nothing written), 3 the
-  read-back differs. `--dry-run` reports the counts and the conflicts and writes
-  nothing. An absent target schema counts as empty, and the exit code is the
-  code the real run would return.
+- **Verification.** The run reads the target back. For each section (nodes,
+  edges, embeddings, deleted ids; plain and typed xedges), it compares the
+  per-kind row counts and a sha256 of the source's rows with the same rows in
+  the target. Memory and knowledge are read back inside the transaction, before
+  the commit, so a mismatch (another writer changed a row meanwhile) rolls the
+  run back. xedge is read back after its commit. `--json` prints the summary as
+  one JSON document. Exit codes: 0 copied and verified, 2 conflicts (nothing
+  written), 3 the read-back differs (nothing written for memory and knowledge).
+  `--dry-run` reports the counts and the conflicts and writes nothing. An absent
+  target schema, or one with no tables yet, counts as empty, and the exit code
+  is the code the real run would return.
 - **Known limit.** Cross-edges to code symbols carry the local graph's symbol
   epoch. A re-indexed team graph starts every symbol at epoch 0, so a link
   whose code epoch was above 0 reads as stale until it is written again. The

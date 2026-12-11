@@ -76,8 +76,8 @@ pub trait XedgeRead: Send + Sync {
     /// Every plain row, in key order (byte order on text): a whole-store copy (`wicked-estate
     /// migrate`) reads the store with it.
     fn all_edges(&self) -> Result<Vec<XEdge>>;
-    /// Every typed row, in the [`typed_out`](Self::typed_out) order (a missing `typed_xedges`
-    /// table counts as empty).
+    /// Every typed row, in the [`typed_out`](Self::typed_out) key order, byte order on text (a
+    /// missing `typed_xedges` table counts as empty).
     fn all_typed(&self) -> Result<Vec<TypedXEdge>>;
 }
 

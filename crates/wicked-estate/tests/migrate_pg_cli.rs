@@ -21,6 +21,7 @@ use wicked_estate_knowledge::{
 use wicked_estate_memory::MemoryEngine;
 use wicked_estate_memory_core::{Facets, MemKind, Memory, Proposal, ProposalState, Scope, Tier};
 use wicked_estate_overlay::{XEdge, XedgeRead, XedgeStore, XedgeWrite};
+use wicked_estate_store::postgres::schema_has_tables;
 use wicked_estate_store::{PostgresStore, SqliteStore, split_pg_spec};
 
 fn base_url() -> Option<String> {
@@ -276,7 +277,7 @@ fn knowledge_migrates_with_zero_loss_and_a_rerun_copies_nothing() {
     assert_eq!(counts(&d, "nodes", "copied"), 0);
     let (base, sch) = split_pg_spec(&url).unwrap();
     assert!(
-        PostgresStore::open_readonly(&base, &sch).is_err(),
+        !schema_has_tables(&base, &sch).unwrap(),
         "a dry run created the target store"
     );
 
@@ -386,7 +387,7 @@ fn a_conflicting_id_fails_the_run_and_writes_nothing_unless_skipped() {
     // B holds the same id with different content: the run fails, names the id, writes nothing.
     let out = migrate(dir, &url, &["memory", "--from", &b, "--to-env", "--json"]);
     assert_no_url(&out, &bare);
-    assert!(!out.status.success(), "a conflict must fail the run");
+    assert_eq!(out.status.code(), Some(2), "a conflict fails the run");
     let s = summary(&out);
     let ids: Vec<String> = s["conflicts"]
         .as_array()
@@ -563,6 +564,159 @@ fn xedge_rows_migrate_with_their_epochs() {
     let r = summary(&again);
     assert_eq!(counts(&r, "xedges", "copied"), 0);
     assert_eq!(counts(&r, "typed_xedges", "copied"), 0);
+
+    // The copy inserts only: a planned row another writer added since fails the whole write, so
+    // the team's row is never replaced and the rest of the batch is not written either.
+    let w = wicked_estate_overlay::PgXedgeStore::open(&base, &sch).unwrap();
+    let fresh = XEdge::about("mem-2", "rust::billing::refund", 0);
+    let mut changed = all_plain[0].clone();
+    changed.confidence = 0.25;
+    let err = w.put_all(&[fresh, changed], &[]).unwrap_err();
+    assert!(err.to_string().contains("nothing was written"), "{err}");
+    assert_eq!(
+        team.all_edges().unwrap(),
+        all_plain,
+        "the team's rows stand"
+    );
+}
+
+#[test]
+fn deleted_ids_carry_their_epoch_and_a_skipped_node_takes_its_rows_with_it() {
+    let Some(bare) = base_url() else {
+        eprintln!("migrate_pg_cli: TEST_POSTGRES_URL not set — skipping");
+        return;
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    // Alice wrote "refund" and deleted it; the id's epoch is in her store, with no node. Bob
+    // holds the same note (the same id: a concept's id is minted once and travels with it).
+    let refund_note = KNode::new(KClass::Concept, "refund", "wiki", "w", 61);
+    let alice = dir.join("alice.db").to_string_lossy().into_owned();
+    let mut a = KnowledgeEngine::open(&alice).unwrap();
+    a.write(&KNode::new(KClass::Concept, "charge", "wiki", "w", 60))
+        .unwrap();
+    let refund = a.write(&refund_note).unwrap();
+    a.forget(&ForgetTarget::Id(refund_note.id.clone())).unwrap();
+    drop(a);
+    let url = url_for(&bare, &schema("knowledge", "d"));
+    let out = migrate(
+        dir,
+        &url,
+        &["knowledge", "--from", &alice, "--to-env", "--json"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let s = summary(&out);
+    assert_eq!(counts(&s, "deleted_ids", "copied"), 1, "{s}");
+    assert_eq!(s["verified"], json!(true), "{s}");
+    let gens = pg_store(&url)
+        .symbol_gens(std::slice::from_ref(&refund))
+        .unwrap();
+    assert_eq!(
+        gens.get(&refund),
+        Some(&(0, true)),
+        "the deletion reached the team store"
+    );
+
+    // Bob still holds "refund", with its embedding and a relation: the team deleted that id, so
+    // his node is a conflict, and so are its edge and embedding.
+    let bpath = dir.join("bob.db").to_string_lossy().into_owned();
+    let mut b = KnowledgeEngine::open(&bpath).unwrap();
+    let ledger = b
+        .write(&KNode::new(KClass::Concept, "ledger", "wiki", "w", 62))
+        .unwrap();
+    let r = b.write(&refund_note).unwrap();
+    assert_eq!(r, refund);
+    b.relate(&ledger, &r, "settles", 0.75, 1, "test").unwrap();
+    drop(b);
+    let bob = SqliteStore::open_readonly(&bpath).unwrap();
+    assert!(
+        bob.all_embeddings()
+            .unwrap()
+            .iter()
+            .any(|(id, _)| *id == refund)
+    );
+    let out = migrate(
+        dir,
+        &url,
+        &["knowledge", "--from", &bpath, "--to-env", "--json"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let s = summary(&out);
+    let held: Vec<(String, String)> = s["conflicts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                c["section"].as_str().unwrap().into(),
+                c["reason"].as_str().unwrap().into(),
+            )
+        })
+        .collect();
+    assert!(
+        held.contains(&("nodes".into(), "id held before in the target".into())),
+        "{s}"
+    );
+    assert!(
+        held.contains(&("edges".into(), "its node is a conflict".into())),
+        "{s}"
+    );
+    assert!(
+        held.contains(&("embeddings".into(), "its node is a conflict".into())),
+        "{s}"
+    );
+
+    // Skipped, the team keeps the deletion: no node, no edge, no embedding under that id.
+    let skip = migrate(
+        dir,
+        &url,
+        &[
+            "knowledge",
+            "--from",
+            &bpath,
+            "--to-env",
+            "--on-conflict",
+            "skip",
+            "--json",
+        ],
+    );
+    assert!(
+        skip.status.success(),
+        "{}",
+        String::from_utf8_lossy(&skip.stderr)
+    );
+    assert_eq!(summary(&skip)["verified"], json!(true));
+    let team = pg_store(&url);
+    assert!(!sorted_nodes(&team).contains_key(&refund.0));
+    assert!(
+        team.all_embeddings()
+            .unwrap()
+            .iter()
+            .all(|(id, _)| *id != refund)
+    );
+    assert!(
+        team.all_edges()
+            .unwrap()
+            .iter()
+            .all(|e| e.source != refund && e.target != refund),
+        "no edge of the skipped node"
+    );
+    assert!(sorted_nodes(&team).contains_key(&ledger.0));
+
+    // Written again on the team store, the id starts past the epoch Alice's links were stamped
+    // with, so they stay stale.
+    let mut engine = KnowledgeEngine::with_backend(Box::new(pg_store(&url)), "team").unwrap();
+    engine.write(&refund_note).unwrap();
+    assert_eq!(pg_store(&url).symbol_epoch(&refund).unwrap(), Some(1));
 }
 
 #[test]
@@ -641,5 +795,45 @@ fn refusals_name_the_fix_and_never_the_url() {
         &["knowledge", "--from", &graph, "--to-env"],
         &url_for(&bare, &schema("knowledge", "r4")),
         "a code graph",
+    );
+    // A team code graph under a schema name the naming rule does not cover is refused too.
+    let code = url_for(&bare, &format!("mig_code_{}", std::process::id()));
+    let idx = Command::new(env!("CARGO_BIN_EXE_wicked-estate"))
+        .current_dir(dir)
+        .args(["index", ".", "--db", &code])
+        .env("WICKED_ESTATE_EMIT_PROGRAM", "wicked-bus-absent-migrate")
+        .env("WICKED_ESTATE_EMIT_DEADLETTER", dir.join("emit.ndjson"))
+        .env("GIT_CEILING_DIRECTORIES", dir.parent().unwrap())
+        .env_remove("WICKED_RUNTIME")
+        .env_remove("WICKED_STORE_URL")
+        .output()
+        .unwrap();
+    assert!(
+        idx.status.success(),
+        "{}",
+        String::from_utf8_lossy(&idx.stderr)
+    );
+    let before = sorted_nodes(&pg_store(&code));
+    refused(
+        &["memory", "--from", &mem, "--to-env"],
+        &code,
+        "a team code graph",
+    );
+    assert_eq!(sorted_nodes(&pg_store(&code)), before);
+    // The URL pasted as an operand: the parse error would echo it, so it is not printed.
+    let url = url_for(&bare, &schema("memory", "r6"));
+    let out = migrate(dir, &url, &["memory", "--from", &mem, "--to-env", &url]);
+    assert_no_url(&out, &bare);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not printed"));
+    // An embedding row that does not decode would be dropped silently: refused instead.
+    let bad = memory_fixture(&dir.join("bad.db"), &[memory("a vector fact", 52)], false);
+    rusqlite::Connection::open(&bad)
+        .unwrap()
+        .execute("UPDATE embeddings SET dim = dim + 1", [])
+        .unwrap();
+    refused(
+        &["memory", "--from", &bad, "--to-env"],
+        &url_for(&bare, &schema("memory", "r7")),
+        "an embedding that does not decode",
     );
 }
