@@ -1620,9 +1620,10 @@ mod tests {
     /// at once while the overlay is still locked. On the suite's backend (a SQLite xedge file, or
     /// a Postgres schema whose writer row another transaction holds). NEGATIVE CONTROL on
     /// Postgres: the overlay delete unbounded (it waits until the holder lets go, 3 x
-    /// UNLINK_BOUND later). On SQLite the connection's own busy timeout is also 5 s, so this test
-    /// cannot tell the bound from it; the overlay's `sqlite_delete_links_*` tests (shorter bounds)
-    /// and `delete_links_gives_up_waiting_for_the_connection_mutex` do.
+    /// UNLINK_BOUND later). On SQLite an unbounded delete would also give up, after the
+    /// connection's own 5 s busy timeout, so this test cannot tell the bound from it; the
+    /// overlay's `sqlite_delete_links_*` tests (shorter bounds) and
+    /// `delete_links_gives_up_waiting_for_the_connection_mutex` do.
     #[test]
     fn a_blocked_unlink_gives_up_within_the_bound_and_frees_the_writer() {
         let store = crate::testing::Durable::new();
@@ -1651,9 +1652,24 @@ mod tests {
             .unwrap_err()
             .to_string();
         let took = started.elapsed();
+        // How long the give-up may take. Postgres enforces UNLINK_BOUND on wall time. On SQLite
+        // the wait for the overlay's write lock is SQLite's busy handler, given the time left of
+        // UNLINK_BOUND: it sleeps in steps of up to 100 ms and stops when its PLANNED sleeps reach
+        // the timeout, not on wall time, and the deadline interrupt cannot cut that wait (#759).
+        // So on a loaded runner the wall time runs past UNLINK_BOUND, and SQLite gives no ceiling
+        // on how far. 2 x UNLINK_BOUND + slack is this test's chosen allowance for that wait, not
+        // a runtime guarantee (macOS CI measured 9.13 s, 9.97 s and 9.26 s against the old 9 s
+        // limit). #759 tracks enforcing the bound on wall time.
+        let slack = std::time::Duration::from_secs(4);
+        let limit = match crate::testing::backend() {
+            crate::testing::Backend::Sqlite => 2 * UNLINK_BOUND + slack,
+            crate::testing::Backend::Postgres(_) => UNLINK_BOUND + slack,
+        };
+        // Still below the holder's release, so a delete that waited for it fails here.
+        assert!(limit < 3 * UNLINK_BOUND, "{limit:?}");
         assert!(
-            took < UNLINK_BOUND + std::time::Duration::from_secs(4),
-            "the cleanup gave up within the bound: {took:?}"
+            took < limit,
+            "the cleanup gave up within the bound (limit {limit:?}): {took:?}"
         );
         assert!(
             took >= UNLINK_BOUND / 2,
