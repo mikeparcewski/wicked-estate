@@ -44,15 +44,15 @@ postgres = [
 [dependencies]
 wicked-estate-core.workspace = true
 wicked-estate-store.workspace = true
-wicked-estate-retrieve = { path = "../wicked-estate-retrieve", version = "0.40.0-rc.1" }
-wicked-estate = { path = "../wicked-estate", version = "0.40.0-rc.1" }
-wicked-estate-extract = { path = "../wicked-estate-extract", version = "0.40.0-rc.1" }
-wicked-estate-observe = { path = "../wicked-estate-observe", version = "0.40.0-rc.1" }
-wicked-estate-memory = { path = "../wicked-estate-memory", version = "0.40.0-rc.1" }
-wicked-estate-knowledge = { path = "../wicked-estate-knowledge", version = "0.40.0-rc.1" }
-wicked-estate-memory-api = { path = "../wicked-estate-memory-api", version = "0.40.0-rc.1" }
-wicked-estate-memory-core = { path = "../wicked-estate-memory-core", version = "0.40.0-rc.1" }
-wicked-estate-overlay = { path = "../wicked-estate-overlay", version = "0.40.0-rc.1" }
+wicked-estate-retrieve = { path = "../wicked-estate-retrieve", version = "0.40.0-rc.2" }
+wicked-estate = { path = "../wicked-estate", version = "0.40.0-rc.2" }
+wicked-estate-extract = { path = "../wicked-estate-extract", version = "0.40.0-rc.2" }
+wicked-estate-observe = { path = "../wicked-estate-observe", version = "0.40.0-rc.2" }
+wicked-estate-memory = { path = "../wicked-estate-memory", version = "0.40.0-rc.2" }
+wicked-estate-knowledge = { path = "../wicked-estate-knowledge", version = "0.40.0-rc.2" }
+wicked-estate-memory-api = { path = "../wicked-estate-memory-api", version = "0.40.0-rc.2" }
+wicked-estate-memory-core = { path = "../wicked-estate-memory-core", version = "0.40.0-rc.2" }
+wicked-estate-overlay = { path = "../wicked-estate-overlay", version = "0.40.0-rc.2" }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
@@ -63,7 +63,7 @@ sqlx = { version = "0.8", features = ["postgres", "runtime-tokio-rustls"], optio
 # `test-support`: the fault-injecting store wrapper (`testing::FaultyStore`), wicked-estate#754.
 wicked-estate-store = { workspace = true, features = ["test-support"] }
 # The knowledge tests' SQLite/Postgres backend switch (C8: `WICKED_TEST_KNOWLEDGE_BACKEND`).
-wicked-estate-knowledge = { path = "../wicked-estate-knowledge", version = "0.40.0-rc.1", features = ["test-support"] }
+wicked-estate-knowledge = { path = "../wicked-estate-knowledge", version = "0.40.0-rc.2", features = ["test-support"] }
 tempfile = "3"
 # Sets a seeded graph's journal mode in tests/readonly_graph_open.rs (same version and features
 # as wicked-estate-store's, so no second SQLite build).
