@@ -1656,8 +1656,10 @@ mod tests {
         // the wait for the overlay's write lock is SQLite's busy handler, given the time left of
         // UNLINK_BOUND: it sleeps in steps of up to 100 ms and stops when its PLANNED sleeps reach
         // the timeout, not on wall time, and the deadline interrupt cannot cut that wait (#759).
-        // On an oversubscribed runner each sleep can overrun by up to its own length, so the
-        // wait can take up to 2 x UNLINK_BOUND (macOS CI measured 9.13 s and 9.97 s).
+        // So on a loaded runner the wall time runs past UNLINK_BOUND, and SQLite gives no ceiling
+        // on how far. 2 x UNLINK_BOUND + slack is this test's chosen allowance for that wait, not
+        // a runtime guarantee (macOS CI measured 9.13 s, 9.97 s and 9.26 s against the old 9 s
+        // limit). #759 tracks enforcing the bound on wall time.
         let slack = std::time::Duration::from_secs(4);
         let limit = match crate::testing::backend() {
             crate::testing::Backend::Sqlite => 2 * UNLINK_BOUND + slack,
