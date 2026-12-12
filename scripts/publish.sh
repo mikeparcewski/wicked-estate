@@ -15,7 +15,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-# Topological order: every crate's internal deps appear before it. The vendored tree-sitter
+# Topological order: every crate's internal deps appear before it, INCLUDING a dev-dependency that
+# carries a `version` (cargo publish keeps it and resolves it on crates.io; a path-only one is
+# stripped). wicked-estate-knowledge dev-depends on wicked-estate-memory, so memory goes first.
+# scripts/test_publish_order.py checks this against cargo metadata. The vendored tree-sitter
 # grammars (wicked-estate-tree-sitter-*) are deps of wicked-estate-extract, so they go first.
 CRATES=(
   wicked-estate-tree-sitter-rpg
@@ -39,8 +42,8 @@ CRATES=(
   wicked-estate-resolve
   wicked-estate-retrieve
   wicked-estate-overlay
-  wicked-estate-knowledge
   wicked-estate-memory
+  wicked-estate-knowledge
   wicked-estate
   wicked-estate-mcp
 )
