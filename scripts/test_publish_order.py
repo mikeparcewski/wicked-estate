@@ -21,6 +21,7 @@ import re
 import subprocess
 import tomllib
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -91,7 +92,11 @@ def _entry_has_version(entry, workspace_deps, key):
     if "version" in entry:
         return True
     if entry.get("workspace"):
-        return _entry_has_version(workspace_deps.get(key), {}, key)
+        if key not in workspace_deps:
+            # Fail loudly rather than guess: the entry inherits from a workspace table this check
+            # did not read (for example a vendored grammar's own workspace).
+            raise AssertionError(f"workspace = true dependency {key} has no [workspace.dependencies] entry here")
+        return _entry_has_version(workspace_deps[key], {}, key)
     return False
 
 
@@ -119,7 +124,16 @@ def workspace_packages():
     while queue:
         pkg = queue.pop()
         for dep in pkg["dependencies"]:
-            if dep.get("path") and dep["name"] not in packages:
+            if dep.get("path") and dep["name"] in packages:
+                # One name, one package: a second local crate under the same name would let the
+                # wrong package's position stand in for the one cargo actually uses.
+                recorded = Path(packages[dep["name"]]["manifest_path"]).parent.resolve()
+                if Path(dep["path"]).resolve() != recorded:
+                    raise AssertionError(
+                        f"{pkg['name']} depends on {dep['name']} at {dep['path']}, "
+                        f"but {dep['name']} is already the package at {recorded}"
+                    )
+            elif dep.get("path"):
                 found = [p for p in metadata(Path(dep["path"]) / "Cargo.toml")["packages"]
                          if p["name"] == dep["name"]]
                 if len(found) != 1:
@@ -192,6 +206,21 @@ class OrderRuleTests(unittest.TestCase):
         self.assertFalse(_entry_has_version({"path": "b"}, ws, "b"))
         self.assertTrue(_entry_has_version({"workspace": True}, ws, "w"))
         self.assertFalse(_entry_has_version({"workspace": True}, ws, "p"))
+
+    def test_an_unresolvable_workspace_entry_fails_loudly(self):
+        with self.assertRaises(AssertionError):
+            _entry_has_version({"workspace": True}, {}, "missing")
+
+
+class GraphDiscoveryTests(unittest.TestCase):
+    def test_a_second_local_package_under_one_name_fails_loudly(self):
+        member = {"name": "m", "manifest_path": "/ws/m/Cargo.toml", "publish": None, "dependencies": []}
+        user = {"name": "u", "manifest_path": "/ws/u/Cargo.toml", "publish": None,
+                "dependencies": [{"name": "m", "kind": None, "path": "/elsewhere/m"}]}
+        with mock.patch(__name__ + ".metadata", return_value={"packages": [member, user]}):
+            with self.assertRaises(AssertionError) as caught:
+                workspace_packages()
+        self.assertIn("already the package", str(caught.exception))
 
 
 class PublishShOrderTests(unittest.TestCase):
