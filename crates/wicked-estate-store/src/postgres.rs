@@ -48,8 +48,9 @@ use wicked_estate_core::{
 // ── Error helper ─────────────────────────────────────────────────────────────
 
 /// Classify a driver error into a kind and, when the database gave one, its SQLSTATE (#764).
-/// Transport, TLS and pool-acquire failures have no SQLSTATE and are outages (a consumer bounds a
-/// pool timeout that repeats); a protocol fault is `Other`, since a persistent one must not hold a queue.
+/// A transport (`Io`) failure and a pool-acquire timeout have no SQLSTATE and are outages (a
+/// consumer bounds a pool timeout that repeats); TLS, protocol, pool-closed and worker-crash
+/// faults are `Other`, since a persistent one must not hold a queue.
 fn classify_sqlx(e: &sqlx::Error) -> (wicked_estate_core::ErrorKind, Option<String>) {
     use wicked_estate_core::ErrorKind;
     if let Some(d) = e.as_database_error() {
@@ -61,11 +62,7 @@ fn classify_sqlx(e: &sqlx::Error) -> (wicked_estate_core::ErrorKind, Option<Stri
         return (kind, code);
     }
     let kind = match e {
-        sqlx::Error::Io(_)
-        | sqlx::Error::Tls(_)
-        | sqlx::Error::PoolTimedOut
-        | sqlx::Error::PoolClosed
-        | sqlx::Error::WorkerCrashed => ErrorKind::Connection,
+        sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut => ErrorKind::Connection,
         sqlx::Error::RowNotFound => ErrorKind::NotFound,
         _ => ErrorKind::Other,
     };
@@ -5502,10 +5499,38 @@ mod error_kind_tests {
     use sqlx::Connection;
     use wicked_estate_core::ErrorKind;
 
+    ///
+    /// Without a server the tests skip, visibly; with `WICKED_REQUIRE_PG` set (the conformance
+    /// job) a missing `TEST_POSTGRES_URL` fails them instead of passing vacuously.
     fn url() -> Option<String> {
-        std::env::var("TEST_POSTGRES_URL")
-            .ok()
-            .filter(|u| !u.is_empty())
+        url_from(
+            std::env::var("TEST_POSTGRES_URL").ok(),
+            std::env::var("WICKED_REQUIRE_PG").is_ok(),
+        )
+    }
+
+    fn url_from(url: Option<String>, require: bool) -> Option<String> {
+        let url = url.filter(|u| !u.is_empty());
+        if url.is_none() {
+            assert!(
+                !require,
+                "WICKED_REQUIRE_PG is set but TEST_POSTGRES_URL is not"
+            );
+            eprintln!("error_kind_tests: TEST_POSTGRES_URL not set: SKIPPED (not verified)");
+        }
+        url
+    }
+
+    #[test]
+    #[should_panic(expected = "WICKED_REQUIRE_PG is set")]
+    fn required_pg_missing_url_fails() {
+        url_from(None, true);
+    }
+
+    #[test]
+    fn unrequired_pg_missing_url_skips() {
+        assert_eq!(url_from(Some(String::new()), false), None);
+        assert_eq!(url_from(Some("x".into()), true).as_deref(), Some("x"));
     }
 
     fn run<F: std::future::Future>(f: F) -> F::Output {
@@ -5678,6 +5703,9 @@ mod error_kind_tests {
         assert_eq!((err.kind(), err.sqlstate()), (ErrorKind::Other, None));
         let err = st(sqlx::Error::PoolTimedOut);
         assert_eq!((err.kind(), err.sqlstate()), (ErrorKind::Connection, None));
+        for e in [sqlx::Error::PoolClosed, sqlx::Error::WorkerCrashed] {
+            assert_eq!(st(e).kind(), ErrorKind::Other);
+        }
     }
 
     #[test]

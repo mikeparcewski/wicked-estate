@@ -25,8 +25,7 @@ pub enum ErrorKind {
     ReadOnly,
     /// The server is unreachable or going away, a transient outage; retry later: connection
     /// exceptions (`08*`), admin shutdown, crash recovery and the like (`57P01`..`57P05`),
-    /// transient resource exhaustion (`53100` disk full, `53200` out of memory, `53300` too many
-    /// connections), system errors (`58*`), an idle-in-transaction timeout (`25P03`), an unknown
+    /// too many connections (`53300`), system errors (`58*` except `58P01`/`58P02`), an idle-in-transaction timeout (`25P03`), an unknown
     /// commit outcome (`40003`), a transport or TLS failure, or a pool acquire timeout
     /// (`PoolTimedOut`). A consumer should still bound a pool timeout that repeats.
     Connection,
@@ -41,9 +40,10 @@ pub enum ErrorKind {
     /// The data was refused: integrity constraint (`23*`) or data exception (`22*`).
     /// A per-entry refusal: retrying the same entry cannot succeed.
     Constraint,
-    /// A deterministic resource limit the statement itself hits (`53400`
-    /// configuration_limit_exceeded, for example an operation over `temp_file_limit`, and any
-    /// other `53*` not named under `Connection`). NOT an outage and NOT retryable: the same
+    /// A resource limit the statement itself hits again on retry (`53100` disk full and `53200`
+    /// out of memory, which repeat for a write of the same size, `53400`
+    /// configuration_limit_exceeded such as an operation over `temp_file_limit`, and any other
+    /// `53*` except `53300`). NOT an outage and NOT retryable: the same
     /// statement hits it again, so a consumer must bound it like a [`ErrorKind::Timeout`]
     /// (count an attempt, then dead-letter), never hold a queue on it.
     ResourceLimit,
@@ -54,8 +54,8 @@ pub enum ErrorKind {
 }
 
 impl ErrorKind {
-    /// The stable wire name: `read_only`, `connection`, `timeout`, `serialization`, `deadlock`,
-    /// `constraint`, `not_found`, `other`.
+    /// The stable wire name: `read_only`, `connection`, `timeout`, `resource_limit`,
+    /// `serialization`, `deadlock`, `constraint`, `not_found`, `other`.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ReadOnly => "read_only",
@@ -115,8 +115,10 @@ impl ErrorKind {
             "40002" => Self::Constraint,
             "40003" | "25P03" => Self::Connection,
             "40P01" => Self::Deadlock,
-            "53100" | "53200" | "53300" => Self::Connection,
+            "53300" => Self::Connection,
             c if c.starts_with("53") => Self::ResourceLimit,
+            // A protocol violation and a missing/duplicate file are deterministic: not outages.
+            "08P01" | "58P01" | "58P02" => Self::Other,
             c if c.starts_with("08") || c.starts_with("58") => Self::Connection,
             "57P01" | "57P02" | "57P03" | "57P04" | "57P05" => Self::Connection,
             c if c.starts_with("23") || c.starts_with("22") => Self::Constraint,
@@ -269,8 +271,11 @@ mod tests {
             ("08006", false, Connection),
             ("57P01", false, Connection),
             ("53300", false, Connection),
-            ("53100", false, Connection),
-            ("53200", false, Connection),
+            ("53100", false, ResourceLimit),
+            ("53200", false, ResourceLimit),
+            ("08P01", false, Other),
+            ("58P01", false, Other),
+            ("58P02", false, Other),
             ("53400", false, ResourceLimit),
             ("53000", false, ResourceLimit),
             ("40000", false, Serialization),
