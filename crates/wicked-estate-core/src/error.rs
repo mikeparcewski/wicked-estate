@@ -1,6 +1,131 @@
 //! The engine error type. Crates return [`Result`] so failures are typed, not stringly-panicked.
+//!
+//! # Structured error kind (#764)
+//!
+//! A caller that must decide what to do with a failed write (retry later, dead-letter the entry,
+//! bound a repeatable timeout) asks [`Error::kind`] and [`Error::sqlstate`] instead of matching
+//! message text. The kind is stable; the text is for humans and may change or be localized.
+//!
+//! To keep [`Error`] source-compatible (no new variant, no changed payload) a classified
+//! [`Error::Storage`] message starts with a fixed, anchored tag, `[estate:kind=<kind> sqlstate=<XXXXX|->] `,
+//! built by [`Error::storage_classified`]. The tag also survives the MCP, FFI and core-ts
+//! boundaries, where only the string crosses: [`ErrorKind::from_message`] reads it there.
+//! The tag never carries a password or connection spec: it holds a kind and a 5-character SQLSTATE.
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// Why an operation failed, stable across releases. Match with a wildcard arm: more kinds may come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ErrorKind {
+    /// The server refused a write because the transaction or server is read-only
+    /// (SQLSTATE 25006: a failover in progress, a replica). An outage; the entry is healthy.
+    ReadOnly,
+    /// The server is unreachable or going away: connection exceptions (`08*`), admin shutdown
+    /// and crash recovery (`57P01`..`57P03`), insufficient resources (`53*`), or a transport,
+    /// TLS or pool failure. An outage; retry later.
+    Connection,
+    /// The server cancelled a statement at its `statement_timeout` (SQLSTATE 57014).
+    /// Repeatable for the same statement: bound the retries.
+    Timeout,
+    /// A serialization failure (`40001`) or a lock that could not be taken (`55P03`). Retry now.
+    Serialization,
+    /// A deadlock was detected (`40P01`). Retry now.
+    Deadlock,
+    /// The data was refused: integrity constraint (`23*`) or data exception (`22*`).
+    /// A per-entry refusal: retrying the same entry cannot succeed.
+    Constraint,
+    /// The thing asked for does not exist.
+    NotFound,
+    /// Anything else, including a Postgres error this table does not name.
+    Other,
+}
+
+impl ErrorKind {
+    /// The stable wire name: `read_only`, `connection`, `timeout`, `serialization`, `deadlock`,
+    /// `constraint`, `not_found`, `other`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::Connection => "connection",
+            Self::Timeout => "timeout",
+            Self::Serialization => "serialization",
+            Self::Deadlock => "deadlock",
+            Self::Constraint => "constraint",
+            Self::NotFound => "not_found",
+            Self::Other => "other",
+        }
+    }
+
+    /// The inverse of [`ErrorKind::as_str`].
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "read_only" => Self::ReadOnly,
+            "connection" => Self::Connection,
+            "timeout" => Self::Timeout,
+            "serialization" => Self::Serialization,
+            "deadlock" => Self::Deadlock,
+            "constraint" => Self::Constraint,
+            "not_found" => Self::NotFound,
+            "other" => Self::Other,
+            _ => return None,
+        })
+    }
+
+    /// The server (or the path to it) is down or read-only: the entry is healthy, hold the queue.
+    pub const fn is_outage(self) -> bool {
+        matches!(self, Self::ReadOnly | Self::Connection)
+    }
+
+    /// The same operation may succeed if tried again soon, with no change to the entry.
+    /// `Timeout` is not here: a repeatable statement timeout must be bounded by the caller.
+    pub const fn is_retryable(self) -> bool {
+        matches!(
+            self,
+            Self::ReadOnly | Self::Connection | Self::Serialization | Self::Deadlock
+        )
+    }
+
+    /// Classify a Postgres SQLSTATE. `statement_timeout` says a `57014` was the statement
+    /// timeout (a user cancel is also `57014` and is not a timeout).
+    pub fn from_sqlstate(code: &str, statement_timeout: bool) -> Self {
+        match code {
+            "25006" => Self::ReadOnly,
+            "57014" if statement_timeout => Self::Timeout,
+            "40001" | "55P03" => Self::Serialization,
+            "40P01" => Self::Deadlock,
+            "57P01" | "57P02" | "57P03" => Self::Connection,
+            c if c.starts_with("08") || c.starts_with("53") => Self::Connection,
+            c if c.starts_with("23") || c.starts_with("22") => Self::Constraint,
+            _ => Self::Other,
+        }
+    }
+
+    /// Read the tag [`Error::storage_classified`] puts at the start of a message, for a consumer
+    /// that only has the string (MCP, FFI, core-ts). Anchored at the start; `None` when absent.
+    /// The SQLSTATE is `None` when the tag says `sqlstate=-`.
+    pub fn from_message(msg: &str) -> Option<(Self, Option<&str>)> {
+        // A `storage error: ` prefix (the Display form) is allowed.
+        let msg = msg.strip_prefix("storage error: ").unwrap_or(msg);
+        let rest = msg.strip_prefix("[estate:kind=")?;
+        let (inner, _) = rest.split_once("] ")?;
+        let (kind, state) = inner.split_once(" sqlstate=")?;
+        let kind = Self::parse(kind)?;
+        if state == "-" {
+            return Some((kind, None));
+        }
+        Some((kind, Some(valid_sqlstate(state)?)))
+    }
+}
+
+fn valid_sqlstate(s: &str) -> Option<&str> {
+    (s.len() == 5
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase()))
+    .then_some(s)
+}
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -20,4 +145,111 @@ pub enum Error {
     Io(#[from] std::io::Error),
 }
 
+impl Error {
+    /// A storage error with a structured kind and, when the database gave one, its SQLSTATE.
+    /// `message` is the human text; it is kept after the tag. A malformed `sqlstate` is dropped.
+    pub fn storage_classified(
+        kind: ErrorKind,
+        sqlstate: Option<&str>,
+        message: impl std::fmt::Display,
+    ) -> Self {
+        let state = sqlstate.and_then(valid_sqlstate).unwrap_or("-");
+        Self::Storage(format!(
+            "[estate:kind={} sqlstate={state}] {message}",
+            kind.as_str()
+        ))
+    }
+
+    /// What kind of failure this is. An untagged storage error is [`ErrorKind::Other`].
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Storage(m) => ErrorKind::from_message(m).map_or(ErrorKind::Other, |(k, _)| k),
+            Self::NotFound(_) => ErrorKind::NotFound,
+            _ => ErrorKind::Other,
+        }
+    }
+
+    /// The 5-character Postgres SQLSTATE, when the server gave one.
+    pub fn sqlstate(&self) -> Option<&str> {
+        match self {
+            Self::Storage(m) => ErrorKind::from_message(m).and_then(|(_, s)| s),
+            _ => None,
+        }
+    }
+
+    /// Wrap a storage error with a note after its text, keeping its kind and SQLSTATE.
+    /// Other variants become a plain [`Error::Storage`] carrying both texts.
+    pub fn with_note(self, note: impl std::fmt::Display) -> Self {
+        match self {
+            Self::Storage(m) => Self::Storage(format!("{m}; {note}")),
+            other => Self::Storage(format!("{other}; {note}")),
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tag_round_trips_and_untagged_is_other() {
+        let e = Error::storage_classified(ErrorKind::ReadOnly, Some("25006"), "read-only");
+        assert_eq!(e.kind(), ErrorKind::ReadOnly);
+        assert_eq!(e.sqlstate(), Some("25006"));
+        assert_eq!(
+            ErrorKind::from_message(&e.to_string()),
+            Some((ErrorKind::ReadOnly, Some("25006")))
+        );
+        let none = Error::storage_classified(ErrorKind::Connection, None, "gone");
+        assert_eq!(
+            (none.kind(), none.sqlstate()),
+            (ErrorKind::Connection, None)
+        );
+        let plain = Error::Storage("boom [estate:kind=timeout sqlstate=57014] ".into());
+        assert_eq!((plain.kind(), plain.sqlstate()), (ErrorKind::Other, None));
+        assert_eq!(Error::NotFound("x".into()).kind(), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn bad_tags_are_not_trusted() {
+        for m in [
+            "[estate:kind=bogus sqlstate=25006] x",
+            "[estate:kind=timeout sqlstate=5701] x",
+            "[estate:kind=timeout sqlstate=57p14] x",
+        ] {
+            assert_eq!(ErrorKind::from_message(m), None, "{m}");
+        }
+    }
+
+    #[test]
+    fn with_note_keeps_kind() {
+        let e = Error::storage_classified(ErrorKind::Deadlock, Some("40P01"), "dead")
+            .with_note("rollback also failed");
+        assert_eq!(
+            (e.kind(), e.sqlstate()),
+            (ErrorKind::Deadlock, Some("40P01"))
+        );
+    }
+
+    #[test]
+    fn sqlstate_table() {
+        use ErrorKind::*;
+        for (c, t, k) in [
+            ("25006", false, ReadOnly),
+            ("08006", false, Connection),
+            ("57P01", false, Connection),
+            ("53300", false, Connection),
+            ("57014", true, Timeout),
+            ("57014", false, Other),
+            ("40001", false, Serialization),
+            ("40P01", false, Deadlock),
+            ("23505", false, Constraint),
+            ("22001", false, Constraint),
+            ("42601", false, Other),
+        ] {
+            assert_eq!(ErrorKind::from_sqlstate(c, t), k, "{c}");
+        }
+    }
+}

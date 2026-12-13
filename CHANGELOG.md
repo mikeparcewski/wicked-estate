@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+
+| Item | Change |
+|---|---|
+| Structured storage error kind and SQLSTATE (#764) | New `wicked_estate_core::ErrorKind` (`ReadOnly`, `Connection`, `Timeout`, `Serialization`, `Deadlock`, `Constraint`, `NotFound`, `Other`; `#[non_exhaustive]`, serde snake_case, `as_str`/`parse`, `is_outage`, `is_retryable`) and `Error::kind()` / `Error::sqlstate()`. Every Postgres driver error now carries its kind and the 5-character SQLSTATE the server gave, so a caller no longer matches message text. `Error` has no new variant and no changed payload (no semver break): a classified `Error::Storage` message starts with the anchored tag `[estate:kind=<kind> sqlstate=<XXXXX or ->] `, so the kind also survives MCP, FFI and core-ts, where only the string crosses (`ErrorKind::from_message` reads it). The tag holds a kind and a SQLSTATE only, never a password or a spec. Mapping: `25006` read-only; `08*`, `53*`, `57P01`..`57P03` and a transport, TLS or pool failure connection; `57014` with the statement-timeout message timeout; `40001` and `55P03` serialization; `40P01` deadlock; `22*` and `23*` constraint; anything else other. A rollback that also fails keeps the original error's kind (`Error::with_note`). | #764 |
+
 ### Changed
 
 | Item | Change |

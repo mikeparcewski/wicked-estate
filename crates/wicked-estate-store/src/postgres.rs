@@ -47,26 +47,55 @@ use wicked_estate_core::{
 
 // ── Error helper ─────────────────────────────────────────────────────────────
 
-/// A storage error. A statement the server cancelled at its `statement_timeout` (SQLSTATE 57014:
+/// Classify a driver error into a kind and, when the database gave one, its SQLSTATE (#764).
+/// Transport, TLS, pool and protocol failures have no SQLSTATE and are outages.
+fn classify_sqlx(e: &sqlx::Error) -> (wicked_estate_core::ErrorKind, Option<String>) {
+    use wicked_estate_core::ErrorKind;
+    if let Some(d) = e.as_database_error() {
+        let code = d.code().map(|c| c.to_string());
+        let timed_out = d.message().contains("statement timeout");
+        let kind = code
+            .as_deref()
+            .map_or(ErrorKind::Other, |c| ErrorKind::from_sqlstate(c, timed_out));
+        return (kind, code);
+    }
+    let kind = match e {
+        sqlx::Error::Io(_)
+        | sqlx::Error::Tls(_)
+        | sqlx::Error::Protocol(_)
+        | sqlx::Error::PoolTimedOut
+        | sqlx::Error::PoolClosed
+        | sqlx::Error::WorkerCrashed => ErrorKind::Connection,
+        sqlx::Error::RowNotFound => ErrorKind::NotFound,
+        _ => ErrorKind::Other,
+    };
+    (kind, None)
+}
+
+/// A storage error. Every driver error carries a structured kind and SQLSTATE
+/// ([`wicked_estate_core::Error::kind`] / [`sqlstate`](wicked_estate_core::Error::sqlstate)).
+/// A statement the server cancelled at its `statement_timeout` (SQLSTATE 57014:
 /// a read-only store's bound, [`statement_timeout_for`], or the connection's own default) gets a
 /// named error, so a read that ran out of time is never mistaken for an empty answer or a lost
 /// connection.
 fn st<E: std::fmt::Display + 'static>(e: E) -> Error {
-    let timed_out = (&e as &dyn std::any::Any)
-        .downcast_ref::<sqlx::Error>()
-        .and_then(sqlx::Error::as_database_error)
-        .is_some_and(|d| {
-            d.code().is_some_and(|c| c == "57014") && d.message().contains("statement timeout")
-        });
-    if timed_out {
-        return Error::Storage(format!(
-            "statement timed out (statement_timeout, SQLSTATE 57014): the server cancelled it \
-             and nothing was returned; a read-only store's statements run at most {}, or less \
-             when the connection sets a lower statement_timeout",
-            shown_duration(read_statement_timeout())
-        ));
+    let Some(sqlx_err) = (&e as &dyn std::any::Any).downcast_ref::<sqlx::Error>() else {
+        return Error::Storage(e.to_string());
+    };
+    let (kind, state) = classify_sqlx(sqlx_err);
+    if kind == wicked_estate_core::ErrorKind::Timeout {
+        return Error::storage_classified(
+            kind,
+            state.as_deref(),
+            format!(
+                "statement timed out (statement_timeout, SQLSTATE 57014): the server cancelled it \
+                 and nothing was returned; a read-only store's statements run at most {}, or less \
+                 when the connection sets a lower statement_timeout",
+                shown_duration(read_statement_timeout())
+            ),
+        );
     }
-    Error::Storage(e.to_string())
+    Error::storage_classified(kind, state.as_deref(), e)
 }
 
 /// `30 s`, or `1500 ms` for a duration that is not whole seconds.
@@ -931,7 +960,14 @@ pub fn provision_extensions(url: &str, extensions: &[&str]) -> Result<Vec<Provis
             PROVISIONABLE_EXTENSIONS.join(", ")
         )));
     }
-    let scrub = |e: sqlx::Error| Error::Storage(crate::scrub_spec(&e.to_string(), url));
+    let scrub = |e: sqlx::Error| {
+        let (kind, state) = classify_sqlx(&e);
+        Error::storage_classified(
+            kind,
+            state.as_deref(),
+            crate::scrub_spec(&e.to_string(), url),
+        )
+    };
     rt_block(async {
         use sqlx::Connection;
         let mut conn = sqlx::PgConnection::connect(url).await.map_err(scrub)?;
@@ -3744,8 +3780,8 @@ impl GraphWrite for PostgresStore {
                 Ok(()) => tx.commit().await.map_err(st),
                 Err(e) => match tx.rollback().await {
                     Ok(()) => Err(e),
-                    Err(rollback) => Err(Error::Storage(format!(
-                        "{e}; rolling the semantic update back also failed ({rollback})"
+                    Err(rollback) => Err(e.with_note(format!(
+                        "rolling the semantic update back also failed ({rollback})"
                     ))),
                 },
             }
@@ -3904,8 +3940,8 @@ impl GraphWrite for PostgresStore {
                     // Report the ORIGINAL error even if the rollback itself fails.
                     match tx.rollback().await {
                         Ok(()) => Err(e),
-                        Err(rollback) => Err(Error::Storage(format!(
-                            "{e}; rolling the replacement back also failed ({rollback})"
+                        Err(rollback) => Err(e.with_note(format!(
+                            "rolling the replacement back also failed ({rollback})"
                         ))),
                     }
                 }
@@ -5453,5 +5489,184 @@ mod read_statement_timeout_tests {
         })
         .expect("drop schema");
         rt_block(one.close());
+    }
+}
+
+/// #764: a driver error reaches the caller as a structured kind plus SQLSTATE, from a real server.
+/// Needs `TEST_POSTGRES_URL`; skips without one.
+#[cfg(test)]
+mod error_kind_tests {
+    use super::{Error, st};
+    use sqlx::Connection;
+    use wicked_estate_core::ErrorKind;
+
+    fn url() -> Option<String> {
+        std::env::var("TEST_POSTGRES_URL")
+            .ok()
+            .filter(|u| !u.is_empty())
+    }
+
+    fn run<F: std::future::Future>(f: F) -> F::Output {
+        tokio::runtime::Runtime::new().expect("tokio").block_on(f)
+    }
+
+    fn expect(e: sqlx::Error, kind: ErrorKind, state: Option<&str>) -> Error {
+        let err = st(e);
+        assert_eq!((err.kind(), err.sqlstate()), (kind, state), "{err}");
+        err
+    }
+
+    #[test]
+    fn read_only_transaction_is_read_only() {
+        let Some(url) = url() else { return };
+        run(async {
+            let mut c = sqlx::PgConnection::connect(&url).await.expect("connect");
+            let mut tx = c.begin().await.expect("begin");
+            sqlx::query("SET TRANSACTION READ ONLY")
+                .execute(&mut *tx)
+                .await
+                .expect("ro");
+            let e = sqlx::query("CREATE TABLE errkind_ro (a int)")
+                .execute(&mut *tx)
+                .await
+                .expect_err("read-only refuses a write");
+            let err = expect(e, ErrorKind::ReadOnly, Some("25006"));
+            assert!(ErrorKind::ReadOnly.is_outage() && err.to_string().contains("read-only"));
+        });
+    }
+
+    #[test]
+    fn statement_timeout_is_timeout() {
+        let Some(url) = url() else { return };
+        run(async {
+            let mut c = sqlx::PgConnection::connect(&url).await.expect("connect");
+            sqlx::query("SET statement_timeout = 50")
+                .execute(&mut c)
+                .await
+                .expect("set");
+            let e = sqlx::query("SELECT pg_sleep(5)")
+                .execute(&mut c)
+                .await
+                .expect_err("times out");
+            let err = expect(e, ErrorKind::Timeout, Some("57014"));
+            assert!(!err.kind().is_retryable() && !err.kind().is_outage());
+        });
+    }
+
+    #[test]
+    fn serialization_failure_and_constraint() {
+        let Some(url) = url() else { return };
+        run(async {
+            let (mut a, mut b) = (
+                sqlx::PgConnection::connect(&url).await.expect("a"),
+                sqlx::PgConnection::connect(&url).await.expect("b"),
+            );
+            sqlx::raw_sql(
+                "DROP TABLE IF EXISTS errkind_ser; \
+                 CREATE TABLE errkind_ser (id int PRIMARY KEY, v int); \
+                 INSERT INTO errkind_ser VALUES (1, 0)",
+            )
+            .execute(&mut a)
+            .await
+            .expect("setup");
+            let dup = sqlx::query("INSERT INTO errkind_ser VALUES (1, 9)")
+                .execute(&mut a)
+                .await
+                .expect_err("duplicate key");
+            expect(dup, ErrorKind::Constraint, Some("23505"));
+            let mut t1 = a.begin().await.expect("t1");
+            sqlx::raw_sql(
+                "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; SELECT v FROM errkind_ser",
+            )
+            .execute(&mut *t1)
+            .await
+            .expect("snapshot");
+            sqlx::query("UPDATE errkind_ser SET v = 1")
+                .execute(&mut b)
+                .await
+                .expect("other writer");
+            let e = sqlx::query("UPDATE errkind_ser SET v = 2")
+                .execute(&mut *t1)
+                .await
+                .expect_err("concurrent update");
+            let err = expect(e, ErrorKind::Serialization, Some("40001"));
+            assert!(err.kind().is_retryable());
+            drop(t1);
+            sqlx::query("DROP TABLE errkind_ser")
+                .execute(&mut b)
+                .await
+                .expect("drop");
+        });
+    }
+
+    #[test]
+    fn deadlock_is_deadlock() {
+        let Some(url) = url() else { return };
+        run(async {
+            let mut s = sqlx::PgConnection::connect(&url).await.expect("s");
+            sqlx::raw_sql(
+                "DROP TABLE IF EXISTS errkind_dl; CREATE TABLE errkind_dl (id int PRIMARY KEY); \
+                 INSERT INTO errkind_dl VALUES (1), (2)",
+            )
+            .execute(&mut s)
+            .await
+            .expect("setup");
+            let (u1, u2) = (url.clone(), url.clone());
+            let w = |u: String, first: i32, second: i32| async move {
+                let mut c = sqlx::PgConnection::connect(&u).await.expect("c");
+                let mut tx = c.begin().await.expect("begin");
+                sqlx::query("SELECT id FROM errkind_dl WHERE id = $1 FOR UPDATE")
+                    .bind(first)
+                    .execute(&mut *tx)
+                    .await
+                    .expect("first");
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                sqlx::query("SELECT id FROM errkind_dl WHERE id = $1 FOR UPDATE")
+                    .bind(second)
+                    .execute(&mut *tx)
+                    .await
+                    .err()
+            };
+            let (r1, r2) = tokio::join!(w(u1, 1, 2), w(u2, 2, 1));
+            let victim = r1.or(r2).expect("one side is the deadlock victim");
+            expect(victim, ErrorKind::Deadlock, Some("40P01"));
+            sqlx::query("DROP TABLE errkind_dl")
+                .execute(&mut s)
+                .await
+                .expect("drop");
+        });
+    }
+
+    #[test]
+    fn lost_connection_is_connection() {
+        let Some(url) = url() else { return };
+        run(async {
+            let mut c = sqlx::PgConnection::connect(&url).await.expect("connect");
+            // The server kills this backend: the client sees an admin shutdown (57P01) or a closed socket.
+            let e = sqlx::query("SELECT pg_terminate_backend(pg_backend_pid())")
+                .execute(&mut c)
+                .await
+                .expect_err("backend terminated");
+            let err = st(e);
+            assert_eq!(err.kind(), ErrorKind::Connection, "{err}");
+            assert!(ErrorKind::Connection.is_outage());
+            // The next statement on the dead connection is a transport failure with no SQLSTATE.
+            let e = sqlx::query("SELECT 1")
+                .execute(&mut c)
+                .await
+                .expect_err("dead socket");
+            expect(e, ErrorKind::Connection, None);
+        });
+    }
+
+    #[test]
+    fn unreachable_server_is_connection() {
+        let e = run(sqlx::PgConnection::connect("postgres://127.0.0.1:1/x")).expect_err("refused");
+        let err = st(e);
+        assert_eq!(
+            (err.kind(), err.sqlstate()),
+            (ErrorKind::Connection, None),
+            "{err}"
+        );
     }
 }
