@@ -23,17 +23,19 @@ pub enum ErrorKind {
     /// The server refused a write because the transaction or server is read-only
     /// (SQLSTATE 25006: a failover in progress, a replica). An outage; the entry is healthy.
     ReadOnly,
-    /// The server is unreachable or going away, a transient outage; retry later: connection
-    /// exceptions (`08*`), admin shutdown, crash recovery and the like (`57P01`..`57P05`),
-    /// too many connections (`53300`), system errors (`58*` except `58P01`/`58P02`), an idle-in-transaction timeout (`25P03`), an unknown
-    /// commit outcome (`40003`), a transport or TLS failure, or a pool acquire timeout
-    /// (`PoolTimedOut`). A consumer should still bound a pool timeout that repeats.
+    /// Only a dead or restarting connection or server produces these, an explicit allowlist:
+    /// connection exceptions (`08*` except `08P01`), admin shutdown, crash recovery and the like
+    /// (`57P01`..`57P05`), too many connections (`53300`), an idle-in-transaction timeout
+    /// (`25P03`), an unknown commit outcome (`40003`), a transport (`Io`) failure, or a pool
+    /// acquire timeout (`PoolTimedOut`). An outage: hold the queue, retry later. A consumer should
+    /// still bound a pool timeout that repeats. TLS, protocol and all of class `58` (including
+    /// `58030` io_error, which can repeat for one page) are NOT here: they are `Other`.
     Connection,
     /// The server cancelled a statement at its `statement_timeout` (SQLSTATE 57014).
     /// Repeatable for the same statement: bound the retries.
     Timeout,
     /// A serialization failure or other transaction rollback (`40000`, `40001`), or a lock that
-    /// could not be taken (`55P03`). Retry now.
+    /// could not be taken. Retry now. (Only `40000` and `40001` today.)
     Serialization,
     /// A deadlock was detected (`40P01`). Retry now.
     Deadlock,
@@ -104,23 +106,23 @@ impl ErrorKind {
     /// Classify a Postgres SQLSTATE. `statement_timeout` says a `57014` was the statement
     /// timeout (a user cancel is also `57014` and is not a timeout).
     ///
-    /// An SQLSTATE this table does not name is [`ErrorKind::Other`]: not an outage and not
-    /// retryable, the safe side, since calling an unknown per-statement failure an outage would
-    /// hold a whole queue behind one entry. The transient classes are named instead.
+    /// `Connection` is an explicit ALLOWLIST of states only a dead or restarting connection or
+    /// server produces. Every SQLSTATE not named here, all of class `58` (`58030` included) and
+    /// all of `55*`, is [`ErrorKind::Other`] (or its specific kind): never an outage, so a
+    /// consumer spends an attempt on it and one entry that fails repeatably can never hold a queue.
     pub fn from_sqlstate(code: &str, statement_timeout: bool) -> Self {
         match code {
             "25006" => Self::ReadOnly,
             "57014" if statement_timeout => Self::Timeout,
-            "40000" | "40001" | "55P03" => Self::Serialization,
+            "40000" | "40001" => Self::Serialization,
             "40002" => Self::Constraint,
-            "40003" | "25P03" => Self::Connection,
             "40P01" => Self::Deadlock,
-            "53300" => Self::Connection,
-            c if c.starts_with("53") => Self::ResourceLimit,
-            // A protocol violation and a missing/duplicate file are deterministic: not outages.
-            "08P01" | "58P01" | "58P02" => Self::Other,
-            c if c.starts_with("08") || c.starts_with("58") => Self::Connection,
+            // The Connection allowlist.
+            "40003" | "25P03" | "53300" => Self::Connection,
             "57P01" | "57P02" | "57P03" | "57P04" | "57P05" => Self::Connection,
+            "08P01" => Self::Other,
+            c if c.starts_with("08") => Self::Connection,
+            c if c.starts_with("53") => Self::ResourceLimit,
             c if c.starts_with("23") || c.starts_with("22") => Self::Constraint,
             _ => Self::Other,
         }
@@ -247,6 +249,15 @@ mod tests {
     }
 
     #[test]
+    fn all_of_class_58_and_55_is_other() {
+        for c in [
+            "58000", "58030", "58P01", "58P02", "55000", "55006", "55P02", "55P03", "55P04",
+        ] {
+            assert_eq!(ErrorKind::from_sqlstate(c, false), ErrorKind::Other, "{c}");
+        }
+    }
+
+    #[test]
     fn resource_limit_is_neither_outage_nor_retryable() {
         let k = ErrorKind::ResourceLimit;
         assert!(!k.is_outage() && !k.is_retryable());
@@ -285,7 +296,12 @@ mod tests {
             ("57P05", false, Connection),
             ("25P03", false, Connection),
             ("25P02", false, Other),
-            ("58030", false, Connection),
+            ("58030", false, Other),
+            ("58000", false, Other),
+            ("58P01", false, Other),
+            ("55P03", false, Other),
+            ("55000", false, Other),
+            ("40004", false, Other),
             ("57014", true, Timeout),
             ("57014", false, Other),
             ("40001", false, Serialization),
