@@ -48,7 +48,8 @@ use wicked_estate_core::{
 // ── Error helper ─────────────────────────────────────────────────────────────
 
 /// Classify a driver error into a kind and, when the database gave one, its SQLSTATE (#764).
-/// Transport, TLS, pool and protocol failures have no SQLSTATE and are outages.
+/// Transport, TLS and pool-acquire failures have no SQLSTATE and are outages (a consumer bounds a
+/// pool timeout that repeats); a protocol fault is `Other`, since a persistent one must not hold a queue.
 fn classify_sqlx(e: &sqlx::Error) -> (wicked_estate_core::ErrorKind, Option<String>) {
     use wicked_estate_core::ErrorKind;
     if let Some(d) = e.as_database_error() {
@@ -62,7 +63,6 @@ fn classify_sqlx(e: &sqlx::Error) -> (wicked_estate_core::ErrorKind, Option<Stri
     let kind = match e {
         sqlx::Error::Io(_)
         | sqlx::Error::Tls(_)
-        | sqlx::Error::Protocol(_)
         | sqlx::Error::PoolTimedOut
         | sqlx::Error::PoolClosed
         | sqlx::Error::WorkerCrashed => ErrorKind::Connection,
@@ -501,12 +501,16 @@ fn ddl_error(schema: &crate::PgSchema, e: sqlx::Error) -> Error {
     if !denied {
         return st(e);
     }
-    Error::Storage(format!(
-        "{e}: bringing up Postgres schema {schema} needs these grants: creating a missing schema \
+    Error::storage_classified(
+        wicked_estate_core::ErrorKind::Other,
+        Some("42501"),
+        format!(
+            "{e}: bringing up Postgres schema {schema} needs these grants: creating a missing schema \
          needs CREATE on the database (or an admin creates the schema and makes the app role its \
          owner); a DDL upgrade of an existing store needs the app role to own the schema and its \
          tables"
-    ))
+        ),
+    )
 }
 
 /// The graph store's [`SchemaDdl`]: [`SCHEMA`], the initial `graph_version`, and on an empty
@@ -1438,8 +1442,8 @@ impl PostgresStore {
                 if let Some(tx) = tx {
                     // Report the ORIGINAL error even if the rollback itself fails.
                     if let Err(rollback) = rt_block(tx.rollback()) {
-                        return Err(Error::Storage(format!(
-                            "{e}; rolling the implicit transaction back also failed ({rollback})"
+                        return Err(e.with_note(format!(
+                            "rolling the implicit transaction back also failed ({rollback})"
                         )));
                     }
                 }
@@ -2909,9 +2913,7 @@ impl PostgresStore {
         // A failed lock leaves the batch aborted: end it here, so the store stays usable.
         if let Err(e) = locked {
             if let Err(rollback) = self.rollback_batch() {
-                return Err(Error::Storage(format!(
-                    "{e}; rolling the batch back also failed ({rollback})"
-                )));
+                return Err(e.with_note(format!("rolling the batch back also failed ({rollback})")));
             }
             return Err(e);
         }
@@ -5496,7 +5498,7 @@ mod read_statement_timeout_tests {
 /// Needs `TEST_POSTGRES_URL`; skips without one.
 #[cfg(test)]
 mod error_kind_tests {
-    use super::{Error, st};
+    use super::{Error, ddl_error, st};
     use sqlx::Connection;
     use wicked_estate_core::ErrorKind;
 
@@ -5667,6 +5669,60 @@ mod error_kind_tests {
             (err.kind(), err.sqlstate()),
             (ErrorKind::Connection, None),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn protocol_fault_is_other_and_pool_timeout_is_connection() {
+        let err = st(sqlx::Error::Protocol("bad frame".into()));
+        assert_eq!((err.kind(), err.sqlstate()), (ErrorKind::Other, None));
+        let err = st(sqlx::Error::PoolTimedOut);
+        assert_eq!((err.kind(), err.sqlstate()), (ErrorKind::Connection, None));
+    }
+
+    #[test]
+    fn ddl_denied_keeps_sqlstate() {
+        let Some(url) = url() else { return };
+        run(async {
+            // A role with no CREATE on the database: CREATE SCHEMA is refused with 42501.
+            let mut c = sqlx::PgConnection::connect(&url).await.expect("connect");
+            sqlx::raw_sql(
+                "DROP ROLE IF EXISTS errkind_nogrant; CREATE ROLE errkind_nogrant; \
+                 SET ROLE errkind_nogrant",
+            )
+            .execute(&mut c)
+            .await
+            .expect("role");
+            let e = sqlx::query("CREATE SCHEMA errkind_denied")
+                .execute(&mut c)
+                .await
+                .expect_err("denied");
+            let schema =
+                crate::PgSchema::for_store(crate::PgStoreKind::Memory, None).expect("schema");
+            let err = ddl_error(&schema, e);
+            assert_eq!(err.sqlstate(), Some("42501"), "{err}");
+            sqlx::raw_sql("RESET ROLE; DROP ROLE errkind_nogrant")
+                .execute(&mut c)
+                .await
+                .expect("cleanup");
+        });
+    }
+
+    /// Both rollback-also-failed wrappers keep the original kind and SQLSTATE, and the display
+    /// form parses the same (the wrapper once added a second `storage error:` prefix).
+    #[test]
+    fn rollback_wrap_keeps_kind() {
+        let e =
+            Error::storage_classified(wicked_estate_core::ErrorKind::ReadOnly, Some("25006"), "ro")
+                .with_note("rolling the batch back also failed (x)");
+        assert_eq!(
+            (e.kind(), e.sqlstate()),
+            (ErrorKind::ReadOnly, Some("25006"))
+        );
+        let shown = e.to_string();
+        assert_eq!(
+            ErrorKind::from_message(&shown),
+            Some((ErrorKind::ReadOnly, Some("25006")))
         );
     }
 }

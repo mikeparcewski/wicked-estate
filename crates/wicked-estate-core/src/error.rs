@@ -23,20 +23,30 @@ pub enum ErrorKind {
     /// The server refused a write because the transaction or server is read-only
     /// (SQLSTATE 25006: a failover in progress, a replica). An outage; the entry is healthy.
     ReadOnly,
-    /// The server is unreachable or going away: connection exceptions (`08*`), admin shutdown
-    /// and crash recovery (`57P01`..`57P03`), insufficient resources (`53*`), or a transport,
-    /// TLS or pool failure. An outage; retry later.
+    /// The server is unreachable or going away, a transient outage; retry later: connection
+    /// exceptions (`08*`), admin shutdown, crash recovery and the like (`57P01`..`57P05`),
+    /// transient resource exhaustion (`53100` disk full, `53200` out of memory, `53300` too many
+    /// connections), system errors (`58*`), an idle-in-transaction timeout (`25P03`), an unknown
+    /// commit outcome (`40003`), a transport or TLS failure, or a pool acquire timeout
+    /// (`PoolTimedOut`). A consumer should still bound a pool timeout that repeats.
     Connection,
     /// The server cancelled a statement at its `statement_timeout` (SQLSTATE 57014).
     /// Repeatable for the same statement: bound the retries.
     Timeout,
-    /// A serialization failure (`40001`) or a lock that could not be taken (`55P03`). Retry now.
+    /// A serialization failure or other transaction rollback (`40000`, `40001`), or a lock that
+    /// could not be taken (`55P03`). Retry now.
     Serialization,
     /// A deadlock was detected (`40P01`). Retry now.
     Deadlock,
     /// The data was refused: integrity constraint (`23*`) or data exception (`22*`).
     /// A per-entry refusal: retrying the same entry cannot succeed.
     Constraint,
+    /// A deterministic resource limit the statement itself hits (`53400`
+    /// configuration_limit_exceeded, for example an operation over `temp_file_limit`, and any
+    /// other `53*` not named under `Connection`). NOT an outage and NOT retryable: the same
+    /// statement hits it again, so a consumer must bound it like a [`ErrorKind::Timeout`]
+    /// (count an attempt, then dead-letter), never hold a queue on it.
+    ResourceLimit,
     /// The thing asked for does not exist.
     NotFound,
     /// Anything else, including a Postgres error this table does not name.
@@ -51,6 +61,7 @@ impl ErrorKind {
             Self::ReadOnly => "read_only",
             Self::Connection => "connection",
             Self::Timeout => "timeout",
+            Self::ResourceLimit => "resource_limit",
             Self::Serialization => "serialization",
             Self::Deadlock => "deadlock",
             Self::Constraint => "constraint",
@@ -65,6 +76,7 @@ impl ErrorKind {
             "read_only" => Self::ReadOnly,
             "connection" => Self::Connection,
             "timeout" => Self::Timeout,
+            "resource_limit" => Self::ResourceLimit,
             "serialization" => Self::Serialization,
             "deadlock" => Self::Deadlock,
             "constraint" => Self::Constraint,
@@ -80,7 +92,8 @@ impl ErrorKind {
     }
 
     /// The same operation may succeed if tried again soon, with no change to the entry.
-    /// `Timeout` is not here: a repeatable statement timeout must be bounded by the caller.
+    /// `Timeout` and `ResourceLimit` are not here: a repeatable statement fails again, so the
+    /// caller bounds it.
     pub const fn is_retryable(self) -> bool {
         matches!(
             self,
@@ -90,14 +103,22 @@ impl ErrorKind {
 
     /// Classify a Postgres SQLSTATE. `statement_timeout` says a `57014` was the statement
     /// timeout (a user cancel is also `57014` and is not a timeout).
+    ///
+    /// An SQLSTATE this table does not name is [`ErrorKind::Other`]: not an outage and not
+    /// retryable, the safe side, since calling an unknown per-statement failure an outage would
+    /// hold a whole queue behind one entry. The transient classes are named instead.
     pub fn from_sqlstate(code: &str, statement_timeout: bool) -> Self {
         match code {
             "25006" => Self::ReadOnly,
             "57014" if statement_timeout => Self::Timeout,
-            "40001" | "55P03" => Self::Serialization,
+            "40000" | "40001" | "55P03" => Self::Serialization,
+            "40002" => Self::Constraint,
+            "40003" | "25P03" => Self::Connection,
             "40P01" => Self::Deadlock,
-            "57P01" | "57P02" | "57P03" => Self::Connection,
-            c if c.starts_with("08") || c.starts_with("53") => Self::Connection,
+            "53100" | "53200" | "53300" => Self::Connection,
+            c if c.starts_with("53") => Self::ResourceLimit,
+            c if c.starts_with("08") || c.starts_with("58") => Self::Connection,
+            "57P01" | "57P02" | "57P03" | "57P04" | "57P05" => Self::Connection,
             c if c.starts_with("23") || c.starts_with("22") => Self::Constraint,
             _ => Self::Other,
         }
@@ -224,6 +245,13 @@ mod tests {
     }
 
     #[test]
+    fn resource_limit_is_neither_outage_nor_retryable() {
+        let k = ErrorKind::ResourceLimit;
+        assert!(!k.is_outage() && !k.is_retryable());
+        assert_eq!(ErrorKind::parse(k.as_str()), Some(k));
+    }
+
+    #[test]
     fn with_note_keeps_kind() {
         let e = Error::storage_classified(ErrorKind::Deadlock, Some("40P01"), "dead")
             .with_note("rollback also failed");
@@ -241,6 +269,18 @@ mod tests {
             ("08006", false, Connection),
             ("57P01", false, Connection),
             ("53300", false, Connection),
+            ("53100", false, Connection),
+            ("53200", false, Connection),
+            ("53400", false, ResourceLimit),
+            ("53000", false, ResourceLimit),
+            ("40000", false, Serialization),
+            ("40002", false, Constraint),
+            ("40003", false, Connection),
+            ("57P04", false, Connection),
+            ("57P05", false, Connection),
+            ("25P03", false, Connection),
+            ("25P02", false, Other),
+            ("58030", false, Connection),
             ("57014", true, Timeout),
             ("57014", false, Other),
             ("40001", false, Serialization),
