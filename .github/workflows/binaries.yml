@@ -142,7 +142,8 @@ jobs:
           want='${{ matrix.macos_min }}'
           if [ -z "$want" ]; then echo "::error::${{ matrix.target }} has no macos_min"; exit 1; fi
           for b in wicked-estate wicked-estate-mcp; do
-            got=$(vtool -show-build "${{ steps.package.outputs.dir }}/$b" | awk '$1 == "minos" { print $2; exit }')
+            got=$(vtool -show-build "${{ steps.package.outputs.dir }}/$b" |
+              awk '$1 == "minos" && !found { minos = $2; found = 1 } END { print minos }')
             echo "$b: minos $got (want $want)"
             if [ "$got" != "$want" ]; then echo "::error::$b minos is '$got', want $want"; exit 1; fi
           done
