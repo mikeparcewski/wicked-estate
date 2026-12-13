@@ -1333,15 +1333,17 @@ impl<'a> ByteCols<'a> {
         ByteCols { text, file: None }
     }
 
-    /// Codegraph's (1-based line, UTF-16 column) in `path` as a byte column; the column as given
-    /// when the text is unavailable (on ASCII text the two agree).
-    fn col(&mut self, path: &str, line: u32, col: u32) -> u32 {
+    fn source(&mut self, path: &str) -> Option<&SourceLines> {
         if self.file.as_ref().is_none_or(|(p, _)| p != path) {
             self.file = Some((path.to_string(), (self.text)(path).map(SourceLines::new)));
         }
-        self.file
-            .as_ref()
-            .and_then(|(_, src)| src.as_ref())
+        self.file.as_ref().and_then(|(_, src)| src.as_ref())
+    }
+
+    /// Codegraph's (1-based line, UTF-16 column) in `path` as a byte column; the column as given
+    /// when the text is unavailable (on ASCII text the two agree).
+    fn col(&mut self, path: &str, line: u32, col: u32) -> u32 {
+        self.source(path)
             .and_then(|src| src.byte_col(line, col))
             .unwrap_or(col)
     }
@@ -1567,8 +1569,9 @@ impl Prepared {
                     &b.id,
                 ))
         });
+        let mut mint_source = ByteCols::new(text);
         for (d, path) in unmatched {
-            if is_package_declaration(d) {
+            if is_package_declaration(d, &path, &mut mint_source) {
                 // `package p;` holds the file's imports in codegraph; estate's File node does.
                 map.ids
                     .insert(d.id.clone(), Symbol::file(path.clone()).id());
@@ -1577,7 +1580,7 @@ impl Prepared {
             if !mint_in.contains(&path) || map.ambiguous.contains_key(&path) {
                 continue;
             }
-            if !mintable(d) {
+            if !has_identifier_name(&d.name) {
                 continue;
             }
             // Only module- and type-level definitions: estate keeps function bodies flat
@@ -1588,11 +1591,7 @@ impl Prepared {
                 .and_then(|p| self.snap.nodes.get(*p))
             {
                 None => true,
-                Some(p) => {
-                    p.kind == "file"
-                        || is_package_declaration(p)
-                        || cg_class(&p.kind) == Some(KindClass::Type)
-                }
+                Some(p) => p.kind == "file" || cg_class(&p.kind) == Some(KindClass::Type),
             };
             if !declared_at_top {
                 continue;
@@ -1615,8 +1614,7 @@ impl Prepared {
                 if cg_class(&p.kind) != Some(KindClass::Type) {
                     break;
                 }
-                if p.kind == "namespace" && p.start_line == p.end_line {
-                    // a one-line `package`/`namespace x;` declaration, not a block.
+                if is_package_declaration(p, &path, &mut mint_source) {
                     break;
                 }
                 cur = parent.get(pid).copied();
@@ -1666,23 +1664,19 @@ impl Prepared {
             // The byte span from codegraph's positions in the stored text (the bytes codegraph
             // read: the mirror is the redacted source, same length and line breaks). A file
             // whose text is unavailable keeps the zero span (no source, as before).
-            let bytes = sources
-                .entry(path.clone())
-                .or_insert_with(|| text(path.as_str()).map(SourceLines::new))
-                .as_ref()
-                .and_then(|src| {
-                    let start = src.byte_at(d.start_line, d.start_col)?;
-                    let end = src.byte_at(d.end_line, d.end_col)?;
-                    (start < end).then_some((start, end))
-                });
+            let bytes = mint_source.source(&path).and_then(|src| {
+                let start = src.byte_at(d.start_line, d.start_col)?;
+                let end = src.byte_at(d.end_line, d.end_col)?;
+                (start < end).then_some((start, end))
+            });
             let (start_byte, end_byte) = bytes.unwrap_or((0, 0));
             let span = Span {
                 start_byte: start_byte as u32,
                 end_byte: end_byte as u32,
                 start_line: d.start_line.saturating_sub(1),
-                start_col: byte_col(&mut sources, text, &path, d.start_line, d.start_col),
+                start_col: mint_source.col(&path, d.start_line, d.start_col),
                 end_line: d.end_line.saturating_sub(1),
-                end_col: byte_col(&mut sources, text, &path, d.end_line, d.end_col),
+                end_col: mint_source.col(&path, d.end_line, d.end_col),
             };
             let mut node = Node::new(
                 id.clone(),
@@ -2047,25 +2041,37 @@ fn site_kind_fits(estate: &EdgeKind, cg: &str) -> bool {
     }
 }
 
-/// Whether a codegraph definition estate lacks becomes an estate node. Not minted: a one-line
-/// `namespace`/`module` (a file-level `package p;` declaration: estate's ids do not nest under
-/// it), and a name that is not an identifier (an anonymous class `<T$anon@84>`, an annotation
-/// value `local.server.port`): estate never names a definition that way.
-fn mintable(d: &CgNode) -> bool {
-    if is_package_declaration(d) {
-        return false;
-    }
-    let mut chars = d.name.chars();
+/// Estate names definitions with identifiers. Codegraph also reports anonymous classes
+/// such as `<T$anon@84>` and annotation values such as `local.server.port`.
+fn has_identifier_name(name: &str) -> bool {
+    let mut chars = name.chars();
     chars
         .next()
         .is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$')
         && chars.all(|c| c.is_alphanumeric() || c == '_' || c == '$')
 }
 
-/// A one-line `namespace`/`module`: a file-level declaration (`package p;`, `namespace X;`), not a
-/// block that contains definitions.
-fn is_package_declaration(d: &CgNode) -> bool {
-    matches!(d.kind.as_str(), "namespace" | "module") && d.start_line == d.end_line
+/// A file-level package or namespace declaration contributes no enclosing descriptor.
+/// A one-line block still contributes one when estate captures its namespace.
+fn is_package_declaration(d: &CgNode, path: &str, source: &mut ByteCols<'_>) -> bool {
+    if !matches!(d.kind.as_str(), "namespace" | "module") || d.start_line != d.end_line {
+        return false;
+    }
+    let span = source.source(path).and_then(|src| {
+        let start = src.byte_at(d.start_line, d.start_col)?;
+        let end = src.byte_at(d.end_line, d.end_col)?;
+        src.text.get(start..end)
+    });
+    // Use the closing brace of the recorded span so a brace in a package comment
+    // or a quoted namespace name does not look like a block. Keep the one-line
+    // heuristic when stored source is unavailable.
+    span.is_none_or(|text| {
+        !text
+            .trim_end()
+            .trim_end_matches(';')
+            .trim_end()
+            .ends_with('}')
+    })
 }
 
 /// The last `#` (type) descriptor of an estate id: the owner type of a member.
@@ -2582,6 +2588,53 @@ mod tests {
             base, shifted,
             "an edit above the overloads keeps the fingerprint"
         );
+    }
+
+    #[test]
+    fn a_minted_namespace_member_keeps_its_id_when_reformatted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let cfg = config(tmp.path());
+        let mut store = SqliteStore::open(tmp.path().join("g.db")).unwrap();
+        for source in [
+            "namespace N { export interface I { p: string } }",
+            "namespace N {\n  export interface I { p: string }\n}",
+        ] {
+            std::fs::write(root.join("a.ts"), source).unwrap();
+            let end_line = source.lines().count();
+            let end_col = source.lines().last().unwrap().len();
+            let (member_line, declaration) = source
+                .lines()
+                .enumerate()
+                .find(|(_, text)| text.contains("p: string"))
+                .map(|(line, text)| (line + 1, text))
+                .unwrap();
+            let interface_col = declaration.find("export interface").unwrap();
+            let interface_end = declaration.find('}').unwrap() + 1;
+            let member_col = declaration.find("p: string").unwrap();
+            let member_end = member_col + "p: string".len();
+            let sql = format!(
+                "{FIXTURE_SQL}
+                 INSERT INTO files VALUES('a.ts','fixture','typescript',{},0,0,4,NULL,0);
+                 INSERT INTO nodes VALUES('file:a.ts','file','a.ts','a.ts','a.ts','typescript',1,{end_line},0,{end_col},NULL,NULL,NULL,0,0,0,0,NULL,NULL,NULL,0);
+                 INSERT INTO nodes VALUES('namespace:synthetic-n','namespace','N','N','a.ts','typescript',1,{end_line},0,{end_col},NULL,NULL,NULL,0,0,0,0,NULL,NULL,NULL,0);
+                 INSERT INTO nodes VALUES('interface:synthetic-i','interface','I','N::I','a.ts','typescript',{member_line},{member_line},{interface_col},{interface_end},NULL,NULL,NULL,0,0,0,0,NULL,NULL,NULL,0);
+                 INSERT INTO nodes VALUES('property:synthetic-p','property','p','N::I::p','a.ts','typescript',{member_line},{member_line},{member_col},{member_end},NULL,NULL,NULL,0,0,0,0,NULL,NULL,NULL,0);
+                 INSERT INTO edges VALUES(904,'namespace:synthetic-n','interface:synthetic-i','contains',NULL,NULL,NULL,NULL);
+                 INSERT INTO edges VALUES(905,'interface:synthetic-i','property:synthetic-p','contains',NULL,NULL,NULL,NULL);",
+                source.len()
+            );
+            index(&mut store, &root, Some(&cfg), Some(&sql));
+            let minted: Vec<_> = store
+                .all_nodes()
+                .unwrap()
+                .into_iter()
+                .filter(|n| n.name == "p" && n.metadata["origin"] == "codegraph")
+                .map(|n| n.symbol.0)
+                .collect();
+            assert_eq!(minted, ["ts-typescript . . . a/N#I#p."], "{source}");
+        }
     }
 
     #[test]
@@ -4377,26 +4430,12 @@ mod tests {
     }
 
     #[test]
-    fn package_declarations_and_non_identifier_names_are_never_minted() {
-        let def = |kind: &str, name: &str, start: u32, end: u32| CgNode {
-            id: "x".into(),
-            kind: kind.into(),
-            name: name.into(),
-            qualified_name: name.into(),
-            file: "a.java".into(),
-            start_line: start,
-            end_line: end,
-            start_col: 0,
-            end_col: 0,
-            signature: None,
-        };
-        // Petclinic (real bundle run): 50 `package` namespaces and 3 anonymous classes.
-        assert!(!mintable(&def("namespace", "org.example", 1, 1)));
-        assert!(!mintable(&def("class", "<PetType$anon@84>", 84, 90)));
-        assert!(!mintable(&def("constant", "local.server.port", 3, 3)));
-        assert!(mintable(&def("namespace", "Outer", 1, 9)));
-        assert!(mintable(&def("class", "Point", 5, 5)));
-        assert!(mintable(&def("method", "Über_$1", 5, 5)));
+    fn non_identifier_names_are_never_minted() {
+        assert!(!has_identifier_name("<PetType$anon@84>"));
+        assert!(!has_identifier_name("local.server.port"));
+        assert!(has_identifier_name("Outer"));
+        assert!(has_identifier_name("Point"));
+        assert!(has_identifier_name("Über_$1"));
     }
 
     #[test]
