@@ -34,8 +34,9 @@ pub enum ErrorKind {
     /// The server cancelled a statement at its `statement_timeout` (SQLSTATE 57014).
     /// Repeatable for the same statement: bound the retries.
     Timeout,
-    /// A serialization failure or other transaction rollback (`40000`, `40001`), or a lock that
-    /// could not be taken. Retry now. (Only `40000` and `40001` today.)
+    /// A serialization failure or other transaction rollback (`40000`, `40001`), or a lock
+    /// acquisition failure (`55P03` lock_not_available: transient, it clears when the holder
+    /// ends). Nothing else in class `55` is here. Retry now.
     Serialization,
     /// A deadlock was detected (`40P01`). Retry now.
     Deadlock,
@@ -108,13 +109,13 @@ impl ErrorKind {
     ///
     /// `Connection` is an explicit ALLOWLIST of states only a dead or restarting connection or
     /// server produces. Every SQLSTATE not named here, all of class `58` (`58030` included) and
-    /// all of `55*`, is [`ErrorKind::Other`] (or its specific kind): never an outage, so a
+    /// all of `55*` except `55P03` (`Serialization`), is [`ErrorKind::Other`] (or its specific kind): never an outage, so a
     /// consumer spends an attempt on it and one entry that fails repeatably can never hold a queue.
     pub fn from_sqlstate(code: &str, statement_timeout: bool) -> Self {
         match code {
             "25006" => Self::ReadOnly,
             "57014" if statement_timeout => Self::Timeout,
-            "40000" | "40001" => Self::Serialization,
+            "40000" | "40001" | "55P03" => Self::Serialization,
             "40002" => Self::Constraint,
             "40P01" => Self::Deadlock,
             // The Connection allowlist.
@@ -251,7 +252,7 @@ mod tests {
     #[test]
     fn all_of_class_58_and_55_is_other() {
         for c in [
-            "58000", "58030", "58P01", "58P02", "55000", "55006", "55P02", "55P03", "55P04",
+            "58000", "58030", "58P01", "58P02", "55000", "55006", "55P02", "55P04",
         ] {
             assert_eq!(ErrorKind::from_sqlstate(c, false), ErrorKind::Other, "{c}");
         }
@@ -299,7 +300,7 @@ mod tests {
             ("58030", false, Other),
             ("58000", false, Other),
             ("58P01", false, Other),
-            ("55P03", false, Other),
+            ("55P03", false, Serialization),
             ("55000", false, Other),
             ("40004", false, Other),
             ("57014", true, Timeout),
