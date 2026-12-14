@@ -338,6 +338,8 @@ jobs:
       - name: cargo test wicked-estate-store --features postgres (conformance against live Postgres, #84)
         env:
           TEST_POSTGRES_URL: postgres://wicked:wicked@localhost:5432/estate_test
+          # #764: the error-kind tests fail here instead of skipping when the URL is missing.
+          WICKED_REQUIRE_PG: "1"
         run: cargo test -p wicked-estate-store --features postgres
       # wicked-estate#725: the CLI never prints a Postgres store URL (its password) on a real
       # index/stats/traverse against the live server.

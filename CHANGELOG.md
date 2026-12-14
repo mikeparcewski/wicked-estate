@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+
+| Item | Change |
+|---|---|
+| Structured storage error kind and SQLSTATE (#764) | New `wicked_estate_core::ErrorKind` (`ReadOnly`, `Connection`, `Timeout`, `ResourceLimit`, `Serialization`, `Deadlock`, `Constraint`, `NotFound`, `Other`; `#[non_exhaustive]`, serde snake_case, `as_str`/`parse`, `is_outage`, `is_retryable`) and `Error::kind()` / `Error::sqlstate()`. Every Postgres driver error raised by the store's statement paths now carries its kind and the 5-character SQLSTATE the server gave, so a caller no longer matches message text. `Error` has no new variant and no changed payload (no semver break): a classified `Error::Storage` message starts with the anchored tag `[estate:kind=<kind> sqlstate=<XXXXX or ->] `, so the kind also survives MCP, FFI and core-ts, where only the string crosses (`ErrorKind::from_message` reads it). The tag holds a kind and a SQLSTATE only, never a password or a spec. Mapping: `25006` read-only; `08*` (not `08P01`), `57P01`..`57P05`, `25P03`, `40003`, `53300` and a transport or pool-acquire failure connection (outages; a consumer bounds a repeating pool timeout); `57014` with the statement-timeout message timeout; `53100` disk full, `53200` out of memory, `53400` (over `temp_file_limit`) and other `53*` resource_limit (neither outage nor retryable: bound it like a timeout); `40000`, `40001` and `55P03` (lock not available, transient) serialization; `40P01` deadlock; `22*`, `23*` and `40002` constraint; `08P01`, all of class `58` (`58030` io_error included) and `55*` other than `55P03`, TLS, protocol, pool-closed and worker-crash faults and anything unnamed other (the safe side: never an outage, so one unknown refusal cannot hold a queue). The missing-grant DDL error (`42501`) carries its SQLSTATE. Connection is an explicit allowlist (the rule: only a dead or restarting connection or server); everything unlisted is other. Known limits: the advisory-lock WRITER-BUSY refusal is an untagged storage error, and the `pg_trgm` detection and index-build steps at open still stringify the driver error (kind `other`, no SQLSTATE). A rollback that also fails keeps the original error's kind (`Error::with_note`). | #764 |
+
 ### Changed
 
 | Item | Change |
