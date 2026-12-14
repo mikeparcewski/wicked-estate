@@ -343,6 +343,8 @@ case "$b" in wicked-estate) m="$MINOS_CLI" ;; *) m="$MINOS_MCP" ;; esac
 printf '%s\n' "$f:" "Load command 9" "      cmd LC_BUILD_VERSION" "  cmdsize 32" " platform MACOS"
 [ "$m" = none ] || printf '    minos %s\n' "$m"
 printf '%s\n' "      sdk 26.5" "   ntools 1"
+# Exceed the pipe buffer so a reader that exits at minos breaks the writer.
+awk 'BEGIN { for (i = 0; i < 65536; i++) print "  trailing load command output" }'
 """
 
     def run_floor_check(self, want, cli, mcp):
