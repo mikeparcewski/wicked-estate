@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.40.0] — 2026-12-15
+
+Team mode release: one Postgres database holds one schema per store kind, the MCP server and the CLI serve a Postgres store, memory and knowledge run on a shared store with multi-writer safety, local stores migrate into the team store, and a failed store read ends the call instead of answering a default. It was cut as release candidates 0.40.0-rc.1 to rc.3 (rc.1 stopped part-way: the publish order bug, #758). The sections below are the whole of 0.40.0, in the order: the team-store work, then the store-resolution change (#725, #726) that was staged first.
+
+
 ### Added
 
 | Item | Change |
@@ -77,11 +82,11 @@
 | Read statement bound: what it does not cover (wicked-crew#2131 fix) | W4 | Writes run under the connection's default statement_timeout. The cross-edge overlay's reads run on pooled connections without the per-checkout setup, so they carry the last checkout's value (none, or a read-only store's 30 s). `statement_timeout` is enforced by the server: a dead network (no answer at all) is still bounded only by TCP. A server whose `lc_messages` is not English names the cancel with its own text: the error is still an error, without the estate name. |
 | Read statement bound: per statement, not per call (wicked-crew#2131 fix) | W4 | The bound ends each statement, not a whole read. A call that runs many statements (wicked-core's requirements read runs one per domain, per requirement and per link) can take longer in total; on a store that stalls the first cancelled statement ends it, since those reads stop at the first store error. Getting each connection can wait up to 30 s more (the pool's acquire timeout), and decoding and sorting rows run in the client, outside any server bound. |
 
-## [0.40.0] — 2026-12-10
+
 
 Minor release containing #726 (Refs #725). It is a minor bump because `wicked_estate_store::resolve_store_spec` and `resolve_store_spec_from` now return `ResolvedStore { spec, warning }` instead of `String`, which breaks library callers. No consumer repo calls them (wicked-core pins the estate crates at 0.36.2 and does not use this function).
 
-### Fixed
+### Fixed (store resolution, #725 / #726)
 
 | Issue | Correction | Fix |
 |---|---|---|
@@ -90,7 +95,7 @@ Minor release containing #726 (Refs #725). It is a minor bump because `wicked_es
 | #725, pre-existing leak, W3 | A store URL's user and password no longer reach any output. Before, `index` printed the spec whole (`indexed . (postgres://user:password@host/db) → …`), so a team run put the store password on stdout, and SQLite's open errors repeated a misplaced URL. Every place the CLI and the MCP server print, log or return a store spec (stdout, stderr, errors, bus events, `initialize`, `tools/list`, tool errors) now goes through one rule (`display_spec`). Kept as given: a plain path, even with `@`, `=` or `?` in it (`/home/me@corp/graph.db`), and a `sqlite://` spec with no credential (`sqlite://project/graph.db`). Cut to its scheme: any other `scheme://` URL, with or without credentials (`postgres://user:password@host/db` → `postgres://…`, and `sqlite://user:password@host/d.db` → `sqlite://…`). Replaced by `<store spec not shown: it may carry credentials>`: a spec whose text before `://` is not a scheme name (`u:p@h://d`), or a spec without `://` that starts with a `scheme:` (`file:graph.db`) or carries a `user:password@` or a `password=` / `passwd=` / `pwd=` / `key=` / `secret=` / `token=` value (`host=h password=p`). When a library error names a spec that is not kept as given, each exact copy of the spec in it is shown the same way. If the error still holds a credential, or the text after the scheme, its detail is replaced by `<error detail not shown: …>`. A failed SQLite open keeps its error code. `--codegraph` now refuses any store spec that this rule does not keep as given. | #726 |
 | #725 | Docs and site: `docs/team-runtime.md`, `docs/mcp-integration.md`, `README.md` and the site's storage section now say what happens: with `--db` under team, the server warns and serves the local store. Team users reach the shared store by naming the local graph in `WICKED_ESTATE_DB` instead of `--db`. The project `.mcp.json` recipe uses `${CLAUDE_PROJECT_DIR:-.}` (Claude Code does not expand `${workspaceFolder}`). | #726 |
 
-### Known limits
+### Known limits (store resolution, #725 / #726)
 
 | Area | W | Behavior |
 |---|---|---|
