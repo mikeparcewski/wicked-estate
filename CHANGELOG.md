@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+| Issue | Correction | Fix |
+|---|---|---|
+| #768 | `TraverseGraph` and `wicked-estate traverse` now say so when a requested edge kind that is not built in (a tag, or a typo such as `call`) matched no edge in the walk, and list the built-in kinds. Before, the answer was empty with no note. The result itself is unchanged. | `TraverseGraph::invoke` (`crates/wicked-estate-retrieve/src/lib.rs`); test `traverse_graph_names_a_requested_tag_that_matched_no_edge_768`. |
+
 ## [0.40.0] — 2026-12-15
 
 Team mode release: one Postgres database holds one schema per store kind, the MCP server and the CLI serve a Postgres store, memory and knowledge run on a shared store with multi-writer safety, local stores migrate into the team store, and a failed store read ends the call instead of answering a default. It was cut as release candidates 0.40.0-rc.1 to rc.3 (rc.1 stopped part-way: the publish order bug, #758). The sections below are the whole of 0.40.0, in the order: the team-store work, then the store-resolution change (#725, #726) that was staged first.
