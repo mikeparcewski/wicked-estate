@@ -6,7 +6,7 @@
 
 | Issue | Correction | Fix |
 |---|---|---|
-| #756 (part) | A deeply nested JSON, YAML, TOML or HCL file no longer overflows a worker thread's stack in secret redaction, which aborted the whole index. The redaction walk stops 256 tree nodes down (about 128 JSON levels or 85 YAML levels) and masks everything below that point, keys included. The scans for parse errors, TOML dotted keys and CloudFormation `!Ref` no longer recurse. | `walk`, `key_segments`, `error_ranges` (`crates/wicked-estate-extract/src/redact.rs`), `collect_cfn_refs` (`treesitter.rs`); tests `a_deeply_nested_config_is_masked_past_the_limit`, `ordinary_nesting_is_not_cut`, `cfn_refs_are_found_under_deep_nesting`. |
+| #756 (part) | A deeply nested JSON, YAML, TOML or HCL file no longer overflows a worker thread's stack in secret redaction, which aborted the whole index. The redaction walk stops 256 tree nodes down (about 128 levels of JSON objects, 85 of YAML mappings or 64 of HCL object values) and masks everything below that point, keys included; such a document also gets no trust from its detected type. The scans for parse errors, TOML dotted keys and CloudFormation `!Ref` no longer recurse. | `walk`, `key_segments`, `error_ranges` (`crates/wicked-estate-extract/src/redact.rs`), `collect_cfn_refs` (`treesitter.rs`); tests `a_deeply_nested_config_is_masked_past_the_limit`, `a_config_cut_at_the_limit_gets_no_detect_trust`, `ordinary_nesting_is_not_cut`, `cfn_refs_are_found_under_deep_nesting`. |
 
 ## [0.40.0] — 2026-12-15
 

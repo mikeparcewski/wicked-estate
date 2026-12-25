@@ -856,7 +856,8 @@ struct Walk {
     maps: Vec<HashMap<String, String>>,
     docs: usize,
     /// Documents with a mapping that holds one key twice, or a key spelled with an escape: no
-    /// detect trust for them (estate#676, see `new_map`).
+    /// detect trust for them (estate#676, see `new_map`). One nested past [`MAX_WALK_DEPTH`] is
+    /// here too, as its unread part may hold such a key.
     dup_docs: HashSet<usize>,
     /// How many [`walk`] calls are open (see [`MAX_WALK_DEPTH`]).
     depth: usize,
@@ -864,8 +865,9 @@ struct Walk {
 
 /// How many tree nodes deep [`walk`] goes before it masks the rest of the subtree whole. The walk
 /// recurses and runs on worker threads with 2 MB stacks, so a deeply nested file would otherwise
-/// overflow the stack and abort the index (estate#756). One nesting level is 2 nodes in JSON and
-/// 3 in block YAML, so this is about 128 JSON levels (serde_json's own limit) or 85 YAML levels.
+/// overflow the stack and abort the index (estate#756). One nesting level is 2 nodes for a JSON
+/// object, 3 for a YAML mapping and 4 for an HCL object value, so this is about 128 (serde_json's
+/// own limit), 85 and 64 levels.
 const MAX_WALK_DEPTH: usize = 256;
 
 fn config_masks(
@@ -1092,6 +1094,7 @@ fn walk(
     w: &mut Walk,
 ) {
     if w.depth == MAX_WALK_DEPTH {
+        w.dup_docs.insert(doc);
         if let Some(mut l) = make_leaf(node, src, fmt, doc, path, map, None, false) {
             l.forced = true;
             w.leaves.push(l);
@@ -3487,6 +3490,25 @@ mod tests {
         // A TOML dotted key nests once per component.
         let dotted = format!("{}a = \"rosebud7\"\n", "a.".repeat(DEEP));
         assert!(!same_len("data.toml", &dotted).contains("rosebud7"));
+    }
+
+    /// A repeated or escaped key past the limit is not seen, so a document that reaches the limit
+    /// loses its detect trust (estate#676), as it does for such a key above the limit.
+    #[test]
+    fn a_config_cut_at_the_limit_gets_no_detect_trust() {
+        let template = |depth: usize| {
+            format!(
+                r#"{{"Resources": {{"B": {{"Type": "AWS::S3::Bucket"}}}}, "Deep": {}{{"a": 1, "a": 2}}{}}}"#,
+                "[".repeat(depth),
+                "]".repeat(depth)
+            )
+        };
+        let kept = template(3).replace(r#", "a": 2"#, "");
+        assert!(same_len("t.json", &kept).contains("AWS::S3::Bucket"));
+        for depth in [3, 1_000] {
+            let out = same_len("t.json", &template(depth));
+            assert!(!out.contains("AWS::S3::Bucket"), "{depth} levels: {out}");
+        }
     }
 
     /// Nesting a real file can have stays below the limit: values masked, structure kept.
