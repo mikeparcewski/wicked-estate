@@ -7,6 +7,7 @@
 | Issue | Correction | Fix |
 |---|---|---|
 | #768 | `TraverseGraph` and `wicked-estate traverse` now say so when a requested edge kind that is not built in (a tag, or a typo such as `call`) matched no edge in the walk, and list the built-in kinds. Before, the answer was empty with no note. The result itself is unchanged. | `TraverseGraph::invoke` (`crates/wicked-estate-retrieve/src/lib.rs`); test `traverse_graph_names_a_requested_tag_that_matched_no_edge_768`. |
+| #759 | On SQLite, deleting a removed document's cross-store links now gives up on wall time. Before, SQLite's busy handler counted its planned sleeps, so on a loaded machine the wait could last about twice the 5 s bound while it held the knowledge writer lock. | `XedgeStore::delete_links` (`crates/wicked-estate-overlay/src/typed.rs`); tests `sqlite_delete_links_deletes_once_the_lock_is_free` and `a_blocked_unlink_gives_up_within_the_bound_and_frees_the_writer`, whose SQLite limit is back to the bound plus 4 s. |
 
 ## [0.40.0] — 2026-12-15
 

@@ -205,10 +205,11 @@ impl XedgeStore {
     /// [`XedgeWrite::delete_links`](crate::XedgeWrite::delete_links): the plain rows of `src_ids`
     /// under `src_engines` and the typed rows they own, in one `BEGIN IMMEDIATE` transaction (one
     /// id at a time inside it). `bound` covers the whole call: taking this store's connection
-    /// mutex (another call of this process may hold it), the SQLite write lock (the connection's
-    /// busy timeout is the time left, then back to [`BUSY_TIMEOUT`](crate::xedge::BUSY_TIMEOUT)),
-    /// and executing (a watchdog interrupts the connection at the deadline, which rolls the
-    /// transaction back). Past the deadline the call fails and every row stays.
+    /// mutex (another call of this process may hold it), the SQLite write lock (`BEGIN IMMEDIATE`
+    /// is retried here until the deadline, with the connection's busy timeout at 0 for the call,
+    /// then back to [`BUSY_TIMEOUT`](crate::xedge::BUSY_TIMEOUT)), and executing (a watchdog
+    /// interrupts the connection at the deadline, which rolls the transaction back). Past the
+    /// deadline the call fails and every row stays.
     pub fn delete_links(
         &self,
         src_engines: &[&str],
@@ -241,7 +242,12 @@ impl XedgeStore {
         if left.is_zero() {
             return Err(timed_out());
         }
-        conn.busy_timeout(left).map_err(map_err)?;
+        // SQLite's own busy handler counts its planned sleeps, not wall time, and an interrupt
+        // cannot cut it, so on a loaded machine it waits well past the time left (#759). The
+        // retry loop below waits for the write lock instead. Once it holds that lock no later
+        // statement waits for another connection (the store is in WAL mode).
+        conn.busy_timeout(std::time::Duration::ZERO)
+            .map_err(map_err)?;
         // Two checks, because SQLite drops an interrupt that lands between statements (it clears
         // the flag when the next one starts): the watchdog stops a statement that runs past the
         // deadline, and the deadline is checked before every statement and the commit. The
@@ -264,7 +270,18 @@ impl XedgeStore {
             }
         };
         let deleted = (|| -> rusqlite::Result<u64> {
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let tx = loop {
+                in_time()?;
+                match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+                    Ok(tx) => break tx,
+                    Err(rusqlite::Error::SqliteFailure(f, _))
+                        if f.code == rusqlite::ErrorCode::DatabaseBusy =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
             let mut n = 0u64;
             for engine in src_engines {
                 for id in src_ids {
