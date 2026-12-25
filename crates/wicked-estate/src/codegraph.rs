@@ -2901,16 +2901,28 @@ mod tests {
         (path, x)
     }
 
-    /// Index with `xedge` as the run's xedge.db; the run's `CODEGRAPH-OFF` report, if any.
+    /// Index the fixture repo with `xedge` as the run's xedge.db; the run's `CODEGRAPH-OFF`
+    /// report, if any.
     fn index_reporting(
         store: &mut SqliteStore,
         cfg: Option<&CodegraphConfig>,
         sql: Option<&str>,
         xedge: &str,
     ) -> Option<crate::MintedReport> {
+        index_root_reporting(store, &fixture_root(), cfg, sql, xedge)
+    }
+
+    /// [`index_reporting`] for the repo at `root`.
+    fn index_root_reporting(
+        store: &mut SqliteStore,
+        root: &Path,
+        cfg: Option<&CodegraphConfig>,
+        sql: Option<&str>,
+        xedge: &str,
+    ) -> Option<crate::MintedReport> {
         crate::TEST_XEDGE_DB.with(|t| *t.borrow_mut() = Some(xedge.to_string()));
         crate::LAST_MINTED_REPORT.with(|r| *r.borrow_mut() = None);
-        index(store, &fixture_root(), cfg, sql);
+        index(store, root, cfg, sql);
         crate::TEST_XEDGE_DB.with(|t| *t.borrow_mut() = None);
         crate::LAST_MINTED_REPORT.with(|r| r.borrow_mut().take())
     }
@@ -3791,6 +3803,71 @@ mod tests {
             rebinds, 0,
             "util.ts was re-extracted as a forced caller, in pass 0"
         );
+    }
+
+    /// estate#661: src/util.ts did not change, but it imports through a barrel that did, so the
+    /// run re-extracts it as a changed file. Saved after the mirror read it, it falls back to
+    /// estate's pipeline and loses its minted `assist`, which a memory links to. The loss is
+    /// reported, though the file was scheduled after codegraph's verdicts were read.
+    #[test]
+    fn a_barrel_importer_saved_mid_run_reports_its_minted_nodes_661() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fixture_copy(tmp.path());
+        std::fs::write(
+            root.join("src/fmt.ts"),
+            "export function render(n: number): string { return String(n); }\n",
+        )
+        .unwrap();
+        let barrel = root.join("src/bar.ts");
+        std::fs::write(&barrel, "export { render } from './fmt';\n").unwrap();
+        let util = root.join("src/util.ts");
+        let mut text = std::fs::read_to_string(&util).unwrap();
+        text.push_str("// touched\nimport { render } from './bar';\n");
+        text.push_str("export function useRender(n: number): string { return render(n); }\n");
+        std::fs::write(&util, &text).unwrap();
+        let sql = format!(
+            "{}\nINSERT INTO nodes VALUES('function:synthetic-assist','function','assist','assist',\
+             'src/util.ts','typescript',3,3,0,40,NULL,'(s: string): string',NULL,1,0,0,0,NULL,NULL,\
+             NULL,0);",
+            lib_util_fell_back_sql()
+        );
+        let cfg = config(tmp.path());
+        let mut store = SqliteStore::open(tmp.path().join("g.db")).unwrap();
+        index(&mut store, &root, Some(&cfg), Some(&sql));
+        let assist: Vec<String> = store
+            .all_nodes()
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.location.file == "src/util.ts" && n.name == "assist")
+            .map(|n| n.symbol.0)
+            .collect();
+        assert_eq!(assist.len(), 1, "util.ts's assist is minted: {assist:?}");
+        let xedge = tmp.path().join("xedge.db").to_string_lossy().into_owned();
+        wicked_estate_overlay::XedgeStore::open(&xedge)
+            .unwrap()
+            .put_edge(&wicked_estate_overlay::XEdge::about(
+                "mem-661",
+                assist[0].as_str(),
+                1,
+            ))
+            .unwrap();
+        std::fs::write(
+            &barrel,
+            "export { render } from './fmt';\nexport { render as again } from './fmt';\n",
+        )
+        .unwrap();
+        let saved = format!("{text}// saved mid-run\n");
+        TEST_MIRROR_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |now: &str| {
+                if now == "after-mirror" {
+                    std::fs::write(&util, &saved).unwrap();
+                }
+            }))
+        });
+        let report = index_root_reporting(&mut store, &root, Some(&cfg), Some(&sql), &xedge);
+        TEST_MIRROR_HOOK.with(|h| *h.borrow_mut() = None);
+        let report = report.expect("a CODEGRAPH-OFF report for the late fallback");
+        assert_eq!(report.linked, assist, "{report:?}");
     }
 
     #[test]

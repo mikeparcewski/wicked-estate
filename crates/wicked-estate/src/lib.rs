@@ -3406,42 +3406,6 @@ fn index_path_inner(
             })
             .map(|(path, _)| path.clone()),
     );
-    // Files whose minted nodes this run deletes: the last run answered them and this one does
-    // not (codegraph off or failed, the file fell back, or its language was narrowed out). One
-    // report covers every such path (estate#597); a file that falls back later in the run gets a
-    // second report after mapping (estate#656).
-    let reextracted_ok = |path: &str, fp: &str| {
-        fp.starts_with("ok|")
-            && work_by_rel.contains_key(path)
-            && (changed_seed.contains(path) || codegraph_forced.contains(path))
-    };
-    let still_ok = |path: &str| {
-        matches!(
-            codegraph_state.as_ref().and_then(|cg| cg.verdict(path)),
-            Some(codegraph::Verdict::Ok)
-        )
-    };
-    let leaving: HashSet<String> = stored_fingerprints
-        .iter()
-        .filter(|(path, fp)| reextracted_ok(path, fp) && !still_ok(path))
-        .map(|(path, _)| path.clone())
-        .collect();
-    // Files that stay codegraph's for now but may still fall back at mapping time (`no-defs`,
-    // `ambiguous-def`) or when saved mid-run: their minted nodes are read now, while the store
-    // still holds them, and reported after mapping if the file did fall back (estate#656).
-    let at_risk: HashSet<String> = stored_fingerprints
-        .iter()
-        .filter(|(path, fp)| reextracted_ok(path, fp) && still_ok(path))
-        .map(|(path, _)| path.clone())
-        .collect();
-    let late_leaving = if leaving.is_empty() && at_risk.is_empty() {
-        None
-    } else {
-        let files: HashSet<String> = leaving.union(&at_risk).cloned().collect();
-        let read = minted_leaving(store, &files)?;
-        print_minted_leaving(&read, Some(&leaving));
-        Some(read)
-    };
     changed_seed.extend(codegraph_forced.iter().cloned());
     family_forced.extend(families.expand(&changed_seed));
     changed_seed.extend(family_forced.iter().cloned());
@@ -3786,6 +3750,44 @@ fn index_path_inner(
         .collect();
     family_forced.extend(families.expand(&scheduled));
     changed_seed.extend(family_forced.iter().cloned());
+    // Files whose minted nodes this run deletes: the last run answered them and this one does
+    // not (codegraph off or failed, the file fell back, or its language was narrowed out). One
+    // report covers every such path (estate#597); a file that falls back later in the run gets a
+    // second report after mapping (estate#656).
+    let reextracted_ok = |path: &str, fp: &str| {
+        fp.starts_with("ok|")
+            && work_by_rel.contains_key(path)
+            && (changed_seed.contains(path) || codegraph_forced.contains(path))
+    };
+    let still_ok = |path: &str| {
+        matches!(
+            codegraph_state.as_ref().and_then(|cg| cg.verdict(path)),
+            Some(codegraph::Verdict::Ok)
+        )
+    };
+    let leaving: HashSet<String> = stored_fingerprints
+        .iter()
+        .filter(|(path, fp)| reextracted_ok(path, fp) && !still_ok(path))
+        .map(|(path, _)| path.clone())
+        .collect();
+    // Files that stay codegraph's for now but may still fall back at mapping time (`no-defs`,
+    // `ambiguous-def`) or when saved mid-run: their minted nodes are read now, while the store
+    // still holds them, and reported after mapping if the file did fall back (estate#656).
+    // `changed_seed` is complete here, so a file scheduled only for another one's sake (an
+    // importer of a changed barrel, a family sibling) is covered too (estate#661).
+    let at_risk: HashSet<String> = stored_fingerprints
+        .iter()
+        .filter(|(path, fp)| reextracted_ok(path, fp) && still_ok(path))
+        .map(|(path, _)| path.clone())
+        .collect();
+    let late_leaving = if leaving.is_empty() && at_risk.is_empty() {
+        None
+    } else {
+        let files: HashSet<String> = leaving.union(&at_risk).cloned().collect();
+        let read = minted_leaving(store, &files)?;
+        print_minted_leaving(&read, Some(&leaving));
+        Some(read)
+    };
     let mut changed: Vec<FileWork> = Vec::new();
     let mut unchanged_count: usize = 0;
     let mut unchanged_work: HashMap<String, FileWork> = HashMap::new();
