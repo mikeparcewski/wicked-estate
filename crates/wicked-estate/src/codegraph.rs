@@ -2959,6 +2959,38 @@ mod tests {
         assert_eq!(resolve(&[]), ".wicked/xedge.db");
     }
 
+    /// estate#763: codegraph still answers for the file, but a definition's minted id changed (an
+    /// id rule corrected in estate does this; here codegraph names it differently). The saved
+    /// link that points at the old id is named. An id minted again unchanged is not.
+    #[test]
+    fn a_saved_link_to_a_minted_id_that_changed_is_reported_763() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = config(tmp.path());
+        let mut store = SqliteStore::open(tmp.path().join("g.db")).unwrap();
+        index(&mut store, &fixture_root(), Some(&cfg), Some(FIXTURE_SQL));
+        assert!(holds_point(&store));
+        let (xedge, _writer) = xedge_about_point(tmp.path());
+        let stale_after = |store: &mut SqliteStore, sql: &str| -> Vec<String> {
+            crate::LAST_STALE_LINKS.with(|l| l.borrow_mut().clear());
+            assert!(index_reporting(store, Some(&cfg), Some(sql), &xedge).is_none());
+            crate::LAST_STALE_LINKS.with(|l| l.borrow().clone())
+        };
+        // The file is mapped again (one fact more), and `Point` keeps its id.
+        let same_id = format!(
+            "{FIXTURE_SQL}\nINSERT INTO unresolved_refs SELECT 9763, from_node_id, 'other', \
+             reference_kind, line, col, NULL, file_path, language, status, 'other' \
+             FROM unresolved_refs WHERE id = 5;"
+        );
+        assert_eq!(stale_after(&mut store, &same_id), Vec::<String>::new());
+        assert!(holds_point(&store));
+        let renamed = format!(
+            "{FIXTURE_SQL}\nUPDATE nodes SET name = 'Spot', qualified_name = 'p::Shapes::Spot' \
+             WHERE file_path = 'src/p/Shapes.java' AND kind = 'class' AND name = 'Point';"
+        );
+        assert_eq!(stale_after(&mut store, &renamed), [MINTED_POINT]);
+        assert!(!holds_point(&store));
+    }
+
     #[test]
     fn a_file_that_falls_back_reports_its_minted_nodes_597() {
         // A per-file Ok-to-Skipped flip drops the file's minted nodes as a switch-off does. With

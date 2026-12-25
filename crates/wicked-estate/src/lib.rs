@@ -818,6 +818,9 @@ pub(crate) struct MintedReport {
 thread_local! {
     pub(crate) static LAST_MINTED_REPORT: std::cell::RefCell<Option<MintedReport>> =
         const { std::cell::RefCell::new(None) };
+    /// The ids the last `CODEGRAPH-STALE-LINKS` line named.
+    pub(crate) static LAST_STALE_LINKS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     /// The xedge.db a test run reads; `None` reads none (tests never read a real home).
     pub(crate) static TEST_XEDGE_DB: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
@@ -850,9 +853,18 @@ fn xedge_db_for_run() -> Option<String> {
 /// The nodes codegraph minted in some files, and which of them carry links from outside
 /// codegraph's own facts, read before a run deletes them.
 struct MintedLeaving {
-    /// (estate path, minted id, linked from outside).
-    nodes: Vec<(String, String, bool)>,
+    nodes: Vec<LeavingNode>,
     xedge_note: String,
+}
+
+struct LeavingNode {
+    /// The estate path of the file it is minted in.
+    file: String,
+    id: SymbolId,
+    /// A knowledge or memory link in xedge.db points at it.
+    saved_link: bool,
+    /// Something outside codegraph's own facts points at it: a saved link or a graph edge.
+    linked: bool,
 }
 
 /// A run that stops codegraph answering for a file (switched off, the file fell back, or its
@@ -908,44 +920,49 @@ fn minted_leaving(store: &dyn GraphStoreMutExt, files: &HashSet<String>) -> Resu
     };
     let mut nodes = Vec::new();
     for n in &minted {
-        let mut outside = store
-            .neighbors(&n.symbol, wicked_estate_core::Direction::Dependents)?
-            .iter()
-            .any(|e| e.kind != EdgeKind::Contains && !e.resolved_by.starts_with("codegraph:"));
-        if !outside {
-            if let Some(reader) = &xedges {
-                match reader.has_link(wicked_estate_overlay::ESTATE_ENGINE, &n.symbol.0) {
-                    Ok(hit) => outside = hit,
-                    Err(e) => {
-                        xedge_note = format!("{xedge_note}, unreadable ({e}), not counted");
-                        xedges = None;
-                    }
+        let mut saved_link = false;
+        if let Some(reader) = &xedges {
+            match reader.has_link(wicked_estate_overlay::ESTATE_ENGINE, &n.symbol.0) {
+                Ok(hit) => saved_link = hit,
+                Err(e) => {
+                    xedge_note = format!("{xedge_note}, unreadable ({e}), not counted");
+                    xedges = None;
                 }
             }
         }
-        nodes.push((n.location.file.clone(), n.symbol.0.clone(), outside));
+        let linked = saved_link
+            || store
+                .neighbors(&n.symbol, wicked_estate_core::Direction::Dependents)?
+                .iter()
+                .any(|e| e.kind != EdgeKind::Contains && !e.resolved_by.starts_with("codegraph:"));
+        nodes.push(LeavingNode {
+            file: n.location.file.clone(),
+            id: n.symbol.clone(),
+            saved_link,
+            linked,
+        });
     }
     Ok(MintedLeaving { nodes, xedge_note })
 }
 
 /// Print the `CODEGRAPH-OFF` line for the leaving nodes of `only` (every file when `None`).
 fn print_minted_leaving(leaving: &MintedLeaving, only: Option<&HashSet<String>>) {
-    let nodes: Vec<&(String, String, bool)> = leaving
+    let nodes: Vec<&LeavingNode> = leaving
         .nodes
         .iter()
-        .filter(|(file, _, _)| only.is_none_or(|o| o.contains(file)))
+        .filter(|n| only.is_none_or(|o| o.contains(&n.file)))
         .collect();
     if nodes.is_empty() {
         return;
     }
     let linked: Vec<String> = nodes
         .iter()
-        .filter(|(_, _, linked)| *linked)
-        .map(|(_, id, _)| id.clone())
+        .filter(|n| n.linked)
+        .map(|n| n.id.0.clone())
         .collect();
     let minted_files = nodes
         .iter()
-        .map(|(file, _, _)| file.as_str())
+        .map(|n| n.file.as_str())
         .collect::<HashSet<_>>()
         .len();
     // Every linked id is named: each is a link the user loses.
@@ -971,6 +988,33 @@ fn print_minted_leaving(leaving: &MintedLeaving, only: Option<&HashSet<String>>)
         })
     });
     eprintln!("{line}");
+}
+
+/// Print the `CODEGRAPH-STALE-LINKS` line: minted ids of `files` (which codegraph still answers
+/// for) that a saved knowledge or memory link points at and that `is_live` no longer finds. The
+/// definition got another id this run (an id rule corrected in estate, a rename) or is gone.
+/// The links are not moved: which definition took an id's place is not recorded (estate#763).
+fn print_stale_links(
+    before: &MintedLeaving,
+    files: &HashSet<&String>,
+    is_live: impl Fn(&SymbolId) -> bool,
+) {
+    let stale: Vec<String> = before
+        .nodes
+        .iter()
+        .filter(|n| n.saved_link && files.contains(&n.file) && !is_live(&n.id))
+        .map(|n| n.id.0.clone())
+        .collect();
+    if stale.is_empty() {
+        return;
+    }
+    eprintln!(
+        "CODEGRAPH-STALE-LINKS: {} id(s) that knowledge or memory links point at are no longer in the graph; link the notes to the definitions' current ids: {}",
+        stale.len(),
+        stale.join(", ")
+    );
+    #[cfg(test)]
+    LAST_STALE_LINKS.with(|l| *l.borrow_mut() = stale);
 }
 
 /// An estate resolver whose edges into files codegraph answers for are dropped (see
@@ -4719,6 +4763,12 @@ fn index_path_inner(
             .collect();
         if !late.is_empty() {
             print_minted_leaving(read, Some(&late));
+        }
+        if let Some(ids) = &codegraph_ids {
+            let minted: HashSet<&SymbolId> = ids.minted.iter().map(|n| &n.symbol).collect();
+            print_stale_links(read, &at_risk.difference(&late).collect(), |id| {
+                minted.contains(id) || index.by_id.contains_key(id)
+            });
         }
     }
     // The minted nodes are written with this run's edges, but every resolver below must already
