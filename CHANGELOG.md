@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+| Issue | Correction | Fix |
+|---|---|---|
+| #756 (part) | A deeply nested JSON, YAML, TOML or HCL file no longer overflows a worker thread's stack in secret redaction, which aborted the whole index. The redaction walk stops 256 tree nodes down (about 128 JSON levels or 85 YAML levels) and masks everything below that point, keys included. The scans for parse errors, TOML dotted keys and CloudFormation `!Ref` no longer recurse. | `walk`, `key_segments`, `error_ranges` (`crates/wicked-estate-extract/src/redact.rs`), `collect_cfn_refs` (`treesitter.rs`); tests `a_deeply_nested_config_is_masked_past_the_limit`, `ordinary_nesting_is_not_cut`, `cfn_refs_are_found_under_deep_nesting`. |
+
 ## [0.40.0] — 2026-12-15
 
 Team mode release: one Postgres database holds one schema per store kind, the MCP server and the CLI serve a Postgres store, memory and knowledge run on a shared store with multi-writer safety, local stores migrate into the team store, and a failed store read ends the call instead of answering a default. It was cut as release candidates 0.40.0-rc.1 to rc.3 (rc.1 stopped part-way: the publish order bug, #758). The sections below are the whole of 0.40.0, in the order: the team-store work, then the store-resolution change (#725, #726) that was staged first.

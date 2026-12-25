@@ -858,7 +858,15 @@ struct Walk {
     /// Documents with a mapping that holds one key twice, or a key spelled with an escape: no
     /// detect trust for them (estate#676, see `new_map`).
     dup_docs: HashSet<usize>,
+    /// How many [`walk`] calls are open (see [`MAX_WALK_DEPTH`]).
+    depth: usize,
 }
+
+/// How many tree nodes deep [`walk`] goes before it masks the rest of the subtree whole. The walk
+/// recurses and runs on worker threads with 2 MB stacks, so a deeply nested file would otherwise
+/// overflow the stack and abort the index (estate#756). One nesting level is 2 nodes in JSON and
+/// 3 in block YAML, so this is about 128 JSON levels (serde_json's own limit) or 85 YAML levels.
+const MAX_WALK_DEPTH: usize = 256;
 
 fn config_masks(
     path: &str,
@@ -1072,7 +1080,31 @@ fn find_child<'t>(n: tree_sitter::Node<'t>, kinds: &[String]) -> Option<tree_sit
         .find(|ch| kinds.iter().any(|k| k == ch.kind()))
 }
 
+/// Collect the leaves under `node`. A subtree past [`MAX_WALK_DEPTH`] is one forced leaf: all of
+/// it is masked, keys and delimiters included, so nothing the walk did not judge is kept.
 fn walk(
+    node: tree_sitter::Node,
+    src: &[u8],
+    fmt: &Format,
+    doc: usize,
+    path: &mut Vec<String>,
+    map: Option<usize>,
+    w: &mut Walk,
+) {
+    if w.depth == MAX_WALK_DEPTH {
+        if let Some(mut l) = make_leaf(node, src, fmt, doc, path, map, None, false) {
+            l.forced = true;
+            w.leaves.push(l);
+        }
+        return;
+    }
+    w.depth += 1;
+    walk_node(node, src, fmt, doc, path, map, w);
+    w.depth -= 1;
+}
+
+/// One step of [`walk`], which holds the depth limit: recurse through `walk`, never directly.
+fn walk_node(
     node: tree_sitter::Node,
     src: &[u8],
     fmt: &Format,
@@ -1232,17 +1264,21 @@ fn item(
 
 /// The path segments a key node names. A TOML `dotted_key` is one segment per component; a quoted
 /// component is ONE segment even when it contains dots (`"project.name" = 1` is a single key,
-/// never `/project/name`). Every other key node is one segment.
+/// never `/project/name`). Every other key node is one segment. A `dotted_key` nests once per
+/// component, so this keeps its own stack instead of recursing (estate#756).
 fn key_segments(k: tree_sitter::Node, src: &[u8]) -> Vec<String> {
-    if k.kind() == "dotted_key" {
-        let mut c = k.walk();
-        let parts: Vec<tree_sitter::Node> = k.named_children(&mut c).collect();
-        return parts
-            .into_iter()
-            .flat_map(|p| key_segments(p, src))
-            .collect();
+    let mut segs = Vec::new();
+    let mut stack = vec![k];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "dotted_key" {
+            let mut c = n.walk();
+            let parts: Vec<tree_sitter::Node> = n.named_children(&mut c).collect();
+            stack.extend(parts.into_iter().rev());
+        } else {
+            segs.push(unquote(node_text(n, src)).to_string());
+        }
     }
-    vec![unquote(node_text(k, src)).to_string()]
+    segs
 }
 
 fn pair_parts<'t>(
@@ -1833,18 +1869,17 @@ fn command_masks(value: &str) -> Vec<(usize, usize)> {
     out
 }
 
-/// Byte ranges of every ERROR / MISSING node under `n`.
-fn error_ranges(n: tree_sitter::Node, out: &mut Vec<(usize, usize)>) {
-    if n.is_error() || n.is_missing() {
-        out.push((n.start_byte(), n.end_byte()));
-        return;
-    }
-    if !n.has_error() {
-        return;
-    }
-    let mut c = n.walk();
-    for ch in n.children(&mut c) {
-        error_ranges(ch, out);
+/// Byte ranges of every ERROR / MISSING node under `root`. Its own stack, not recursion: the tree
+/// can be as deep as the file is long (estate#756).
+fn error_ranges(root: tree_sitter::Node, out: &mut Vec<(usize, usize)>) {
+    let mut cursor = root.walk();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if n.is_error() || n.is_missing() {
+            out.push((n.start_byte(), n.end_byte()));
+        } else if n.has_error() {
+            stack.extend(n.children(&mut cursor));
+        }
     }
 }
 
@@ -3428,5 +3463,53 @@ mod tests {
             let out = same_len(path, &src);
             assert!(out.contains(&fill(kept)), "{path}: `{kept}` lost:\n{out}");
         }
+    }
+
+    /// estate#756: a file nested deeper than the walk goes neither overflows a worker thread's
+    /// stack (test threads have the same 2 MB) nor comes out unredacted: what lies past the
+    /// limit is masked whole, on one line or many, while the shallow part is judged as before.
+    #[test]
+    fn a_deeply_nested_config_is_masked_past_the_limit() {
+        const DEEP: usize = 100_000;
+        let inner = r#""rosebud7", {"note": "rosebud7", "n": 7}, "rosebud7""#;
+        for nl in ["", "\n"] {
+            let open = format!("[{nl}").repeat(DEEP);
+            let close = format!("{nl}]").repeat(DEEP);
+            let src = format!("{{\"ok\": true, \"deep\": {open}{inner}{close}}}");
+            let out = same_len("data.json", &src);
+            assert!(!out.contains("rosebud7"), "a value past the limit was kept");
+            assert!(!out.contains("note"), "a key past the limit was kept");
+            assert!(out.starts_with("{\"ok\": true, \"deep\": ["));
+        }
+        // With a syntax error at the bottom, the error scan goes all the way down too.
+        let broken = format!("{}\"rosebud7\" : , {}", "[".repeat(DEEP), "]".repeat(DEEP));
+        assert!(!same_len("data.json", &broken).contains("rosebud7"));
+        // A TOML dotted key nests once per component.
+        let dotted = format!("{}a = \"rosebud7\"\n", "a.".repeat(DEEP));
+        assert!(!same_len("data.toml", &dotted).contains("rosebud7"));
+    }
+
+    /// Nesting a real file can have stays below the limit: values masked, structure kept.
+    #[test]
+    fn ordinary_nesting_is_not_cut() {
+        let depth = 60;
+        let json = format!(
+            "{}\"rosebud7\"{}",
+            "{\"k\": ".repeat(depth),
+            "}".repeat(depth)
+        );
+        let out = same_len("data.json", &json);
+        assert!(!out.contains("rosebud7"));
+        assert_eq!(out.matches("{\"k\": ").count(), depth);
+        assert!(out.ends_with(&format!("\"{}", "}".repeat(depth))));
+
+        let mut yaml = String::new();
+        for i in 0..depth {
+            yaml.push_str(&format!("{}k:\n", "  ".repeat(i)));
+        }
+        yaml.push_str(&format!("{}k: rosebud7\n", "  ".repeat(depth)));
+        let out = same_len("data.yaml", &yaml);
+        assert!(!out.contains("rosebud7"));
+        assert_eq!(out.matches("k:").count(), depth + 1);
     }
 }
