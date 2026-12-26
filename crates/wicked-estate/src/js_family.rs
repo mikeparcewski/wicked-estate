@@ -33,14 +33,15 @@ impl Families {
             .ext;
         let mut all: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for file in current.iter().chain(previous) {
-            if let Some((stem, extension)) = file.rsplit_once('.')
-                && extensions
+            if let Some((stem, extension)) = file.rsplit_once('.') {
+                if extensions
                     .iter()
                     .any(|ext| ext.eq_ignore_ascii_case(extension))
-            {
-                all.entry(stem.to_string())
-                    .or_default()
-                    .insert(file.clone());
+                {
+                    all.entry(stem.to_string())
+                        .or_default()
+                        .insert(file.clone());
+                }
             }
         }
         let mut result = Self::default();
@@ -259,14 +260,15 @@ fn retained_capture(
     }
     // A whole-body line shift can put a different identical occurrence at the old site.
     // Positional identity is safe only while the complete occurrence population stays put.
-    if sites(&old_captures) == sites(&current_captures)
-        && let [at_site] = at_site.as_slice()
-        && source_body(text, at_site) == Some(body)
-    {
-        return indices
-            .iter()
-            .copied()
-            .find(|index| std::ptr::eq(&current.nodes[*index], *at_site));
+    if sites(&old_captures) == sites(&current_captures) {
+        if let [at_site] = at_site.as_slice() {
+            if source_body(text, at_site) == Some(body) {
+                return indices
+                    .iter()
+                    .copied()
+                    .find(|index| std::ptr::eq(&current.nodes[*index], *at_site));
+            }
+        }
     }
     // A distinct unchanged body can move. Repeated identical bodies cannot identify which
     // historical definition survived a reorder or removal, even when only one remains now.
@@ -344,10 +346,12 @@ impl Protection {
             let mut previous_read = false;
             for (canonical, indices) in groups {
                 let mut aliases = vec![canonical.clone(), collision_id(&canonical, file)];
-                if scan_legacy && let Some(stem) = canonical.as_str().strip_suffix("().") {
-                    aliases.extend(
-                        (1..=64).map(|ordinal| SymbolId::from(format!("{stem}(+{ordinal})."))),
-                    );
+                if scan_legacy {
+                    if let Some(stem) = canonical.as_str().strip_suffix("().") {
+                        aliases.extend(
+                            (1..=64).map(|ordinal| SymbolId::from(format!("{stem}(+{ordinal})."))),
+                        );
+                    }
                 }
                 for id in aliases {
                     let state = result.inspect(store, &id, &pending_by_id)?;
@@ -456,10 +460,10 @@ fn replacement(id: &str, mappings: &BTreeMap<SymbolId, SymbolId>) -> Option<Stri
             continue;
         };
         for (old, new) in mappings {
-            if let Some(suffix) = owner.strip_prefix(old.as_str())
-                && suffix.starts_with(':')
-            {
-                return Some(format!("{prefix}{new}{suffix}"));
+            if let Some(suffix) = owner.strip_prefix(old.as_str()) {
+                if suffix.starts_with(':') {
+                    return Some(format!("{prefix}{new}{suffix}"));
+                }
             }
         }
     }
@@ -473,11 +477,12 @@ fn rewrite_id(id: &mut SymbolId, mappings: &BTreeMap<SymbolId, SymbolId>) {
 }
 
 fn rewrite_value(value: &mut serde_json::Value, mappings: &BTreeMap<SymbolId, SymbolId>) {
-    if let Some(symbol) = value.get_mut("symbol")
-        && let Some(old) = symbol.as_str()
-        && let Some(next) = replacement(old, mappings)
-    {
-        *symbol = serde_json::Value::String(next);
+    if let Some(symbol) = value.get_mut("symbol") {
+        if let Some(old) = symbol.as_str() {
+            if let Some(next) = replacement(old, mappings) {
+                *symbol = serde_json::Value::String(next);
+            }
+        }
     }
 }
 
@@ -494,10 +499,10 @@ fn extraction_ids(extraction: &Extraction) -> BTreeSet<SymbolId> {
     }
     for reference in &extraction.refs {
         ids.insert(reference.from.clone());
-        if let Some(binding) = reference.raw_name.strip_prefix("local-binding:")
-            && let Some((_, symbol)) = binding.split_once(':')
-        {
-            ids.insert(SymbolId::from(symbol));
+        if let Some(binding) = reference.raw_name.strip_prefix("local-binding:") {
+            if let Some((_, symbol)) = binding.split_once(':') {
+                ids.insert(SymbolId::from(symbol));
+            }
         }
         if let Some(flow) = reference.hints.get("value_flow") {
             let args = flow
@@ -571,9 +576,10 @@ fn omit_blocked(
                 .get("result")
                 .and_then(|value| endpoint_id(value, &reference.from))
                 .is_some_and(|id| is_blocked(&id))
-                && let Some(flow) = flow.as_object_mut()
             {
-                flow.remove("result");
+                if let Some(flow) = flow.as_object_mut() {
+                    flow.remove("result");
+                }
             }
         }
     }
@@ -743,11 +749,12 @@ pub(crate) fn rewrite(
         }
         for reference in &mut extraction.refs {
             rewrite_id(&mut reference.from, &map);
-            if let Some(binding) = reference.raw_name.strip_prefix("local-binding:")
-                && let Some((name, symbol)) = binding.split_once(':')
-                && let Some(next) = replacement(symbol, &map)
-            {
-                reference.raw_name = format!("local-binding:{name}:{next}");
+            if let Some(binding) = reference.raw_name.strip_prefix("local-binding:") {
+                if let Some((name, symbol)) = binding.split_once(':') {
+                    if let Some(next) = replacement(symbol, &map) {
+                        reference.raw_name = format!("local-binding:{name}:{next}");
+                    }
+                }
             }
             if let Some(flow) = reference.hints.get_mut("value_flow") {
                 if let Some(args) = flow.get_mut("args").and_then(|args| args.as_array_mut()) {
@@ -762,13 +769,13 @@ pub(crate) fn rewrite(
         }
         let mut blocked = HashSet::new();
         for id in extraction_ids(extraction) {
-            if OWNED.iter().any(|prefix| id.as_str().starts_with(prefix))
-                && let Some(state) = protection.stored.get(&id).filter(|state| state.claimed)
-            {
-                if state.owned_by(file) {
-                    authorized.insert(id);
-                } else {
-                    blocked.insert(id);
+            if OWNED.iter().any(|prefix| id.as_str().starts_with(prefix)) {
+                if let Some(state) = protection.stored.get(&id).filter(|state| state.claimed) {
+                    if state.owned_by(file) {
+                        authorized.insert(id);
+                    } else {
+                        blocked.insert(id);
+                    }
                 }
             }
         }

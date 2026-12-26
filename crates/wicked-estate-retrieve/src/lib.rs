@@ -937,15 +937,15 @@ impl RetrievalTool for TraverseGraph {
         // A name that is not a built-in kind is taken as a tag (#361), so a typo (`call`) follows
         // nothing. Say which one matched no edge (#768); a missed start has its own note above.
         for kind in spec.edge_kinds.iter().filter(|_| !miss) {
-            if let EdgeKind::Other(tag) = kind
-                && !subgraph.edges.iter().any(|e| e.kind == *kind)
-            {
-                diag.push(format!(
-                    "TraverseGraph: this walk reached no edge of kind '{}'. It is not a built-in \
-                     kind, so it was taken as a tag; the built-in kinds are: {}",
-                    echo_name(tag),
-                    EdgeKind::builtin_spellings()
-                ));
+            if let EdgeKind::Other(tag) = kind {
+                if !subgraph.edges.iter().any(|e| e.kind == *kind) {
+                    diag.push(format!(
+                        "TraverseGraph: this walk reached no edge of kind '{}'. It is not a \
+                         built-in kind, so it was taken as a tag; the built-in kinds are: {}",
+                        echo_name(tag),
+                        EdgeKind::builtin_spellings()
+                    ));
+                }
             }
         }
 

@@ -39,14 +39,14 @@ impl ObservedSqlite {
     }
 
     fn read_result<T>(&self, operation: String, result: Result<T>) -> Result<T> {
-        if let Err(error) = &result
-            && self.failure.borrow().is_none()
-        {
-            *self.failure.borrow_mut() = Some(ReadFailure {
-                operation,
-                error: error.to_string(),
-                calls_at_failure: self.calls.borrow().len(),
-            });
+        if let Err(error) = &result {
+            if self.failure.borrow().is_none() {
+                *self.failure.borrow_mut() = Some(ReadFailure {
+                    operation,
+                    error: error.to_string(),
+                    calls_at_failure: self.calls.borrow().len(),
+                });
+            }
         }
         result
     }

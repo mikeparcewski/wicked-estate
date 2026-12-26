@@ -51,6 +51,8 @@ the same change:
 "version": "0.0.1"   // must equal the workspace version
 ```
 
+Set the plugin's `"version"` in `.claude-plugin/marketplace.json` to the same value; `release.yml` does not bump it.
+
 Two mechanisms keep this from regressing:
 
 - `.github/workflows/release.yml` bumps the manifest alongside `Cargo.toml` and stages it into the
