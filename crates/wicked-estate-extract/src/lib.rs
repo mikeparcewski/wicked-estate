@@ -328,7 +328,7 @@ mod tests {
 
     /// Admissibility residual F-A: json MUST have a manifest row with an OWN-NAME family, so the
     /// D5 cross-family guard blocks TS/tsx/bash name-binds into JSON key nodes (402 Calls edges
-    /// at 0.6 on command_iq before this row existed). Guards a manifest regeneration dropping
+    /// at 0.6 on private-corpus before this row existed). Guards a manifest regeneration dropping
     /// the row — same hazard class the js-family test pins.
     #[test]
     fn json_row_pins_own_name_family() {

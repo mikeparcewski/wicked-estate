@@ -50,10 +50,10 @@ least one SURVIVOR edge (per the D4 predicate) still targets it (indexed EXISTS 
 schema.sql:83-85 has the indexes). Rejected alternatives:
 - *Per-file Import nodes*: relitigates lane C's Decision F (relative-imports.md:192-198 — SymbolId
   churn across 77 languages, annotations/memory orphaning, fixture contract); needs a
-  SYMBOL_ID_SCHEME bump forcing full re-extraction of every user DB (95.2s on command_iq per
+  SYMBOL_ID_SCHEME bump forcing full re-extraction of every user DB (95.2s on private-corpus per
   closure-suite), moves node population / PageRank mass / bench receipts. Program-scale, not a lane fix.
 - *Prune-then-re-resolve importers* (Decision-J extension to Import targets): O(fan-in) re-parse —
-  146 importers for `node:crypto` on command_iq; hub specs approach full-re-index cost, violating
+  146 importers for `node:crypto` on private-corpus; hub specs approach full-re-index cost, violating
   the "incremental timing unchanged" gate and Decision J's own recorded rationale (lib.rs:25-30).
 - *Indexer-only fix scoped to deleted files*: misses the owner-EDIT trigger reproduced by the risks
   lens — the fix must live where the node dies, which is `remove_file`.

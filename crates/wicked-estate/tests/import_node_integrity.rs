@@ -5,7 +5,7 @@
 //! originally homed at whichever importer wrote it LAST (`ON CONFLICT ... SET
 //! file=excluded.file`), and removing or editing the owner deleted the shared node and
 //! stranded every other importer's File→Import edge: dangling after a deletion-only run
-//! (83 on a wicked-studio probe repro, 147-class on command_iq), then silently pruned with
+//! (83 on a wicked-studio probe repro, 147-class on private-corpus), then silently pruned with
 //! no re-park on the next changed run.
 //!
 //! The fix lives at the store seam and now has TWO layers there: multi-file contributions
