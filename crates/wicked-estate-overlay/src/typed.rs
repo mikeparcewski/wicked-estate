@@ -244,8 +244,10 @@ impl XedgeStore {
         }
         // SQLite's own busy handler counts its planned sleeps, not wall time, and an interrupt
         // cannot cut it, so on a loaded machine it waits well past the time left (#759). The
-        // retry loop below waits for the write lock instead. Once it holds that lock no later
-        // statement waits for another connection (the store is in WAL mode).
+        // retry loop below waits for the write lock instead. In WAL mode no later statement then
+        // waits for another connection. Where SQLite could not switch the file to WAL, a reader
+        // can make the commit fail at once: that error is returned as SQLite's own, not as a
+        // give-up at the bound.
         conn.busy_timeout(std::time::Duration::ZERO)
             .map_err(map_err)?;
         // Two checks, because SQLite drops an interrupt that lands between statements (it clears
@@ -315,8 +317,7 @@ impl XedgeStore {
         match deleted {
             Ok(n) => Ok(n),
             Err(rusqlite::Error::SqliteFailure(f, _))
-                if f.code == rusqlite::ErrorCode::OperationInterrupted
-                    || f.code == rusqlite::ErrorCode::DatabaseBusy =>
+                if f.code == rusqlite::ErrorCode::OperationInterrupted =>
             {
                 Err(timed_out())
             }
