@@ -934,6 +934,20 @@ impl RetrievalTool for TraverseGraph {
         {
             diag.push(format!("TraverseGraph: result truncated — {cause}"));
         }
+        // A name that is not a built-in kind is taken as a tag (#361), so a typo (`call`) follows
+        // nothing. Say which one matched no edge (#768); a missed start has its own note above.
+        for kind in spec.edge_kinds.iter().filter(|_| !miss) {
+            if let EdgeKind::Other(tag) = kind
+                && !subgraph.edges.iter().any(|e| e.kind == *kind)
+            {
+                diag.push(format!(
+                    "TraverseGraph: this walk reached no edge of kind '{}'. It is not a built-in \
+                     kind, so it was taken as a tag; the built-in kinds are: {}",
+                    echo_name(tag),
+                    EdgeKind::builtin_spellings()
+                ));
+            }
+        }
 
         // R7 — flag any low-confidence edges.
         let low_conf: usize = subgraph
@@ -5085,6 +5099,40 @@ mod tests {
                     other => panic!("{label} {bad} must be Error::Invalid, got {other:?}"),
                 }
             }
+        }
+    }
+
+    /// estate#768: a kind that is not built in and matched no edge is named, alone or beside kinds
+    /// that matched; a tag that matched, a built-in that did not, and a missed start are not.
+    #[test]
+    fn traverse_graph_names_a_requested_tag_that_matched_no_edge_768() {
+        let mut store = MemStore::new();
+        mixed_kinds_fixture(&mut store);
+        let notes = |symbol: &str, kinds: Value| -> (usize, Vec<String>) {
+            let res = TraverseGraph
+                .invoke(&store, &json!({"symbol": symbol, "edge_kinds": kinds}))
+                .unwrap();
+            let notes = res
+                .diagnostics
+                .into_iter()
+                .filter(|d| d.contains("reached no edge of kind"))
+                .collect();
+            (res.content["edges"].as_array().unwrap().len(), notes)
+        };
+        for (kinds, edges) in [(json!(["call"]), 0), (json!(["calls", "call"]), 2)] {
+            let (found, notes) = notes("root", kinds);
+            assert_eq!(found, edges, "the result is unchanged");
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            assert!(notes[0].contains("'call'"), "{notes:?}");
+            assert!(notes[0].contains("calls"), "lists the built-ins: {notes:?}");
+        }
+        for (symbol, kinds) in [
+            ("root", json!(["flows_to"])),
+            ("root", json!(["imports"])),
+            ("root", json!([])),
+            ("no_such_symbol", json!(["call"])),
+        ] {
+            assert_eq!(notes(symbol, kinds).1, Vec::<String>::new(), "{symbol}");
         }
     }
 
