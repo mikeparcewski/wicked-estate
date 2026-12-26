@@ -575,7 +575,7 @@ fn reference_resolver_ids() -> Vec<String> {
 pub fn resolution_pct(resolved: Option<usize>, unresolved: Option<usize>) -> Option<f64> {
     let (resolved, unresolved) = (resolved?, unresolved?);
     let total = resolved + unresolved;
-    (total > 0).then(|| 100.0 * resolved as f64 / total as f64)
+    (total > 0).then_some(100.0 * resolved as f64 / total as f64)
 }
 
 pub fn direct_ref_resolution(

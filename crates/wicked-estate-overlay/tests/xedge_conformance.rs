@@ -455,6 +455,32 @@ fn sqlite_delete_links_gives_up_within_its_bound_on_a_held_lock() {
     assert_eq!((s.len().unwrap(), s.typed_len().unwrap()), (1, 1));
 }
 
+/// #759: the call waits for a held write lock itself (SQLite's busy timeout is 0 meanwhile), so a
+/// lock released within the bound costs a wait, not a failure.
+#[test]
+fn sqlite_delete_links_deletes_once_the_lock_is_free() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("xedge.db").to_str().unwrap().to_string();
+    let s = XedgeStore::open(&path).unwrap();
+    seed_links(&s, "k:1");
+    let holder = rusqlite::Connection::open(&path).unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        holder.execute_batch("ROLLBACK").unwrap();
+    });
+    let deleted = XedgeWrite::delete_links(
+        &s,
+        &["knowledge"],
+        &["k:1".to_string()],
+        std::time::Duration::from_secs(30),
+    )
+    .unwrap();
+    release.join().unwrap();
+    assert_eq!(deleted, 2);
+    assert_eq!((s.len().unwrap(), s.typed_len().unwrap()), (0, 0));
+}
+
 /// #744 r3: a delete that fails after the plain rows went (a trigger refuses the typed delete)
 /// leaves every row: the call is one transaction.
 #[test]

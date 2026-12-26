@@ -8347,36 +8347,36 @@ fn extract_cfn(file: &SourceFile, tree: &tree_sitter::Tree) -> Result<Extraction
     })
 }
 
-/// Walk a subtree and collect `!Ref <name>` occurrences.
+/// Walk a subtree and collect `!Ref <name>` occurrences, in document order. Its own stack, not
+/// recursion: the tree can be as deep as the file is long (estate#756).
 fn collect_cfn_refs(
-    node: tree_sitter::Node,
+    root: tree_sitter::Node,
     src: &[u8],
     from: &SymbolId,
     file_path: &str,
     refs: &mut Vec<UnresolvedRef>,
 ) {
-    if node.kind() == "flow_node" {
-        // Check if first child is a tag "!Ref"
-        if let Some(tag) = node.child(0) {
-            if tag.kind() == "tag" && tag.utf8_text(src).ok() == Some("!Ref") {
-                if let Some(scalar) = node.child(1) {
-                    if let Some(target) = scalar_text(scalar, src) {
-                        let span = ts_span(node);
-                        refs.push(UnresolvedRef::new(
-                            from.clone(),
-                            target.to_string(),
-                            EdgeKind::Calls,
-                            Location::new(file_path, span),
-                        ));
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "flow_node" {
+            // Check if first child is a tag "!Ref"
+            if let Some(tag) = node.child(0) {
+                if tag.kind() == "tag" && tag.utf8_text(src).ok() == Some("!Ref") {
+                    if let Some(scalar) = node.child(1) {
+                        if let Some(target) = scalar_text(scalar, src) {
+                            let span = ts_span(node);
+                            refs.push(UnresolvedRef::new(
+                                from.clone(),
+                                target.to_string(),
+                                EdgeKind::Calls,
+                                Location::new(file_path, span),
+                            ));
+                        }
                     }
                 }
             }
         }
-    }
-    for i in 0..node.child_count() {
-        if let Some(child) = node.child(i) {
-            collect_cfn_refs(child, src, from, file_path, refs);
-        }
+        stack.extend((0..node.child_count()).rev().filter_map(|i| node.child(i)));
     }
 }
 
@@ -11274,6 +11274,22 @@ const helper = (s: string) => s.trim();
             "minified IaC must produce 0 local_edges"
         );
         assert!(ex.refs.is_empty(), "minified IaC must produce 0 refs");
+    }
+
+    /// estate#756: the `!Ref` scan does not recurse, so deep nesting cannot overflow the stack
+    /// (test threads have 2 MB, as the index's worker threads do), and it keeps document order.
+    #[test]
+    fn cfn_refs_are_found_under_deep_nesting() {
+        let open = format!("        {}\n", "[".repeat(100)).repeat(200);
+        let close = format!("        {}\n", "]".repeat(100)).repeat(200);
+        let text = format!(
+            "Resources:\n  B:\n    Type: AWS::S3::Bucket\n    Properties:\n      Deep:\n{open}        !Ref First\n{close}      Name: !Ref Second\n"
+        );
+        let ex = IaCExtractor::cloudformation()
+            .extract(&sf("deep.yaml", "cloudformation", &text))
+            .expect("a deeply nested template extracts");
+        let names: Vec<&str> = ex.refs.iter().map(|r| r.raw_name.as_str()).collect();
+        assert_eq!(names, ["First", "Second"]);
     }
 
     // ── W2.1 batch 3 smoke tests ──────────────────────────────────────────────
