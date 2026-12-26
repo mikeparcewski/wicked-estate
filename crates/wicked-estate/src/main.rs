@@ -58,6 +58,9 @@
 //!   wicked-estate rules-recall           [--severity S] [--rule-type S] [--language S] [--layer S]
 //!                                     [--framework S] [--scope S] [--projects a,b] [--limit N] [--json] [--db ...]
 
+// Test modules sit beside the code they cover here; Rust 1.101 clippy wants them last in the file.
+#![allow(clippy::items_after_test_module)]
+
 mod cli_flags;
 mod convert;
 mod cutoff;

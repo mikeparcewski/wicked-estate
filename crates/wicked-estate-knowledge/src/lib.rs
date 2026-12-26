@@ -10,6 +10,9 @@
 //! `$WICKED_KNOWLEDGE_DB` — knowledge keeps its **OWN file + OWN FTS + single writer** (DEC-1), so
 //! FTS dilution / multi-writer contention are structurally impossible.
 
+// Test modules sit beside the code they cover here; Rust 1.101 clippy wants them last in the file.
+#![allow(clippy::items_after_test_module)]
+
 use serde_json::{Value, json};
 use std::collections::HashMap;
 

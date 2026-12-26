@@ -9,6 +9,9 @@
 //! The precise axes prior art is stuck on (extends-vs-implements, cross-file refs) are delivered
 //! by the SCIP/TSG/LSP resolution tiers (`wicked-estate-resolve`), not by tree-sitter.
 
+// Test modules sit beside the code they cover here; Rust 1.101 clippy wants them last in the file.
+#![allow(clippy::items_after_test_module)]
+
 // (estate#333, wicked-core#957) A diagnostic line never kills the thread that writes it. std's
 // `eprintln!` PANICS when the write fails, and a Node host (wicked-crew loading wicked-core through
 // its napi addon, which links this crate) hands the process a stderr that is a non-blocking pipe:
