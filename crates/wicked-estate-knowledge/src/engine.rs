@@ -1652,19 +1652,9 @@ mod tests {
             .unwrap_err()
             .to_string();
         let took = started.elapsed();
-        // How long the give-up may take. Postgres enforces UNLINK_BOUND on wall time. On SQLite
-        // the wait for the overlay's write lock is SQLite's busy handler, given the time left of
-        // UNLINK_BOUND: it sleeps in steps of up to 100 ms and stops when its PLANNED sleeps reach
-        // the timeout, not on wall time, and the deadline interrupt cannot cut that wait (#759).
-        // So on a loaded runner the wall time runs past UNLINK_BOUND, and SQLite gives no ceiling
-        // on how far. 2 x UNLINK_BOUND + slack is this test's chosen allowance for that wait, not
-        // a runtime guarantee (macOS CI measured 9.13 s, 9.97 s and 9.26 s against the old 9 s
-        // limit). #759 tracks enforcing the bound on wall time.
-        let slack = std::time::Duration::from_secs(4);
-        let limit = match crate::testing::backend() {
-            crate::testing::Backend::Sqlite => 2 * UNLINK_BOUND + slack,
-            crate::testing::Backend::Postgres(_) => UNLINK_BOUND + slack,
-        };
+        // Both backends enforce UNLINK_BOUND on wall time (SQLite since #759); the slack is for a
+        // loaded CI runner.
+        let limit = UNLINK_BOUND + std::time::Duration::from_secs(4);
         // Still below the holder's release, so a delete that waited for it fails here.
         assert!(limit < 3 * UNLINK_BOUND, "{limit:?}");
         assert!(

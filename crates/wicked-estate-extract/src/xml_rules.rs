@@ -44,6 +44,9 @@
 //!
 //! With no keyed ancestor at all (a format without ids, such as GDST), the id is the 0.37 form,
 //! `"<file>::<ancestor tags>/<tag>::<name>"`, where same-named elements are one node (#675).
+//!
+//! A key longer than `MAX_KEY_BYTES` keeps its first bytes and ends in a digest of the whole key
+//! (#685): every edge holds both of its ids, so one very long name would be copied once per child.
 
 #![cfg(feature = "xml-rules")]
 
@@ -119,6 +122,35 @@ impl SourceId {
     }
 }
 
+/// One FNV-1a step per byte.
+fn feed(h: &mut u64, bytes: &[u8]) {
+    for b in bytes {
+        *h ^= u64::from(*b);
+        *h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+}
+
+/// The FNV-1a starting value.
+const FNV_START: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// The longest element key kept whole in an id. Real keys are names and tag paths, far shorter.
+const MAX_KEY_BYTES: usize = 2048;
+
+/// `key`, or its first [`MAX_KEY_BYTES`] and `~<digest of all of it>` when it is longer (#685).
+fn bounded_key(mut key: String) -> String {
+    if key.len() > MAX_KEY_BYTES {
+        let mut h = FNV_START;
+        feed(&mut h, key.as_bytes());
+        let mut end = MAX_KEY_BYTES;
+        while !key.is_char_boundary(end) {
+            end -= 1;
+        }
+        key.truncate(end);
+        key.push_str(&format!("~{h:016x}"));
+    }
+    key
+}
+
 /// FNV-1a over the element's parsed content: a stable digest (no new dependency, and the same on
 /// every platform and toolchain, unlike `DefaultHasher`). It hashes the element's structure (tag
 /// names, attributes and text, each with a marker byte), so:
@@ -134,13 +166,7 @@ impl SourceId {
 ///
 /// The walk uses an explicit stack, so a deeply nested element cannot overflow the call stack.
 fn content_digest(el: roxmltree::Node<'_, '_>) -> u64 {
-    fn feed(h: &mut u64, bytes: &[u8]) {
-        for b in bytes {
-            *h ^= u64::from(*b);
-            *h = h.wrapping_mul(0x0100_0000_01b3);
-        }
-    }
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h = FNV_START;
     // (node, close, beside_elements): `close` ends an element opened earlier, and
     // `beside_elements` says the node's parent also has child elements.
     let mut stack = vec![(el, false, false)];
@@ -243,7 +269,7 @@ fn element_ids(
                 keyed.push(Keyed {
                     node: n,
                     name,
-                    key: own,
+                    key: bounded_key(own),
                     anchored: true,
                     own: true,
                 });
@@ -268,7 +294,7 @@ fn element_ids(
                     keyed.push(Keyed {
                         node: n,
                         name,
-                        key: parts.join("/"),
+                        key: bounded_key(parts.join("/")),
                         anchored: true,
                         own: false,
                     });
@@ -282,7 +308,7 @@ fn element_ids(
                         .collect();
                     tags.reverse();
                     tags.push(tag);
-                    let key = format!("{}::{name}", tags.join("/"));
+                    let key = bounded_key(format!("{}::{name}", tags.join("/")));
                     keyed.push(Keyed {
                         node: n,
                         name,
@@ -489,7 +515,7 @@ impl Extractor for XmlRulesExtractor {
             let Some((name, symbol)) = ids.get(&node.id()) else {
                 continue;
             };
-            if !emitted.insert(symbol.clone()) {
+            if !emitted.insert(symbol) {
                 continue;
             }
             let Some(mapping) = node_map.get(node.tag_name().name()) else {
@@ -550,7 +576,7 @@ impl Extractor for XmlRulesExtractor {
                 else {
                     continue;
                 };
-                if !linked.insert((i, parent_sym.clone(), child_sym.clone())) {
+                if !linked.insert((i, parent_sym, child_sym)) {
                     continue;
                 }
                 // Edge: source = parent (dependent / governer), target = child (dependency).
@@ -629,6 +655,76 @@ edge_kind      = "evaluates"
             took < std::time::Duration::from_secs(5),
             "extraction took {took:?}"
         );
+    }
+
+    /// estate#685: every edge holds its parent's whole id, so a very long name costs its length
+    /// once per child. Keys are bounded: here the ids held by the edges stay near 2 KB each (30 KB
+    /// before), two names that differ only at their end stay two nodes, and nothing is dropped.
+    #[test]
+    fn a_very_long_name_is_not_copied_whole_into_every_edge_685() {
+        let ex = XmlRulesExtractor::from_toml(
+            r#"
+[engine]
+name       = "t"
+file_globs = ["**/*.t"]
+
+[[node_mappings]]
+element   = "r"
+emit_kind = "rule"
+name_attr = "n"
+
+[[node_mappings]]
+element   = "c"
+emit_kind = "condition"
+name_attr = "n"
+
+[[edge_mappings]]
+parent_element = "r"
+child_element  = "c"
+edge_kind      = "evaluates"
+"#,
+        )
+        .unwrap()
+        .with_id_attr("r", "id");
+        const N: usize = 200;
+        // Three-byte characters, so the cut has to find a character boundary.
+        let long = "\u{20ac}".repeat(10_000);
+        for id in ["", "id"] {
+            let mut text = String::from("<top>");
+            for end in ["x", "y"] {
+                let id = if id.is_empty() {
+                    String::new()
+                } else {
+                    format!(r#" id="{long}{end}""#)
+                };
+                text.push_str(&format!(r#"<r{id} n="{long}{end}">"#));
+                for i in 0..N {
+                    text.push_str(&format!(r#"<c n="{end}{i}"/>"#));
+                }
+                text.push_str("</r>");
+            }
+            text.push_str("</top>");
+            let got = ex
+                .extract(&SourceFile {
+                    path: "f.t".into(),
+                    language: Language::new("xml-rules:t"),
+                    text,
+                })
+                .unwrap();
+            assert_eq!(got.local_edges.len(), 2 * N);
+            let parents: std::collections::HashSet<&SymbolId> =
+                got.local_edges.iter().map(|e| &e.source).collect();
+            assert_eq!(parents.len(), 2, "two names, two nodes");
+            let longest = got
+                .local_edges
+                .iter()
+                .map(|e| e.source.0.len().max(e.target.0.len()))
+                .max()
+                .unwrap();
+            assert!(longest < MAX_KEY_BYTES + 100, "an id of {longest} bytes");
+            let names = got.nodes.iter().filter(|n| n.name.starts_with(&long));
+            assert_eq!(names.count(), 2, "the node keeps its whole name");
+        }
     }
 
     /// estate#682: an edge reaches a child through unmapped wrappers, stops at any mapped element
