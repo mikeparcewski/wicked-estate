@@ -61,7 +61,7 @@ mutating `fixture_a`; red tests land in the same commit as their fix.
   (`core/src/refs.rs`, `core/src/node.rs`); the write sites are
   `wicked-estate/src/lib.rs:1042` (resolve pass, per-ref since PR #125) and `:1355`
   (tfstate ingest). No change needed above the store layer.
-- Closure evidence: 1215 line-level "duplicate" groups on command_iq were all real
+- Closure evidence: 1215 line-level "duplicate" groups on private-corpus were all real
   distinct same-line sites; the 0-artifact claim required 44 manual on-disk
   adjudications. A span column makes it a pure SQL proof.
 
@@ -216,11 +216,11 @@ in the PR (§7), not hidden.
 
 The protocol's BEFORE binary (`wicked-estate/target/release/wicked-estate`, mtime
 Aug 28 17:51) predates the admissibility seam (`0e5f4ca`, committed Aug 29): its
-command_iq output still contains 62 Calls→Import edges and 241 python→ts/js binds that
+private-corpus output still contains 62 Calls→Import edges and 241 python→ts/js binds that
 are impossible at HEAD. Diffing against it would claim PR #126's wins as this lane's.
 **Deviation recorded:** measure BEFORE with a binary built from this worktree at
 `764622f` prior to any change; keep the release-binary DBs only as review-parity
-context. Corpora: command_iq for the 402 class (studio/crew are vacuous — 0 instances
+context. Corpora: private-corpus for the 402 class (studio/crew are vacuous — 0 instances
 verified — and serve as the no-loss controls).
 
 ### D-7: duplicate-site SQL proof is span-zero-aware
@@ -293,7 +293,7 @@ The previous revision predicted "bench coverage% falls" in prose. That violates 
 denominator — this change moves edges down and unresolved up, both directions).
 
 **Decision:** S0 runs
-`cargo run -p wicked-estate-bench -- <command_iq> <studio> <crew>` from clean
+`cargo run -p wicked-estate-bench -- <private-corpus> <studio> <crew>` from clean
 `764622f`; S5 repeats it verbatim from the changed tree (same corpora, same lane
 `CARGO_TARGET_DIR`). The receipt is the per-metric, per-repo delta
 (`edge_count`, `unresolved_ref_count`, `blast_radius_coverage_pct`, `index_ms`), and
@@ -319,14 +319,14 @@ commit in history.
 ### S0 — BEFORE receipts (no code change yet)
 - **Files:** none (measure/ DBs + a saved copy of the base binary under `measure/bin/`).
 - **Change:** `cargo build -p wicked-estate` at clean `764622f`; copy the binary; index
-  command_iq, studio, crew into `measure/{before-*}.db`; dump per-corpus: the 402-class
+  private-corpus, studio, crew into `measure/{before-*}.db`; dump per-corpus: the 402-class
   count (`edges e JOIN nodes tn ON tn.symbol=e.target WHERE e.kind='"calls"' AND
   tn.language IN ('json','kubernetes','cloudformation')` — kinds are JSON strings),
   **the FULL edge set per D-10** (`source_language, target_language, kind,
   source_symbol, target_symbol` — every kind, joined via `nodes` on both ends), and
   the same-family (javascript) all-kinds edge set for studio/crew;
-  `/usr/bin/time -p` the command_iq index. **Benchmark BEFORE run per D-11:**
-  `cargo run -p wicked-estate-bench -- <command_iq> <studio> <crew>` from clean
+  `/usr/bin/time -p` the private-corpus index. **Benchmark BEFORE run per D-11:**
+  `cargo run -p wicked-estate-bench -- <private-corpus> <studio> <crew>` from clean
   `764622f`, JSON output saved under `measure/bench-before.json`.
 - **Tests:** n/a (measurement). Proof = recorded commands + counts.
 - **Deletes:** nothing.
@@ -425,7 +425,7 @@ commit in history.
   name (e.g. `q(); q();` in its own temp repo), index via the CLI, open the produced
   DB with `SqliteStore::open` + `unresolved_refs_for_name`, assert the two rows carry
   **distinct `start_byte`** — the within-line discriminator pinned end-to-end; record
-  the D-7 SQL run against the S5 AFTER command_iq DB (expect 0 rows) in the PR
+  the D-7 SQL run against the S5 AFTER private-corpus DB (expect 0 rows) in the PR
   evidence.
 - **Tests:** `cargo test -p wicked-estate --test unresolved_accounting_cli` (new test
   green, `stats_and_blast_radius_report_per_reference_unresolved` untouched and green).
@@ -434,8 +434,8 @@ commit in history.
 
 ### S5 — AFTER receipts + adjudication
 - **Files:** none (measure/ DBs, PR body).
-- **Change:** rebuild; fresh-index command_iq/studio/crew with the AFTER binary.
-  Receipts: (1) 402-class query = **0** on command_iq; (2) **full `(source_language,
+- **Change:** rebuild; fresh-index private-corpus/studio/crew with the AFTER binary.
+  Receipts: (1) 402-class query = **0** on private-corpus; (2) **full `(source_language,
   target_language, kind, source, target)` edge-set diff vs S0 per D-10 — all kinds** —
   removed AND added sets stratified by `(source_language, target_language, kind)`,
   every stratum represented in the adjudication (≥20 samples; design prior for
@@ -480,7 +480,7 @@ commit in history.
 - **Consumers:** every reader of unresolved data consumes counts
   (`retrieve/src/lib.rs:827`, `main.rs:1358/1421`, bench `capability.rs:328`; crew
   `graph.ts:1006-1019` parses `{dependents, unresolved}` only; studio/garden read
-  those surfaces) — no shape change. Number movement on command_iq-class corpora
+  those surfaces) — no shape change. Number movement on private-corpus-class corpora
   (Calls edges down, `unresolved_ref_count` up as those sites re-park, coverage%
   possibly down) is **measured, not predicted**: the D-11 before/after benchmark runs
   produce the per-metric deltas and the §9 gate is judged on those measured numbers
@@ -545,7 +545,7 @@ The plan is wrong if any of these fires:
   and the kit's unresolved block (appended, not interleaved). Merge order indifferent;
   conflicts, if any, are context-line only.
 - **Any concurrently-measuring lane:** the json fix moves ~402 refs from edges into
-  unresolved_refs on command_iq-class corpora — unresolved counts RISE. Baseline on
+  unresolved_refs on private-corpus-class corpora — unresolved counts RISE. Baseline on
   fresh DBs from the same base commit or deltas contaminate (same hazard
   resolver-precision's §8 merge note recorded).
 - **Release owner:** the 0.15.0 bump is the purge vehicle for pre-fix scheme-2 DBs

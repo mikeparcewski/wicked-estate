@@ -1,6 +1,6 @@
 //! Admissibility residual F-A (closure finding 2): a JSON key whose name collides with a method
 //! name (`optional`, `parse` — every zod call site) must NOT receive Calls edges from TS call
-//! sites. The 402-edge class on command_iq (374 ts + 21 tsx + 7 bash, all `name-resolver`@0.6)
+//! sites. The 402-edge class on private-corpus (374 ts + 21 tsx + 7 bash, all `name-resolver`@0.6)
 //! reduced to a fixture. The fix is DATA: a `json` row in `languages.toml` (own-name family)
 //! makes the existing D5 cross-family guard block the bind — `json.scm` mints zero call refs,
 //! so no legitimate Calls edge can target a json node.
