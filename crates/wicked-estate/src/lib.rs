@@ -3693,12 +3693,11 @@ fn index_path_inner(
         // symbols of newly promoted siblings so the homonym pass can see their retirements.
         let family_callers = families.expand(&forced_value_flow_callers);
         for (symbol, file) in &file_by_symbol {
-            if family_callers.contains(file)
-                && !changed_seed.contains(file)
-                && let Some(node) = store.get_node(symbol)?
-            {
-                changed_symbols.insert(symbol.clone());
-                old_candidates.push(node);
+            if family_callers.contains(file) && !changed_seed.contains(file) {
+                if let Some(node) = store.get_node(symbol)? {
+                    changed_symbols.insert(symbol.clone());
+                    old_candidates.push(node);
+                }
             }
         }
         family_forced.extend(family_callers.iter().cloned());
