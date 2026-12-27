@@ -1,13 +1,9 @@
 # Authoring a wicked-estate language plugin
 
 Languages compiled into wicked-estate live in `crates/wicked-estate-extract` (the `LANG_TABLE`).
-A **plugin** is the opposite: a tree-sitter grammar loaded **at runtime** from a plugins directory,
-never compiled into the core. Two reasons to use one:
-
-- **Drop-in, no rebuild.** Add a language by dropping a directory into the plugins folder.
-- **License isolation.** The grammar is a separate binary artifact, never linked into the (MIT)
-  core at build time — so a grammar under an incompatible license (GPL, etc.) can be used without
-  its license affecting wicked-estate. The user obtains/builds the plugin and drops it in.
+A **plugin** lets you add a tree-sitter grammar without rebuilding Estate. The loader
+opens a separate native library at runtime. Inspect the source and provenance before loading
+it. Check the grammar’s own license and any terms that apply to how you distribute it.
 
 A worked example lives in [`examples/plugins/nginx`](examples/plugins/nginx).
 

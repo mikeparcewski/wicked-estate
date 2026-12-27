@@ -1,14 +1,9 @@
-//! `wicked-knowledge-mcp` — the 3rd engine's MCP stdio server over JSON-RPC 2.0, mirroring
-//! `wicked-memory-mcp` (G8). Exposes the knowledge engine's **7 tools** to agents:
-//! `knowledge.ingest`, `knowledge.write`, `knowledge.relate`, `knowledge.recall`,
-//! `knowledge.coverage`, and the cross-store differentiator `knowledge.relate_code` /
-//! `knowledge.recall_about_code` (link knowledge to code symbols, then recall it FROM a code seed).
+//! The knowledge library includes a JSON-RPC dispatcher for embedded clients.
+//! [`tool_defs`] lists this dispatcher’s schemas. Supply the engine, cross-store links,
+//! current time and request to [`handle_request`].
 //!
-//! `lib.rs` holds the **pure dispatcher** [`handle_request`] (unit-tested with canned JSON-RPC, no
-//! live client needed); `main.rs` is the stdin→dispatch→stdout loop. `now` is passed in so the
-//! dispatcher stays deterministic (the binary supplies the system clock). The store is selected by
-//! `$WICKED_KNOWLEDGE_DB` — knowledge keeps its **OWN file + OWN FTS + single writer** (DEC-1), so
-//! FTS dilution / multi-writer contention are structurally impossible.
+//! For a standard input and output server, launch `wicked-estate-mcp`. Its unified
+//! registry has additional knowledge tools. Ask that server for `tools/list`.
 
 // Test modules sit beside the code they cover here; Rust 1.101 clippy wants them last in the file.
 #![allow(clippy::items_after_test_module)]

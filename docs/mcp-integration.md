@@ -1,45 +1,82 @@
-# Registering the wicked-estate MCP server
+# Connect an agent to Wicked Estate
 
-`wicked-estate-mcp` is a standard **JSON-RPC 2.0 MCP server over stdio** (`initialize` →
-`tools/list` → `tools/call`, protocol `2024-11-05`). Any MCP-capable client can drive it — below are
-copy-paste recipes for **Claude Code, Cursor, Antigravity, and Codex**.
+The agent starts `wicked-estate-mcp` on the machine where it runs. Estate speaks
+JSON-RPC 2.0 over standard input and output. It reports MCP protocol `2024-11-05`
+and the server name `wicked-estate`. The server has no network listener.
+When a hosted model is involved, review where the agent sends the material it reads.
 
-> **On "plugins":** only **Claude Code** has a distributable *plugin* package — wicked-estate ships
-> one (`plugins/wicked-estate/`, installable via the marketplace below). Cursor, Antigravity, and
-> Codex have no plugin-package format; you register the MCP server via a config file or a CLI
-> command (one step, but not a packaged plugin). All four end up running the same stdio server.
+## Prepare a graph
 
-## Prerequisites (once)
+[Install both programs](../README.md#install), open a terminal in the repository
+and build a local map. For a shared graph, use the [team instructions](team-runtime.md)
+instead of these local examples.
 
 ```sh
-cargo install wicked-estate wicked-estate-mcp   # two crates — the CLI + the MCP server
-wicked-estate index /path/to/repo --db /path/to/repo/.wicked-estate/graph.db
+wicked-estate index . --db .wicked-estate/graph.db
+wicked-estate query yourFunction --db .wicked-estate/graph.db
 ```
 
-The server is invoked the same way everywhere:
+Replace `yourFunction` with a real name before running the query. Check that you
+recognize the file. Give the client the absolute path of this same graph. A client
+can start the server in another directory. If it cannot find the program on
+`PATH`, use the full path to the installed executable too.
 
-| | |
+## Choose read or write access
+
+Start with `--readonly`. The examples below use that setting. The server omits 14
+tools from `tools/list` and refuses them in `tools/call`, including `memory.learn`,
+`knowledge.ingest`, `proposal.approve` and `proposal.reject`.
+See [the complete list](../crates/wicked-estate-mcp/src/lib.rs#L1499).
+
+| Situation | What to expect |
 |---|---|
-| **command** | `wicked-estate-mcp` (absolute path if it isn't on the client's PATH) |
-| **args** | `["--db", "/abs/path/to/repo/.wicked-estate/graph.db"]` |
-| **transport** | stdio |
+| Existing local memory store | A read-only agent can submit a pending suggestion. It stays outside ordinary recall until approved. |
+| Missing local memory store | Reads see an empty store. The server creates no missing store and refuses suggestions. A trusted writable session can initialize the store. |
+| Read-only Postgres memory store | `proposal.submit` cannot write to this store. |
+| Old or missing Postgres schema | The read-only server refuses it. Use the same program version everywhere and plan a writable maintenance session. |
 
-Use an **absolute** DB path — clients launch the server with an unpredictable working directory.
-(Alternatively set `WICKED_ESTATE_DB` in the server's `env`; `--db` takes precedence.)
+Remove `--readonly` only for a client entrusted with changes. A writable client
+can approve its own suggestion, save a note directly and erase data. Keep review
+authority separate where needed. The flag covers Estate tools. Check access through
+shells, files or database clients separately.
 
-It exposes **37 tools across 3 domains** plus `SemanticSearch` when embeddings are present:
+For a shared graph, omit `--db` and unset `WICKED_ESTATE_DB`. Either overrides
+`WICKED_STORE_URL`. A local override produces a warning on stderr, in `initialize`
+and in the `tools/list` metadata. Memory, knowledge and links use separate settings.
 
-**Estate (13 tools):** `SearchEntity`, `RetrieveEntity`, `TraverseGraph`, `ExportScope`, `Path`, `BlastRadius`, `FetchContent`, `ContextBundle`, `RulesInventory`, `rules.recall`, `RankHotspots`, `Communities`, `Lineage`
+## Tool inventory
+
+The [standard writable server](../crates/wicked-estate-mcp/tests/conformance_schemas.rs#L407)
+lists 37 tools with all domains available. `SemanticSearch` is an optional additional
+tool on a local graph when the stored model and dimensions match the runtime.
+The default release uses a lexical hash. See [semantic search](getting-started.md#11-semantic-search).
+
+**Estate (13 tools)** `SearchEntity`, `RetrieveEntity`, `TraverseGraph`, `ExportScope`, `Path`, `BlastRadius`, `FetchContent`, `ContextBundle`, `RulesInventory`, `rules.recall`, `RankHotspots`, `Communities`, `Lineage`
 
 `RankHotspots` (PageRank) and `Communities` (Louvain) count `Calls` and `Imports` edges only.
 `References` edges, including everything `scip` ingests, are not counted, so a symbol that is only
-referenced, never called or imported, ranks low. See FEATURES.md §6.
+referenced, never called or imported, ranks low. See [the ranking guide](getting-started.md#5-rank--most-important-symbols-pagerank).
 
-**Memory (9 tools):** `memory.capture`, `memory.recall`, `memory.reflect`, `memory.erase`, `memory.retire`, `memory.unretire`, `memory.learn`, `memory.coverage`, `memory.list`
+**Memory (9 tools)** `memory.capture`, `memory.recall`, `memory.reflect`, `memory.erase`, `memory.retire`, `memory.unretire`, `memory.learn`, `memory.coverage`, `memory.list`
 
-**Proposal queue (4 tools, memory domain):** `proposal.submit`, `proposal.list`, `proposal.approve`, `proposal.reject`
+**Proposal queue (4 tools, memory domain)** `proposal.submit`, `proposal.list`, `proposal.approve`, `proposal.reject`
 
-**Knowledge (11 tools):** `knowledge.ingest`, `knowledge.forget`, `knowledge.write`, `knowledge.relate`, `knowledge.recall`, `knowledge.coverage`, `knowledge.relate_code`, `knowledge.recall_about_code`, `knowledge.replace_source`, `knowledge.source_catalog`, `knowledge.neighbors`
+**Knowledge (11 tools)** `knowledge.ingest`, `knowledge.forget`, `knowledge.write`, `knowledge.relate`, `knowledge.recall`, `knowledge.coverage`, `knowledge.relate_code`, `knowledge.recall_about_code`, `knowledge.replace_source`, `knowledge.source_catalog`, `knowledge.neighbors`
+
+## Documents and sources
+
+Use `knowledge.ingest` with a writable client. The file must be inside the
+server’s working directory. Supplying an absolute `--db` does not change that
+directory. For a PDF with selectable text in the project, pass this object as
+the tool arguments, replacing the sample path.
+
+```json
+{"title":"Refund policy","path":"docs/refunds.pdf","scope":"project:shop"}
+```
+
+Use `knowledge.recall` with `{"query":"refund policy"}` and inspect the source
+before using the passage. A scanned document needs text extraction first.
+See [document import tests](../crates/wicked-estate-mcp/tests/knowledge_ingest_document.rs#L147).
 
 `knowledge.forget` takes exactly one of `id` (uuid or full SymbolId), `source` (an exact citation
 string, including file paths and URLs), or `scope_prefix` (a whole-segment subtree). An empty prefix
@@ -61,17 +98,33 @@ before ranking and token budgeting, so other sources cannot consume a source-pin
 Omitted or null `require` imposes no requirement; malformed entries or deps outside `visible` are
 invalid params.
 
-`--readonly` hides and refuses `knowledge.forget`. `proposal.submit` remains available when its
-memory store exists; when that store is missing, submission is refused with the missing path and
-instructions to start a writable server once or select an existing store. Reads still serve empty,
-and the read-only server creates no store.
+Source and repository filters select results. They do not authenticate the
+person asking. Keep each store accessible only to trusted readers.
 
-Memory locks are owned by verified governance packs. Ordinary `memory.capture` writes into a
-one-segment `org:` or `team:` scope, writes to locked ids, `memory.retire` / `memory.unretire` and
-`memory.erase` of locked nodes fail with JSON-RPC -32603 and `memory_locked`. A subtree erase
-containing any locked node refuses the whole erase and names the locked ids. Reflection,
-consolidation and Working expiry skip locked nodes. Recall inherits locked one-segment org/team
-memories across projects, then applies the normal facet gate.
+## Remember a decision
+
+On a writable server, use `memory.learn` to keep a fact beside a function.
+Find its symbol ID first with `SearchEntity` or the CLI’s `query --json`.
+Replace `SYMBOL_ID` in this sample with the exact ID, including any repository label.
+
+```json
+{
+  "content": "The bank refuses two refunds in the same second.",
+  "symbols": ["SYMBOL_ID"],
+  "scope": "project:shop",
+  "tier": "semantic"
+}
+```
+
+In a second session using the same store, ask `memory.recall` with
+`{"query":"bank refunds","scope":"project:shop"}`. Without a scope
+`memory.learn` uses the root. See [the scope tests](../crates/wicked-estate-mcp/tests/memory_learn_scope.rs#L78).
+Use `memory.retire` to take a note out of normal recall and `memory.unretire`
+to restore the same ID. `memory.erase` permanently removes it.
+
+Governance packs can lock memories. A capture into a protected layer or an
+attempt to retire or erase a locked memory can return `memory_locked`. Ask the
+person who maintains the pack to review the proposed change.
 
 `memory.list {"admit_for":{"scope":"project:x","intent":{"project":"p1"}}}` applies
 exactly recall's ancestor/operator/locked-layer scope admission and facet gate, without query
@@ -79,54 +132,36 @@ retrieval, ranking or a token budget. Combining `admit_for` with `scope_prefix` 
 or supplying a malformed scope/intent, is -32602. An implementer without admission support returns
 -32601. Omit `admit_for` for the complete management inventory.
 
-The pack write and verification functions (`apply_pack_memories`, `pack_memories`) are library-only
-in `wicked-estate-memory`; they add no MCP tools (the count remains 35, including 9 memory tools).
-Signature verification and sync belong to the governance caller.
+## Advisory rules
 
----
+The [rule tools](../crates/wicked-estate-mcp/tests/rules_surface.rs#L209) have no rule
+mutation method. `rules.recall` looks up rules that have already been loaded.
+A proposal by itself changes no rule. See [the distinction between an inventory
+and guidance](getting-started.md#business-rules-and-team-guidance).
 
 ## Claude Code
 
-**CLI (simplest):**
+In a Mac or Linux shell, from the repository root, register the server
+and check the list.
 
 ```sh
-# project scope → writes .mcp.json (shareable, checked in); -s user for global
-claude mcp add wicked-estate -s project -- wicked-estate-mcp --db "$PWD/.wicked-estate/graph.db"
-claude mcp list          # verify
+claude mcp add wicked-estate -s project -- wicked-estate-mcp --db "$PWD/.wicked-estate/graph.db" --readonly
+claude mcp list
 ```
 
-**Team store:** `--db` outranks the team store (`WICKED_STORE_URL` naming Postgres). With a team
-store set, every recipe on this page serves the local graph it names and warns (on stderr, in the
-`initialize` instructions and in the `tools/list` `_meta`). `WICKED_ESTATE_DB` is a local pin too.
-To have the team store win, launch the server with no local graph, for example
-`claude mcp add wicked-estate -s project -- wicked-estate-mcp` with `WICKED_STORE_URL` set.
-That launch then serves the shared Postgres graph. Memory and knowledge move to the team Postgres
-when `WICKED_MEMORY_DB` and `WICKED_KNOWLEDGE_DB` (and `WICKED_XEDGE_DB` for cross-edges) name it,
-each with its own schema (`?schema=estate_memory`, `estate_knowledge`, `estate_xedge`); unset, they
-stay in local SQLite ([team-runtime.md](team-runtime.md)).
+Project scope writes `.mcp.json` with the local absolute path. Review it before
+sharing. Alternatively, edit a project `.mcp.json` using the JSON example below.
+Use the client’s own server screen to verify the entry and restart it after changes.
 
-**Or a project `.mcp.json`** (repo root):
+An optional [bundled plugin](../plugins/wicked-estate/.mcp.json) uses
+`${CLAUDE_PROJECT_DIR}/.wicked-estate/graph.db` and defaults to a **writable**
+server. Use manual registration when you need `--readonly` or a shared graph.
+The plugin expects the server executable on `PATH`. Register it only once.
 
-```json
-{
-  "mcpServers": {
-    "wicked-estate": {
-      "command": "wicked-estate-mcp",
-      "args": ["--db", "${CLAUDE_PROJECT_DIR:-.}/.wicked-estate/graph.db"]
-    }
-  }
-}
-```
-
-**Or install the bundled plugin** (one step — registers the MCP server for you):
-
-```
+```text
 /plugin marketplace add mikeparcewski/wicked-estate
 /plugin install wicked-estate@wicked-estate
 ```
-
-The plugin lives in `plugins/wicked-estate/` (manifest + a `.mcp.json` pointing at
-`${CLAUDE_PROJECT_DIR}/.wicked-estate/graph.db`). Prereq either way: `cargo install wicked-estate wicked-estate-mcp`.
 
 ## Cursor
 
@@ -137,7 +172,7 @@ Global `~/.cursor/mcp.json`, or per-project `.cursor/mcp.json`:
   "mcpServers": {
     "wicked-estate": {
       "command": "wicked-estate-mcp",
-      "args": ["--db", "/abs/path/to/repo/.wicked-estate/graph.db"]
+      "args": ["--db", "/abs/path/to/repo/.wicked-estate/graph.db", "--readonly"]
     }
   }
 }
@@ -147,23 +182,19 @@ Then enable it in **Cursor → Settings → MCP**.
 
 ## Antigravity
 
-Google's agentic IDE — the successor to the (retiring) Gemini CLI. Antigravity (IDE / 2.0 / CLI)
-shares one MCP config at **`~/.gemini/config/mcp_config.json`**. Edit it directly, or from the IDE:
-agent panel → **…** → **Manage MCP Servers** → **View raw config**.
+In the client’s MCP settings, review the active JSON file. If your client uses
+`~/.gemini/config/mcp_config.json`, add the entry there.
 
 ```json
 {
   "mcpServers": {
     "wicked-estate": {
       "command": "wicked-estate-mcp",
-      "args": ["--db", "/abs/path/to/repo/.wicked-estate/graph.db"]
+      "args": ["--db", "/abs/path/to/repo/.wicked-estate/graph.db", "--readonly"]
     }
   }
 }
 ```
-
-(Antigravity uses `serverUrl` — not `url` — for *remote HTTP* MCP servers; N/A here, this server is
-stdio.)
 
 ## Codex CLI
 
@@ -172,23 +203,29 @@ Codex uses **TOML**, not JSON — `~/.codex/config.toml`:
 ```toml
 [mcp_servers.wicked-estate]
 command = "wicked-estate-mcp"
-args = ["--db", "/abs/path/to/repo/.wicked-estate/graph.db"]
+args = ["--db", "/abs/path/to/repo/.wicked-estate/graph.db", "--readonly"]
 ```
 
 Or, on recent Codex, via the CLI:
 
 ```sh
-codex mcp add wicked-estate -- wicked-estate-mcp --db /abs/path/to/repo/.wicked-estate/graph.db
+codex mcp add wicked-estate -- wicked-estate-mcp --db /abs/path/to/repo/.wicked-estate/graph.db --readonly
 ```
 
 ---
 
-## Notes
+## Check the connection
 
-- **Keep the graph fresh:** re-run `wicked-estate index <repo>` (incremental) or `wicked-estate watch
-  <repo>` so the server answers against current code. The server reports staleness in tool
-  `diagnostics` (agent-behavior rule R5) regardless.
-- **Behavior contract:** the server never returns `isError` for a missing symbol (R1), caps output
-  at ~25K chars (R4), and labels low-confidence edges (R7) — see `docs/agent-behavior-rules.md`.
-- **Same shape, different files:** Claude Code / Cursor / Antigravity all use the `mcpServers` JSON
-  block (only the file location differs); Codex uses the `[mcp_servers.*]` TOML table.
+1. Inspect the client’s startup notices and tool list. If you expected a team map,
+   check for a local override or a refused store before trusting an empty answer.
+2. Ask `SearchEntity` for the same function you looked up on the command line.
+   Check the name and path. For several hits, choose the returned ID for the file you mean.
+3. Ask `BlastRadius` for that ID and compare the result with `wicked-estate blast-radius`.
+   The agent starts at eight hops and the CLI at twelve. Use the same depth and follow
+   any `next_cursor` values when comparing long routes.
+4. Check freshness. Run `wicked-estate index .` against that graph again after edits,
+   or use `wicked-estate watch .` in the repository. A staleness warning by itself
+   does not rebuild the map.
+
+See [tool arguments and examples](getting-started.md#10-mcp-server--connect-an-llm-agent)
+and [coverage and limits](whats-tested.md).

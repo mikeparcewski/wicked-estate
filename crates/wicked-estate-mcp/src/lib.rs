@@ -62,11 +62,10 @@ const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// SemanticSearch is **not** here — it is stateful (owns a `VectorStore` connection), so it cannot
 /// be a zero-sized entry rebuilt per request. It is constructed once at startup via
 /// [`live_semantic_search`] and threaded into [`handle_request_with_semantic`], which merges it
-/// with this list (when the dim-guard passes) to form the live dispatch registry. So `tools/list`
-/// returns **13 or 14** tools: the 13 here unconditionally, +1 when semantic is available.
+/// with these graph tools when the stored and runtime embedder IDs and dimensions match.
+/// The unified dispatcher can add memory, knowledge and proposal tools.
 ///
-/// `Annotate` is intentionally **absent**: the v1 MCP surface is read-only (write is CLI-only,
-/// design §2.2/§2.3), so no mutating tool appears in `tools/list`. The same doctrine covers rules:
+/// This graph registry is read-only. `Annotate` is a CLI operation. For rules,
 /// there is deliberately NO `rules.write` (or any rule-mutation) tool — rule authorship flows only
 /// through human-merged doc PRs + `wicked-core rules ingest` (evaluator≠creator, ADR-012;
 /// conformance-tested in `tests/rules_surface.rs`).
@@ -1042,10 +1041,10 @@ pub struct DomainHandles<'a> {
 
 /// Unified routing entry-point: estate tools + optional memory/knowledge tools + resources/prompts.
 ///
-/// `domains = None` → estate-only mode (12/13 tools). `domains = Some(...)` → 36/37 tools (37 with
-/// `SemanticSearch`), resources and prompts. Memory/knowledge tools that arrive without domains return a clean JSON-RPC error.
-/// `semantic` is the live SemanticSearch instance; when `None` the tool is neither advertised nor
-/// dispatchable (consistent fail-closed, same as the dim-guard behaviour in the old path).
+/// `domains = None` selects graph tools alone. Supplying domain handles also lists memory,
+/// proposal and knowledge tools. Calls without the relevant handles return a JSON-RPC error.
+/// Matching embedder metadata can list `SemanticSearch`. Dispatch also requires a live
+/// `semantic` implementation. Check `tools/list` for the active server’s availability notices.
 ///
 /// Runs in full read/write mode. For the read-only variant (DES-GROUNDING-001 §3.0) call
 /// [`handle_request_unified_ro`] with `read_only = true`; this wrapper is exactly `read_only = false`.
@@ -1061,14 +1060,10 @@ pub fn handle_request_unified(
 
 /// Read-only-aware unified routing — the DES-GROUNDING-001 §3.0 safety keystone.
 ///
-/// When `read_only` is `true`, the write/destructive domain tools ([`is_write_tool`]:
-/// `memory.capture`/`memory.erase`/`memory.retire`/`memory.unretire`/`memory.learn`/
-/// `memory.reflect`, `knowledge.ingest`/`knowledge.write`/`knowledge.relate`/
-/// `knowledge.relate_code`/`knowledge.replace_source`/`knowledge.forget`) are OMITTED from `tools/list` (the
-/// primary defense —
-/// an agent never sees a tool it cannot call) AND hard-rejected with a JSON-RPC error in
-/// `tools/call` if invoked anyway (the backstop — the write is never executed). Every read/query
-/// tool stays fully functional. `read_only = false` reproduces the pre-existing behaviour exactly.
+/// When `read_only` is true, the server omits the tools identified by [`is_write_tool`]
+/// from `tools/list` and refuses them in `tools/call`. This includes `proposal.approve` and
+/// `proposal.reject`. With the relevant stores available, `proposal.submit` can still queue
+/// a pending suggestion in existing local memory. Check store availability separately.
 ///
 /// Enforced here, in the binary, so it protects BOTH carriers (the wrapped `--settings` /
 /// `--mcp-config` path and the ACP `session/new` array) identically — the ACP carrier has no

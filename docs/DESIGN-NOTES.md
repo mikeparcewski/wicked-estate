@@ -1,8 +1,8 @@
-# Design Notes — the principles behind wicked-estate
+# Estate design notes
 
-wicked-estate is a deliberate consolidation of hard-won lessons about building a code graph that an
-LLM agent can actually rely on. These are the load-bearing principles — *why* the engine is shaped
-the way it is. Each one is a scar: the failure mode it prevents is worse than it looks.
+The [integration guide](architecture.md) shows the current interfaces, defaults
+and store boundaries. These design notes explain the choices behind the engine.
+Check the [coverage guide](whats-tested.md) before relying on a particular workflow.
 
 ## Identity & schema
 
@@ -76,7 +76,7 @@ The biggest unclaimed win is **how the tool behaves toward the agent consuming i
   (security, data, messaging definitions) are extractors/collectors feeding the *same* graph;
   resources are nodes, dependencies are edges. The payoff is **cross-domain joins** — the one graph
   where "what protects the dataset this batch job writes?" is a single query — and **drift** as a
-  graph diff between declared and live state.
+  comparison between declared resources and a supplied Terraform state snapshot. A snapshot can be stale.
 
 ## Build discipline
 

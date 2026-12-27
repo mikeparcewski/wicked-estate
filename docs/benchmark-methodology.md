@@ -1,42 +1,60 @@
-# Benchmark Methodology — the Truth Oracle
+# How Estate measures a repository
 
-**Wave:** W0.6 (framework) → W1.6 (first baseline) → W8.1 (final gate) · **Crate:** `wicked-estate-bench`
+Choose the question first. The executable measures an index on a source tree
+or checks memory recall on a fixed dataset. It has no agent comparison runner.
+[The library](../crates/wicked-estate-bench/src/lib.rs#L35-L96) can aggregate
+outcomes supplied by a caller. An aggregate alone establishes no result for
+a real agent, cost, time saved or file-read reduction.
 
-The benchmark is how coherence is enforced across a parallel build: every change is measured, not
-argued. Re-implements the `agent-eval` A/B design.
+## Measure an index
 
-## Protocol (A/B)
+Run this example from the workspace root with Cargo and the Rust toolchain.
+Use a local directory whose contents you can inspect. For a first example,
+use the core crate itself.
 
-For each `EvalTask` (a retrieval question with a known-good `gold_files` set), run an agent twice:
-- **baseline arm** — agent with only grep/read.
-- **treatment arm** — agent with wicked_estate's MCP tools available.
+```sh
+cargo run --release -p wicked-estate-bench --bin wicked-estate-bench -- --no-report crates/wicked-estate-core
+```
 
-Capture `ArmMetrics` for each arm: `tool_calls`, `files_read`, `tokens_in`, `answer_file_recall`
-(fraction of `gold_files` the agent surfaced).
+The [CLI](../crates/wicked-estate-bench/src/main.rs#L40-L123) prints a summary
+and then JSON. Check the exit status and confirm every requested directory has a
+row before using a result. A missing path or unknown option exits with status 2.
+A measured set smaller than the requested set exits with status 1. The JSON can
+include local paths and symbol names. Review it before sharing.
 
-## Headline metrics
+`--no-report` keeps the [Markdown reports](benchmarks/README.md) unchanged.
+Omitting it can rewrite both `capability-report.md` and `coverage-matrix.md`,
+even before the CLI checks that every input produced a measurement.
+The [writer](../crates/wicked-estate-bench/src/capability.rs#L1147-L1181)
+chooses the report directory from the manifest path or the working directory.
+Cargo and the benchmark may still write build files and temporary databases.
 
-- **Token reduction** = `baseline.tokens_in / treatment.tokens_in` (prior art reports ~76% fewer
-  file reads; SoA reports 10–121× tokens — `EvalReport::mean_token_reduction`).
-- **File recall (treatment)** = mean `answer_file_recall` with the tool (LocAgent hit 94% on
-  SWE-bench Lite — `EvalReport::mean_file_recall_treatment`).
-- **Resolution precision/recall** (W1.5.2 / W3.5) — heuristic-edge correctness vs a hand-labeled set.
+1. [The first pass](../crates/wicked-estate-bench/src/capability.rs#L276-L316)
+   indexes in memory. It selects up to 15 important symbols and uses the first
+   for query probes. The token estimate divides the UTF-8 byte count by four.
+2. [The footprint pass](../crates/wicked-estate-bench/src/capability.rs#L482-L508)
+   builds a separate temporary SQLite database. A failed probe can return zero.
+   Investigate zero bytes on a nonempty graph before comparing results.
+3. [Direct reference resolution](../crates/wicked-estate-bench/src/capability.rs#L543-L584)
+   compares distinct resolved and unresolved pairs of dependent and relation for
+   a name. An unknown side or empty total leaves the percentage unavailable.
+   A resolved edge can still be wrong. Evaluating accuracy requires independently
+   labeled references.
 
-## Corpus (frozen at W0.6)
+Compare the same revisions, inputs, features, toolchain and hardware. Record
+whether caches were warm. The [64-file test](../crates/wicked-estate-bench/tests/integration_bench.rs#L256-L295)
+has explicit bounds for its generated workload. Those thresholds say nothing
+about the speed of a different project.
 
-`wicked_estate_bench::baseline_corpus()` — three repos spanning the decision languages:
+## Check memory recall
 
-| name | language | repo |
-|---|---|---|
-| `ts-axios` | TypeScript | axios/axios @ v1.7.9 |
-| `py-flask` | Python | pallets/flask @ 3.1.0 |
-| `poly-prior art` | polyglot | a public polyglot repo @ HEAD |
+```sh
+cargo run --release -p wicked-estate-bench --bin wicked-estate-bench -- --recall
+```
 
-## The gate
-
-- **W1.6 (GO/NO-GO):** treatment must show a *measurable* lift over the tree-sitter-tags-only
-  baseline AND the storage bake-off must have a clear winner. Else STOP / reassess.
-- **W8.1 (ship bar):** final treatment must exceed the best reviewed system's file-read reduction.
-
-Baseline numbers are recorded at W1.6 (extraction must exist first); W0 ships only the framework
-+ frozen corpus.
+Pass this flag alone. The [memory probe](../crates/wicked-estate-bench/src/memory_recall.rs#L166-L233)
+loads 25 facts into a fresh in-memory engine at a fixed time. For each question,
+a hit means a returned item among the first five contains the answer keyword.
+The pass threshold is 80% of questions. A lower score exits with status 1.
+This narrow ranking check gives no evidence about a team database, user-specific
+permissions or the quality of a generated answer.

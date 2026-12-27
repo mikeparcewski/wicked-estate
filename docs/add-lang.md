@@ -1,22 +1,14 @@
-# Adding a Language — W6.3 Zero-Core-Change Workflow
+# Add a language to Estate
 
-**W6.3** — adding a new language to wicked-estate requires **zero changes to core crates**. It is
-four steps: a manifest row, a query file, a grammar crate + `LANG_TABLE` entry, and a
-characterization test.
+For a built-in tree-sitter language, register the format, add its query,
+wire the grammar into the reader table and exercise representative files.
+The table lives in the extraction crate. The graph traits can stay unchanged
+when the existing node and edge types describe your language.
 
-This is the rules-as-data architecture from the design notes.
-The archived a major per-language parser project was abandoned partly because every new language required
-compiled-in dispatch logic; wicked-estate routes through data instead.
-
-> **Don't want to recompile the core — or your grammar's license is incompatible with MIT?** Ship the
-> language as a **runtime plugin** instead: a compiled grammar + query + manifest dropped into the
-> plugins dir, loaded at startup with no rebuild and full license isolation. See
-> [PLUGIN.md](../PLUGIN.md) and the [nginx example](../examples/plugins/nginx). To **patch a
-> built-in language's query** locally (or swap its grammar), use a plugin *override* — PLUGIN.md,
-> "Overriding a built-in language". The steps below are for adding a language **built into**
-> wicked-estate.
-
----
+For an independently built grammar, see [runtime plugins](../PLUGIN.md)
+and the [nginx example](../examples/plugins/nginx/README.md).
+Review any native library before loading it. A runtime override can also
+replace a built-in query or grammar.
 
 ## The four steps
 
@@ -26,40 +18,41 @@ compiled-in dispatch logic; wicked-estate routes through data instead.
 (`include_str!`) and is the source of truth for the generated capability matrix
 (`docs/language-coverage-matrix.md`).
 
-Add a `[[language]]` section. All fields are required except `ext` (which may be empty while
-you wire the grammar):
+Use a unique `[[language]]` row. The parser requires `name`, `grammar` and `tier`.
+The `ext` and `caps` lists default to empty and `family` is optional. The example
+below follows the existing Kotlin row. Use it as a model and avoid duplicating it.
 
 ```toml
 [[language]]
 name = "kotlin"
 ext = ["kt", "kts"]
-grammar = "tree-sitter-kotlin"
+grammar = "tree-sitter-kotlin-ng"
 tier = "structural"
 caps = ["symbols", "calls", "imports", "extends"]
 ```
 
-**`tier` values:**
+The [manifest parser](../crates/wicked-estate-extract/src/lib.rs#L146-L194) defines the available tiers.
 
 | Tier | Meaning |
 |------|---------|
 | `document` | Config/markup — symbols only (YAML, JSON, HTML, HCL, …). |
+| `detected` | Grammar registered, captures pending. |
 | `tags` | Symbol definitions only (no call/import edges). |
 | `structural` | Symbols + calls + imports from tree-sitter (+ heritage if the grammar expresses it). |
-| `precise` | Structural + cross-file resolved refs via SCIP/TSG/LSP. Set this when a SCIP indexer is wired (W2.2). |
+| `precise` | Structural extraction with precise cross-file resolution. Confirm the resolver actually supplies those references. |
 
-**`caps` values:** `symbols`, `calls`, `imports`, `extends`, `implements`. These must match what
-your `.scm` file actually captures — they feed the generated matrix, not the extractor itself.
+Choose `caps` from `symbols`, `calls`, `imports`, `extends`, `implements` and
+`framework`. The matrix reports these declarations. Check the query before
+claiming a capability.
 
-The `≥73` parity test in `crates/wicked-estate-extract/src/lib.rs::covers_language_parity`
-asserts `registry().len() >= 73` (a floor — the manifest holds 115 languages today). Adding a row keeps it green; removing one will fail it.
+The [parity test](../crates/wicked-estate-extract/src/lib.rs#L240-L247) requires
+at least 73 rows. It can miss an unwired reader or the loss of one row in a larger
+manifest. Check dispatch with a representative file.
 
 ### Step 2 — Write `crates/wicked-estate-extract/src/queries/<name>.scm`
 
-The query file uses the [prior art capture convention][cqconv] — the same `.scm` format
-prior art ships. One format drives all 115 manifest languages (104 wired for tree-sitter
-extraction); the extractor is generic.
-
-**Capture families and what they produce:**
+Use the [Kotlin query](../crates/wicked-estate-extract/src/queries/kotlin.scm)
+to see how parse-tree nodes become symbols and references.
 
 | Capture | Produces |
 |---------|----------|
@@ -81,40 +74,16 @@ extraction); the extractor is generic.
 **Minimal example — `kotlin.scm`:**
 
 ```scheme
-; wicked_estate Kotlin extraction queries — @code_* convention.
-
-; Class declarations
-(class_declaration
-  name: (simple_identifier) @code_class.name
-) @code_class.def
-
-; Function declarations
-(function_declaration
-  name: (simple_identifier) @code_function.name
-) @code_function.def
-
-; Function calls
-(call_expression
-  (navigation_expression
-    (simple_identifier) @call.method))
-
-(call_expression
-  calleeExpression: (simple_identifier) @call.function)
-
-; Import statements
-(import_header
-  identifier: (identifier) @import.source
-) @import
-
-; Class inheritance
-(delegation_specifier
-  (user_type (simple_identifier) @code_extends.target)
-) @code_extends.def
+(class_declaration name: (identifier) @code_class.name) @code_class.def
+(function_declaration name: (identifier) @code_function.name) @code_function.def
+(call_expression (identifier) @call.function (value_arguments)) @call
+(import (qualified_identifier) @import.source) @import
 ```
 
-Run `cargo test --workspace` after writing the file to catch query compilation errors. A
-malformed `.scm` causes `TreeSitterExtractor::for_language` to return `None` (broken query →
-language unavailable, not a panic).
+This excerpt selects four patterns. The full file also covers methods, heritage,
+properties and simple imports. A malformed built-in query can leave a reader
+unavailable. [Check query compilation](../crates/wicked-estate-extract/src/treesitter.rs#L1412-L1436)
+and test actual extraction.
 
 ### Step 3 — Add the grammar crate and a `LANG_TABLE` entry
 
@@ -123,14 +92,14 @@ language unavailable, not a panic).
 In `crates/wicked-estate-extract/Cargo.toml`, add a dependency on the grammar crate:
 
 ```toml
-tree-sitter-kotlin = "0.3"  # must be ABI-14 compatible — see ABI constraint below
+tree-sitter-kotlin-ng = "1.1"
 ```
 
 **3b. Add a language fn in `treesitter.rs`**
 
 ```rust
 fn lang_kotlin() -> tree_sitter::Language {
-    tree_sitter_kotlin::LANGUAGE.into()
+    tree_sitter_kotlin_ng::LANGUAGE.into()
 }
 ```
 
@@ -155,79 +124,48 @@ LangEntry {
 },
 ```
 
-The `ext` field here drives runtime extension→extractor dispatch; it should match what you put
-in `languages.toml`. (The two lists are intentionally decoupled — `LANG_TABLE.ext` is what is
-*actually wired*; `languages.toml.ext` is the aspirational manifest used by the coverage matrix
-generator. Keep them in sync.)
+Match the [dispatch table](../crates/wicked-estate-extract/src/treesitter.rs#L870-L875)
+to the manifest. The built-in reader uses `LangEntry.ext` to select a grammar
+at runtime. A row in the manifest alone cannot route a file.
 
 ### Step 4 — Add a characterization test
 
-Add a test in `crates/wicked-estate-extract/src/treesitter.rs` (or a separate test module) that:
-
-1. Constructs a minimal snippet of the new language.
-2. Calls `TreeSitterExtractor::for_language("<name>")`.
-3. Asserts that `for_language` returns `Some` (grammar + query compiled).
-4. Asserts the expected node counts and/or edge kinds.
-
-**Example:**
+Use a test in `crates/wicked-estate-extract/tests/`. For example, a `kotlin.rs`
+integration test can require both extensions to find the same function.
 
 ```rust
+use wicked_estate_core::{Extractor, Language, SourceFile};
+use wicked_estate_extract::treesitter::extractor_for_extension;
+
 #[test]
-fn smoke_kotlin() {
-    let code = r#"
-class Greeter(val name: String) {
-    fun greet(): String = hello(name)
-    private fun hello(n: String): String = "hi $n"
-}
-import kotlin.io.println
-"#;
-    let ex = TreeSitterExtractor::for_language("kotlin")
-        .expect("kotlin grammar must compile")
-        .extract(&sf("Greeter.kt", "kotlin", code))
-        .unwrap();
-
-    let defs = ex.nodes.iter().filter(|n| !matches!(n.kind, NodeKind::File)).count();
-    assert!(defs >= 1, "expected >=1 definition, got {defs}");
-
-    let calls = ex.refs.iter().filter(|r| r.kind == EdgeKind::Calls).count();
-    assert!(calls >= 1, "expected >=1 call ref, got {calls}");
+fn kotlin_extensions_find_add() {
+    for ext in ["kt", "kts"] {
+        let reader = extractor_for_extension(ext).expect("Kotlin reader");
+        let file = SourceFile {
+            path: format!("Example.{ext}"),
+            language: Language("kotlin".to_string()),
+            text: "fun add(a: Int, b: Int): Int = a + b".to_string(),
+        };
+        let output = reader.extract(&file).expect("extract Kotlin");
+        assert!(output.nodes.iter().any(|node| node.name == "add"));
+    }
 }
 ```
 
-This test is the regression gate. The `≥73` parity test (`covers_language_parity`)
-ensures the manifest count never drops; per-language smoke tests ensure extraction actually
-works. Both must be green before you mark the language done.
+If you saved the example as `kotlin.rs`, run `cargo test -p wicked-estate-extract --test kotlin`
+from the workspace root. For a new language, add a call or import and check
+that its reference is present too. The existing
+[shared integration test](../crates/wicked-estate-extract/tests/language_integration.rs#L440-L472)
+can skip unsupported extensions, so include an explicit reader assertion.
 
----
+## Check grammar compatibility
 
-## ABI-14 constraint
-
-**tree-sitter 0.24 supports ABI 13 and 14 only.** Grammar crates that have adopted ABI 15
-(tree-sitter 0.25 grammar API) cannot be linked against our tree-sitter 0.24 workspace.
-
-Known ABI-15 grammars you cannot use *yet*:
-
-| Grammar crate | Last ABI-14 version |
-|---------------|---------------------|
-| `tree-sitter-go` | 0.21.x |
-| `tree-sitter-bash` | 0.21.x |
-| `tree-sitter-javascript` | 0.21.x |
-| `tree-sitter-c` | 0.21.x |
-| `tree-sitter-c-sharp` | 0.21.x (`language()` fn, not `LANGUAGE` const) |
-| `tree-sitter-hcl` | none available on crates.io as of 2026-06 |
-
-The comment in `treesitter.rs` documents the exact version where each was dropped. The
-`c-sharp` entry is the lived example — it uses the old `language()` fn instead of `LANGUAGE.into()`
-because the newer crate dropped ABI 14.
-
-When tree-sitter 0.25 is adopted workspace-wide, update `Cargo.toml` and the language
-functions in one change, and these entries can be upgraded.
-
-**How to check:** if a grammar crate causes a link error like `"incompatible grammar ABI"` or
-`"expected ABI 14, got 15"`, the crate version is too new. Pin to an earlier version or wait
-for the workspace tree-sitter upgrade.
-
----
+The [extraction crate](../crates/wicked-estate-extract/Cargo.toml#L21)
+uses tree-sitter 0.25. The [runtime plugin loader](../crates/wicked-estate-extract/src/plugin.rs#L60-L61)
+accepts grammar ABIs 13 through 15. Check the crate’s API as well as the ABI.
+Kotlin uses `LANGUAGE.into()`. Other grammars expose a `language()` function.
+After upgrading a grammar, check field names against its node definitions and
+re-run the extraction test. A compatible grammar can still change the parse tree.
 
 ## Regenerate the coverage matrix
 
@@ -252,7 +190,7 @@ python3 scripts/gen-coverage-matrix.py --check
 ```
 [ ] Row added to crates/wicked-estate-extract/languages.toml (name, ext, grammar, tier, caps)
 [ ] crates/wicked-estate-extract/src/queries/<name>.scm written with @code_*/call/import captures
-[ ] Grammar crate added to crates/wicked-estate-extract/Cargo.toml (ABI-14 compatible version)
+[ ] Grammar crate added to crates/wicked-estate-extract/Cargo.toml (compatible API and ABI)
 [ ] lang_<name>() fn added in treesitter.rs
 [ ] <NAME>_QUERY constant added in treesitter.rs (include_str!)
 [ ] LANG_TABLE entry added in treesitter.rs
@@ -272,8 +210,5 @@ python3 scripts/gen-coverage-matrix.py --check
 - `crates/wicked-estate-extract/src/lib.rs` — `registry()`, `covers_language_parity` test
 - `docs/language-coverage-matrix.md` — generated matrix (do not edit by hand)
 - `scripts/gen-coverage-matrix.py` — matrix generator
-- the design notes — rules-as-data rationale
-- `docs/plan/WAVE-PLAN.md` W2.1, W6.1, W6.3 — language fan-out + extractor SDK
-
-[cqconv]: https://github.com/tree-sitter/tree-sitter/blob/master/docs/syntax-highlighting.md
-"Tree-sitter capture name conventions"
+- [Extractor SDK](extractor-sdk.md) for capture families and extra relationship rules
+- [Design notes](DESIGN-NOTES.md) for the rationale behind data-driven rules

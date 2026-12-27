@@ -8,13 +8,15 @@
     {
       "name": "wicked-estate",
       "source": "./plugins/wicked-estate",
-      "description": "Code graph, memory and knowledge for LLM agents. Registers the wicked-estate-mcp server, which lists 33 tools across three domains (estate code graph, memory with its proposal queue, and knowledge), plus SemanticSearch when the graph holds matching embeddings.",
+      "description": "Connects agents to wicked-estate-mcp to trace callers in indexed code. With the relevant stores open, agents can recall notes, search documents and submit proposals for review. See tools/list for tools and availability notices.",
       "tool_surface": {
-        "total": 33,
-        "with_semantic_search": 34,
+        "total": 37,
+        "with_semantic_search": 38,
         "readonly_omits": [
           "memory.capture",
           "memory.erase",
+          "memory.retire",
+          "memory.unretire",
           "memory.learn",
           "memory.reflect",
           "knowledge.ingest",
@@ -22,16 +24,18 @@
           "knowledge.relate",
           "knowledge.relate_code",
           "knowledge.replace_source",
+          "knowledge.forget",
           "proposal.approve",
           "proposal.reject"
         ],
         "domains": {
           "estate": {
-            "count": 12,
+            "count": 13,
             "tools": [
               "SearchEntity",
               "RetrieveEntity",
               "TraverseGraph",
+              "ExportScope",
               "Path",
               "BlastRadius",
               "FetchContent",
@@ -45,16 +49,18 @@
           },
           "estate_optional": {
             "count": 1,
-            "condition": "listed when the graph's recorded embedder (index --embeddings) matches the server's embedder",
+            "condition": "Listed when graph and runtime embedder IDs and dimensions match, or when the graph could not open. Check tools/list for availability notices before calling.",
             "tools": ["SemanticSearch"]
           },
           "memory": {
-            "count": 7,
+            "count": 9,
             "tools": [
               "memory.capture",
               "memory.recall",
               "memory.reflect",
               "memory.erase",
+              "memory.retire",
+              "memory.unretire",
               "memory.learn",
               "memory.coverage",
               "memory.list"
@@ -70,9 +76,10 @@
             ]
           },
           "knowledge": {
-            "count": 10,
+            "count": 11,
             "tools": [
               "knowledge.ingest",
+              "knowledge.forget",
               "knowledge.write",
               "knowledge.relate",
               "knowledge.recall",
@@ -88,15 +95,15 @@
       },
       "config": {
         "env_vars": {
-          "WICKED_ESTATE_DB": "Path to estate graph SQLite database (default: $HOME/.wicked/estate.db)",
-          "WICKED_MEMORY_DB": "Path to memory SQLite database (default: $HOME/.wicked/memory.db)",
-          "WICKED_KNOWLEDGE_DB": "Path to knowledge SQLite database (default: $HOME/.wicked/knowledge.db)",
-          "WICKED_XEDGE_DB": "Path to cross-engine edge SQLite database (default: $HOME/.wicked/xedge.db)",
-          "WICKED_HOME": "Base directory for all stores when per-store vars not set (default: $HOME/.wicked)"
+          "WICKED_ESTATE_DB": "Graph store for a server started without --db. This plugin passes --db for .wicked-estate/graph.db in the project.",
+          "WICKED_MEMORY_DB": "Memory store. Defaults to memory.db under WICKED_HOME.",
+          "WICKED_KNOWLEDGE_DB": "Knowledge store. Defaults to knowledge.db under WICKED_HOME.",
+          "WICKED_XEDGE_DB": "Cross-store links. Defaults to xedge.db under WICKED_HOME.",
+          "WICKED_HOME": "Directory for memory, knowledge and cross-store links unless overridden. Defaults to $HOME/.wicked."
         },
         "migration_from": {
-          "wicked-memory-mcp": "Replace command with wicked-estate-mcp; all memory.* tools are included",
-          "wicked-knowledge-mcp": "Replace command with wicked-estate-mcp; all knowledge.* tools are included"
+          "wicked-memory-mcp": "Use wicked-estate-mcp and check tools/list for the available memory.* tools.",
+          "wicked-knowledge-mcp": "Use wicked-estate-mcp and check tools/list for the available knowledge.* tools."
         }
       },
       "version": "0.40.1",

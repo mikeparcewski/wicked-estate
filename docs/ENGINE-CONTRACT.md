@@ -1,10 +1,12 @@
 # Engine Contract
 
-The hard invariants every crate must honor. Borrowed from the `prior art-contract.md`
-pattern: pin the surprising things *once* so no one re-derives them wrong. Violations are caught
-by `wicked_estate_core::conformance::graph_store_suite` and the edge-direction tests.
+Use this contract when implementing a graph store, indexing a new language or
+consuming graph results. Start with [the architecture](architecture.md) for an
+integration example. For the executable store checks, see
+[the conformance suite](../crates/wicked-estate-core/src/conformance.rs#L738)
+and [the local store tests](../crates/wicked-estate-store/tests/conformance.rs#L13-L129).
 
-## 1. Edge-direction invariant (the one people get wrong)
+## 1. Edge direction
 
 ```
             depends on
@@ -26,20 +28,25 @@ Therefore:
   default `Lineage` query remains dependency lineage over `Calls` + `Imports` unless callers opt in
   with `relation = "flows_to"`. What such an edge **claims**, and how we know it, is §3.2.
 
-This matches the hard-won `DEPENDENTS_BY = "target"` (a spike there caught a latent
-direction bug in a reference impl — the design notes). `MemStore` and every
-future store are verified against it in conformance.
+When following callers, start with the changed symbol as the target.
+[The integration example](../crates/wicked-estate/tests/e2e.rs#L16-L65)
+checks the caller chain for `util` in a generated project.
 
 ## 2. Two-phase pipeline
 
 ```
- EXTRACT (per file, parallel)            RESOLVE (whole project, once)
- ───────────────────────────            ─────────────────────────────
- SourceFile ──Extractor──▶ Extraction   UnresolvedRef[] ──Resolver──▶ Edge[]
-                           ├─ nodes              ▲                      │
-                           ├─ local_edges        └── SymbolIndex ───────┘
-                           └─ refs (UnresolvedRef)
+SourceFile → Extractor → Extraction
+                         ├─ nodes ───────→ graph store
+                         ├─ local_edges ─→ graph store
+                         └─ refs ──────────────────────┐
+                                                       ▼
+Stored nodes in scope → SymbolIndex ───────────────→ Resolver → Edge[]
 ```
+
+The [indexer](../crates/wicked-estate/src/lib.rs#L4364-L4366) saves nodes and
+local edges. It [builds the symbol index](../crates/wicked-estate/src/lib.rs#L542-L550)
+from stored nodes in scope. Each [resolver](../crates/wicked-estate-core/src/traits.rs#L71)
+receives both the references and that index.
 
 - Extractors are **stateless and per-file** — no cross-file knowledge, so they parallelize.
 - `local_edges` are intra-file facts known at parse time (`Contains`, `Defines`) at confidence 1.0.
@@ -167,7 +174,7 @@ the production resolver slice — guarded against drift by
 | resolver id | tier | confidence | activation | notes |
 |---|---|---|---|---|
 | tree-sitter extractors (local edges) | `Parsed` | 1.0 | yes (extract phase) | intra-file `Contains`/`Defines`, plus `flows_to` edges whose capture declares `syntax` evidence (`assignment` and `property_read` → `value_preserving`, `expression` → `may_influence`), and the engine-emitted `return` flow (`value_preserving`; not a query-file capture), written before resolution; stored direction consumer→producer, `resolved_by = tree-sitter`, `Provenance::Parsed`, classified per §3.2 |
-| tree-sitter **convention** flow (`tree-sitter-convention`) | `Heuristic` | 0.5 | yes (extract phase) | `flows_to` edges whose capture declares `convention` evidence — today Angular `@Input()` and `route.snapshot.paramMap.get(…)`. The AST proves the *shape*; it does **not** prove `@angular/core` identity or that the receiver is an `ActivatedRoute`, so these are heuristics, not parsed facts. Carries a stable `flow_rules` id (§3.2). Downgraded from `Parsed`/1.0 in TS-S1 |
+| tree-sitter **convention** flow (`tree-sitter-convention`) | `Heuristic` | 0.5 | yes (extract phase) | `flows_to` edges whose capture declares `convention` evidence — today Angular `@Input()` and `route.snapshot.paramMap.get(…)`. The AST proves the *shape*; it does **not** prove `@angular/core` identity or that the receiver is an `ActivatedRoute`, so these are heuristics, not parsed facts. Carries a stable `flow_rules` id (§3.2). |
 | call-derived value flow (main pass) | inherited from resolved `Calls` edge | inherited from resolved `Calls` edge | yes (post-resolution, same index run) | derives `flows_to` call-argument and call-result edges only from exact-site `Calls` bindings with one unique accepted target; stored direction remains consumer→producer, while `Lineage` `relation = "flows_to"` walks dependents for semantic-forward producer→consumer output |
 | call-derived value flow (back-fill) | inherited from resolved `Calls` edge | inherited from resolved `Calls` edge | yes (parked-ref back-fill, same index run) | when a previously parked call binds after another file appears, re-extracts call-site hints from stored source text and emits the same exact-site call-argument/call-result `flows_to` edges before deleting the parked ref |
 | `name-resolver` | `ImportMap` | 0.60 | yes (slice) | unique-name binding; kind deny-list runs pre-uniqueness (for `Calls` and `References` it also denies the mainframe shared-id tags `jcl_proc`/`copybook`/`db2_table`/`cics_map`/`bms_map`/`bms_mapset`/`dd_binding`/`dataset`), cross-family guard post-uniqueness; skips `local-binding:` refs (#486) |
@@ -181,9 +188,9 @@ the production resolver slice — guarded against drift by
 | `estate-racf` (`estate_edges`) | `Parsed` / `Heuristic` | 1.0 / 0.5 | yes (estate pass, same index run) | RACF profile → protected assets, exact→Parsed / generic→Heuristic |
 | embedded-code extractors (`wicked_estate_extract::embedded`) | the embedded language's own tiers | the embedded extractor's | yes (extract phase) | a host's embedded regions (APEXlang fenced blocks) run through the built-in extractor their tag maps to (`embedded.toml`); locations are shifted into the host file; the embedded extractor's own (local) edges carry `embedded_host` / `embedded_region` metadata, while refs carry an `embedded_region` hint only (not persisted, so edges a resolver later binds from them do not name the region); every region is an `embedded_region` node (`embedded_parsed`, `embedded_reason`; language = the embedded one when parsed), held by its owner with a `Parsed` `Contains` edge. Block bodies are secret-redacted with their own language's rules (`secret-rules.toml` `[[embedded_host]]`). Relative imports from embedded code are not resolved |
 | extra-edge rules (`ExtraEdgeExtractor`) | `Heuristic` | 0.5 | yes (extract phase) | `Provenance::Extractor(rule)`; drop-in `.wicked-estate-extractors/*.toml` |
-| `scip` (`scip_evidence` → §3.5) | `Scip` | 1.0 | no — separate `wicked-estate scip` command, requires external `index.scip` bytes | writes the **support plane** (§3.4), owner `(tool_info.name, <repo label or .>:<index path>)`; emits `References` only — SCIP has no call role, so it never emits `Calls` (TS-S2C). Tree-sitter's own edges are the base plane and stay untouched |
+| `scip` (`scip_evidence` → §3.5) | `Scip` | 1.0 | no — separate `wicked-estate scip` command, requires external `index.scip` bytes | writes the **support plane** (§3.4), owner `(tool_info.name, <repo label or .>:<index path>)`; emits `References` only — SCIP has no call role, so it never emits `Calls`. Tree-sitter's own edges are the base plane and stay untouched |
 | `Tsg` | `Tsg` | 0.8 | no production path | enum variant only, no `Resolver` impl (superseded — ADR-007) |
-| `Lsp` (`lsp.rs`) | `Lsp` | 1.0 | no production path | client library by design (locked: on-demand only, never bulk); no `Resolver` impl, no edge emission; consumer = W3.6 follow-up |
+| `Lsp` (`lsp.rs`) | `Lsp` | 1.0 | outside bulk resolution | Client library for language-server requests. It contributes no edges to the normal indexing pipeline. |
 | `ast-synth-method` | `Heuristic` | 0.5 | retired 2026-08-28 | emit set ⊂ `scoped-name-resolver`; never in any production slice (ADR-007 superseding note) |
 
 Ordinary named-root JavaScript-family re-export calls use the actual File node's `js_reexports` evidence from
@@ -284,18 +291,15 @@ Re-index note: a resolver change is not retroactive on an existing DB — `index
 changed files only. A `CARGO_PKG_VERSION` bump forces a full re-extract on the next `index`;
 `wicked-estate index --force` is the manual path.
 
-On-demand LSP note (`docs/adr/ADR-009-intent-routed-lsp.md`): the Lsp row above is
-deliberately unchanged by the phase-0 lsp.rs fixes (transport deadline timeout, didOpen) —
-phase-0 changes **no activation**. ADR-009 defines the W3.6 consumer: position-anchored
-edit-plane MCP tools + CLI twins that call `LspTier` on demand, outside every resolver
-slice; the understand plane (BlastRadius/Lineage/SearchEntity/hotspots) never consults LSP.
-When that consumer lands, only the Lsp row's notes cell changes, and its activation cell
-stays out of the slice-guarded set.
+The [language-server client](../crates/wicked-estate-resolve/src/lsp.rs#L1038)
+can launch an external server. The indexing resolver list and graph traversal
+operate independently of that client. The presence of an LSP confidence tier
+does not establish that a particular edge came from a language server.
 
-### 3.2 Semantic value flow — what a `flows_to` edge claims (TS-S1)
+### 3.2 Semantic value flow — what a `flows_to` edge claims
 
 Implemented by `wicked_estate_core::flow`. The relation tag `flows_to` is unchanged and public;
-TS-S1 made its **meaning** machine-readable instead of leaving it in one scalar string.
+The flow metadata describes the relationship and the evidence that supports it.
 
 #### The two orthogonal dimensions
 
@@ -309,8 +313,8 @@ A flow edge answers two independent questions. Conflating them is how a tool sta
 | **Evidence origin** — HOW we know | `flow_evidence` | `syntax` | the AST proves this fact at this site |
 | | | `call_derived` | derived from a *resolved* `Calls` edge |
 | | | `convention` | a framework naming/shape match the parser cannot prove |
-| | | `scip` | **RESERVED, not emitted** — a verified SCIP projection (TS-S2) |
-| | | `compiler` | a framework compiler fact (TS-S3): an Angular template input binding the compiler resolved, ingested as semantic evidence (§3.5). **Only a semantic-evidence producer emits it** — never a query file |
+| | | `scip` | **RESERVED, not emitted** — a verified SCIP projection |
+| | | `compiler` | a framework compiler fact: an Angular template input binding the compiler resolved, ingested as semantic evidence (§3.5). **Only a semantic-evidence producer emits it** — never a query file |
 
 Both keys hold an array sorted in the enum's **declared** order (the order of the table above, so `["value_preserving","may_influence"]`, not lexicographic), never a scalar — see "endpoint dedup" below. `constructs` and `flow_rules` are sorted lexicographically. Evidence
 *strength* stays where this contract already put it: `confidence`, `provenance`, `resolved_by`.
@@ -414,7 +418,7 @@ pairing is tree-sitter parsed facts vs. post-resolution call-derived facts, and 
 endpoint-disjoint — parsed flow joins two values owned by one callable (or a class field), while
 call-derived flow joins the *callee's* parameter/return slot to the *caller's* local, so a
 collision needs `caller == callee` **and** an assignment in the reverse direction, which is a
-different dedup key. The authoritative, replaceable multi-support model is §3.4 (TS-S2A); a
+different dedup key. The authoritative, replaceable multi-support model is §3.4; a
 producer that needs retraction writes there instead of folding into this batch.
 
 ### 3.3 Visibility matrix for synthetic value slots
@@ -428,14 +432,14 @@ explicit — a node hidden from human-facing search is **not** automatically hid
 |---|---|---|
 | Raw storage / `export` / `nodes` CLI / `GraphStats` | **yes** | deliberate: a faithful view of storage must stay faithful. A filtered `export` would make the file an unreliable basis for diffing a graph |
 | Exact `SymbolId` lookup (`RetrieveEntity`, `FetchContent`, `get_node`, `graph-view --focus <id>`) | **yes** | deliberate: you addressed this node |
-| `Lineage relation=flows_to` (MCP) / `lineage --relation flows_to` (CLI) | **yes** | the explicit semantic query; this is the whole point. `flows` and the `confidence` summary list only flow hops whose two ends are both in the answer; `dependencies` and `flows` share one R4 budget per page; the answer is paged (#279): a page that does not complete it sets `truncated` and carries `next_cursor`, which the caller passes back as `cursor` for the rest, and the last page has `next_cursor: null`. The default `depth` is the ceiling (24). The CLI (`lineage`, a RetrievalTool-bridge row since W8.5) invokes the same tool; its `--json` stdout is the tool's `content`, diagnostics and real per-root freshness on stderr (`crates/wicked-estate/tests/lineage_cli.rs`) |
+| `Lineage relation=flows_to` (MCP) / `lineage --relation flows_to` (CLI) | **yes** | the explicit semantic query; this is the whole point. `flows` and the `confidence` summary list only flow hops whose two ends are both in the answer; `dependencies` and `flows` share one R4 budget per page; the answer is paged (#279): a page that does not complete it sets `truncated` and carries `next_cursor`, which the caller passes back as `cursor` for the rest, and the last page has `next_cursor: null`. The default `depth` is the ceiling (24). The `lineage` CLI uses the same tool. Its `--json` stdout is the tool's `content`, diagnostics and real per-root freshness on stderr (`crates/wicked-estate/tests/lineage_cli.rs`) |
 | `Lineage` start (MCP `symbol`) / `lineage <symbol>` (CLI) | **yes** (exact `SymbolId`; the CLI also resolves an exact structural name, id first) | name search still hides slots, so a slot is reached only by its id — same reasoning as the exact-lookup row |
-| CLI `supports edge` (TS-S2A) | **yes** (exact `SymbolId`s only) | the authoritative rows behind one addressed edge; no name resolution, so a slot appears only when its id is passed — same reasoning as the exact-lookup row |
+| CLI `supports edge` | **yes** (exact `SymbolId`s only) | the authoritative rows behind one addressed edge; no name resolution, so a slot appears only when its id is passed — same reasoning as the exact-lookup row |
 | `SearchEntity include_values=true` | **yes** | explicit opt-in. The default path is the one with a diagnostic naming the hidden count and this way back in; this path hides nothing, so it has none |
 | Default name/FTS search (`SearchEntity`, `wicked_estate::search`, CLI `query`) | no | `find_seed_symbols` / `is_structural_symbol` |
 | `ContextPack` / `ContextBundle` seeds | no | `find_seed_symbols` |
-| `ContextPack` body (`render_context` tail-fill) | no | `is_structural_symbol` — TS-S1 (seeds were fixed in #207, the body was not) |
-| `budget_context` neighbours + its supplementary FTS pass | no | `is_structural_symbol` — TS-S1 |
+| `ContextPack` body (`render_context` tail-fill) | no | `is_structural_symbol` |
+| `budget_context` neighbours + its supplementary FTS pass | no | `is_structural_symbol` |
 | Resolver candidates (any ref kind, incl. `Calls`) | no | `admissible_target` |
 | Ranked symbols / `RankHotspots` / `important_symbols` / `pagerank.top` cache (write **and** read) | no | the `excluded` set in `pagerank_inner` + read-time hygiene for caches written by an older binary |
 | **PageRank input graph** | **yes** | deliberate: value slots carry no `Calls`/`Imports` edge, so they are isolated vertices. Removing them from the input would renumber the uniform teleport denominator and change *every* real symbol's score. Keeping them in the input and filtering the output leaves eligible symbols' scores and order byte-identical |
@@ -444,18 +448,18 @@ explicit — a node hidden from human-facing search is **not** automatically hid
 | `graph-view` roots | no | roots come from `important_symbols`; the `--focus` *by name* path is filtered (before its 5-seed cap, so same-name slots cannot crowd out the real symbol), `--focus` *by id* is not (see exact-lookup row) |
 | `Path` (MCP) / `path` (CLI) | by name: no; by `SymbolId`: **yes** | a bare name resolves with `!is_value_flow_node()` (`path.rs`); pass the exact `SymbolId` to route from or to a slot |
 | CLI `resolve <name>` / `query --json` | no (default); **yes** with `resolve --include-values` | `is_structural_symbol` on the exact-name `find_symbols` result (#234) — `resolve runs` on a 905-file repo returned 63 slots beside 1 function. `--include-values` is the explicit way back in, mirroring `SearchEntity include_values=true`. Crew's cross-repo symbol search shells out to `resolve <name> --json` and now gets the structural rows |
-| `entrypoints` / `leaves` / `dead-code` | no | TS-S1. These match **100%** of value slots by construction (no `Calls`/`Imports` edge in either direction), so `dead-code` had become mostly synthetic noise |
+| `entrypoints` / `leaves` / `dead-code` | no | These match **100%** of value slots by construction (no `Calls`/`Imports` edge in either direction), so `dead-code` had become mostly synthetic noise |
 | `BlastRadius` / `TraverseGraph` | **yes** | **unresolved, deliberately out of scope.** Blast radius follows every edge kind by locked contract (the design notes: a blast radius that only follows calls silently under-reports). Value slots hang off `File` by `Contains`, so a File-rooted blast radius surfaces them. Narrowing this needs an explicit contract decision, not a visibility patch. Seeds are already filtered, so `blast-radius <name>` does not start from one |
 | CLI `blast-radius --json` `confidence` envelope (#194) | follows the rows | `{min, avg, edge_count}` over the edges that admitted the returned rows: the source is a row and the target is a node the walk reached; `Contains`/`Defines` are excluded. When slots are rows (File-rooted), their `flows_to` admission edges count, as the locked "every edge kind" contract implies. MCP `BlastRadius`'s envelope still averages every walked edge, including `Contains`, so the two can differ on the same graph |
 | `graph-view` edges (#194) | no | edges are `Calls`/`Imports` between selected nodes only, keyed `(src, tgt, kind)`. Slots carry neither kind, and selection is the `graph-view` roots row above |
 
-### 3.4 Authoritative, replaceable edge support (TS-S2A)
+### 3.4 Authoritative, replaceable edge support
 
 Implemented by `wicked_estate_core::support`, `GraphWrite::replace_edge_supports` and
 `GraphRead::{edge_supports, support_generation, support_owners}`, on every store (MemStore,
 SqliteStore, PostgresStore, SurrealStore), and exposed on the CLI as `wicked-estate supports`. §3.2's fold is a one-batch, bounded display: it cannot retract a
 fact a producer stopped asserting, and a fact the `flow_support` cap evicted is gone from it. The
-**support plane** is the authoritative set a later producer (TS-S2 SCIP, TS-S3/S4 Angular) owns
+**support plane** is the authoritative set a producer such as the SCIP translator or Angular adapter owns
 and replaces — and any other producer (compiler, language server, database, repository,
 framework): nothing in the plane is language-specific.
 
@@ -468,7 +472,7 @@ framework): nothing in the plane is language-specific.
 | **Atomicity** | all-or-nothing on every backend, inside or outside an open batch: SQLite a `SAVEPOINT`, Postgres a transaction (a `SAVEPOINT` inside a batch), MemStore validate-then-apply, SurrealStore one `BEGIN … COMMIT` query. A rejected or failed replacement does not roll back the caller's batch — unless the engine itself aborts the whole transaction (SQLite `SQLITE_FULL`/`IOERR`/`NOMEM`), which is reported with the original error. |
 | **Independence** | no operation on one owner modifies another owner's facts or generation (re-projection reads every owner's facts, by design). Two producers supporting one public edge each retract only their own. |
 | **Concurrency** | MemStore, SQLite and SurrealStore are single-writer. PostgresStore (`shared_writers: true`) serializes the support plane with a transaction-scoped advisory lock: `replace_edge_supports` takes it exclusive; `upsert_edges`, `remove_file` and `prune_dangling_edges` take it shared, so a replacement never interleaves with them (generation check-then-write, cross-owner re-projection, first-support base capture). Outside a batch those three calls run in a transaction of their own, so the lock covers the whole call, not one statement. Pinned by `postgres_concurrent_support_replacements_serialize` and `postgres_replacement_rolls_back_a_failure_inside_the_transaction`. |
-| **Projection** | the public edge of a supported key is a pure function of the SET `(base contribution, every owner's facts)` (`support::project_edge`, which orders its input by canonical content, `support::fact_key`, before folding, so a tie in §3.2's representative order is never decided by row order), recomputed from those rows on every change — never from the previously projected edge. `flows_to` folds through §3.2's `merge_flow_edges`, so the public envelope is exactly TS-S1's; any other kind takes the max-confidence fact (then max `evidence_count`, then min `fact_key`). |
+| **Projection** | the public edge of a supported key is a pure function of the SET `(base contribution, every owner's facts)` (`support::project_edge`, which orders its input by canonical content, `support::fact_key`, before folding, so a tie in §3.2's representative order is never decided by row order), recomputed from those rows on every change — never from the previously projected edge. `flows_to` folds through §3.2's `merge_flow_edges`, preserving the public envelope from §3.2. Any other kind takes the max-confidence fact (then max `evidence_count`, then min `fact_key`). |
 | **Sample vs identity** | `flow_support` on the projected edge is explanatory and bounded. Identity is `edge_supports(...)`, ordered `(producer, snapshot, fact_id)` by byte order on every backend (Postgres/Surreal sort in Rust, not by the database collation). Evicting a row from the sample cannot change identity, a later projection, or a later representative. |
 | **Base plane** | `upsert_edges` is unchanged for unsupported keys. When a key gains its first support, the stored edge is kept aside as its *base contribution*; `upsert_edges` on a supported key updates that contribution by the usual `>=` / evidence rule and re-projects; `remove_file` and `prune_dangling_edges` retire it by exactly the predicate they apply to edges. When the last support is retracted the base contribution is restored byte-for-byte (its stored JSON text, not a re-serialization). |
 | **Files and dangling endpoints** | support is producer-owned: `remove_file` and `prune_dangling_edges` never delete a support fact, and a supported edge they remove is re-projected (`prune` does not count it). A projected edge's *owning file* (SQLite/Postgres/Surreal `edges.file`; MemStore's equivalent) is its base contribution's file, or `''` without one — never a support fact's site — so removing a fact's site file does not delete the edge, and a fact's site never counts as a surviving importer in the shared-Import keep (§4). A supported edge whose endpoint is absent stays visible until its owner retracts it. Support naming a `SymbolId` the graph never saw interns it in the store's symbol table (SQLite `symbols`); that row is not a node, and it outlives the retraction, as the store never deletes interned symbols. |
@@ -491,11 +495,11 @@ submitted fact, not the facts it folded.
 `edge_supports` and `edge_base` with `CREATE TABLE IF NOT EXISTS` on open (Postgres keys a fact by
 `fact_hash` = SHA-1 of the opaque `fact_id`, because a btree entry is capped at ~2.7 KB); SurrealStore
 defines `support_owner`, `edge_support`, `edge_base`. No stored edge is rewritten, and while the
-tables are empty every pre-TS-S2A path takes its original branch (plus one `EXISTS` probe per
+tables are empty the existing paths keep their behavior (plus one `EXISTS` probe per
 `upsert_edges`/`remove_file`/`prune_dangling_edges` call; Postgres also takes the shared lock).
 With support present, `remove_file`/`prune` touch only the supported rows their own predicate
-deletes — no whole-table scan. A pre-TS-S2A SQLite file opened
-read-only reads as "no support". Downgrade: an older binary ignores the tables, but it will treat a
+deletes — no whole-table scan. Opening a SQLite file from before these tables existed in
+read-only mode reports no support. An older binary ignores the tables but will treat a
 projected edge as a plain edge — retract support (`replace_edge_supports(owner, next, [])`) first.
 
 **Edge history.** With history on, `remove_file` archives the public rows its predicate matches —
@@ -513,12 +517,11 @@ the one 25K-char R4 budget (rows dropped in order, exact `total`, `truncated`). 
 (nothing opens a store on a bad flag), and a missing or zero-length graph is refused, never
 created.
 
-**What it does not do.** The one producer path that writes support is §3.5's semantic-evidence ingest (TS-S2C; the SCIP adapter today, TS-S3/S4's Angular producer next). No retrieval tool,
-MCP tool or existing budget changes: `Lineage` and every other surface read the projected edge
-through the existing read paths. Support is not exposed over MCP, and the CLI bridge is
-untouched (`supports` is not a RetrievalTool).
+**Reading support.** The SCIP and Angular adapters feed semantic evidence to the ingestion path in §3.5.
+`Lineage` and other retrieval tools read the projected edge under their usual budgets. Inspect
+individual support records through the `supports` CLI. MCP does not expose those records.
 
-### 3.5 Semantic evidence — one envelope for every precise producer (TS-S2C)
+### 3.5 Semantic evidence — one envelope for every precise producer
 
 Implemented by `wicked_estate_core::evidence` (envelope, validation, correlation, projection),
 `wicked_estate_resolve::scip_evidence` (the SCIP adapter) and `wicked_estate::{ingest_semantic_evidence,
@@ -533,8 +536,8 @@ engine the same versioned `SemanticEvidence` document, and the engine alone deci
 | **Capabilities** | `definitions`, `references`, `calls`, `input_bindings`, `output_bindings`. A fact of an undeclared kind is never projected (counted `undeclared_capability`). |
 | **Correlation** | candidates are the document's **structural** nodes (value slots, `File` and `Import` nodes excluded). A definition maps to the unique innermost candidate whose span contains the whole site **and** whose `name` equals the fact's `name`. A reference/call site's source is the unique innermost candidate containing the site, or the document's `File` node for a module-level use. "Innermost" means no other candidate nests inside it; two equal or crossing spans are ambiguous. A symbol whose definitions map to two nodes is ambiguous everywhere. Columns in `utf16`/`utf32` are converted to the graph's UTF-8 byte columns against the document's source text when it is readable; otherwise they are used as given and counted (`positions_unconverted`). The input is a set: order never decides. |
 | **What projects** | `reference` → `References`, whatever shape the target has. `call` → `Calls` only when the profile declares `calls`, the site is valid, and the target is `exact` and correlates — a declared capability without that site evidence emits nothing. Tier: `Scip` for an `index` producer, `Compiler` for a `compiler` one; `resolved_by` = the producer name; metadata `evidence_producer_version`, `evidence_fact` (`reference`/`call`), and `evidence_roles` when the producer gave any. Definitions are correlation evidence only (the base plane owns `Contains`/`Defines`). Self-references are dropped; a self-call (recursion) is kept. |
-| **Input bindings (TS-S3)** | `input_binding {fact_id, site, construct, semantics, consumer: {class, member}, producers: [{class, member}], unresolved?}` projects one `flows_to` per resolvable producer, stored `consumer → producer` (§3.2), between the canonical field slots `synthetic("value", "{class}:field:{member}")` (`flow::field_slot_id`, the same function the TypeScript extractor mints them with). `class` correlates through a definition fact like any symbol. Evidence `compiler`, construct and semantics from the fact, tier `Compiler`. A member whose slot is not in the graph is counted `unknown_slot` (no node is fabricated), each `unresolved` read is counted `unresolved_read`, and a consumer that is its own producer is `self_flow`. The site may be a template file the graph does not index (an Angular `templateUrl`); it is location only. The TypeScript base plane gives every property and get/set accessor of a **decorated** class (`@Component`, `@ng.Component`, a renamed import — including `abstract` classes) its field slot — a slot, no flow — so bindings have endpoints; undecorated classes gain none. |
-| **Template events (TS-S4)** | `event_binding {fact_id, site, construct, output: {class, member} \| null, event, handlers?, payload?, unresolved?}`. **Event delivery is not a call:** each `handlers` method (a producer symbol, correlated by a definition fact) gets an `event-listens` edge (`edge_tags::EVENT_LISTENS`) to the output's field slot, which is defined as the event's **payload producer** (the emitted value, not the `EventEmitter`). Each `payload` target — `{slot: "field", class, member, semantics}` (a host member, `n = $event`) or `{slot: "param", method, param, semantics}` (a handler parameter, `onPick($event)`, slot `flow::param_slot_id`) — receives `flows_to` from that slot, stored consumer → producer, `compiler` evidence; bare `$event` is `value_preserving`, a derived value `may_influence`. The two-way output half `[(x)]` writes the host member from the child's model: the reverse key of the input half, which is never duplicated or reversed. `output: null` is a **confirmed DOM event** (no directive on the node declares the output): counted `dom_event`, nothing projected — no DOM-event node exists and none is fabricated. No `Calls` edge is ever emitted from a template. |
+| **Input bindings** | `input_binding {fact_id, site, construct, semantics, consumer: {class, member}, producers: [{class, member}], unresolved?}` projects one `flows_to` per resolvable producer, stored `consumer → producer` (§3.2), between the canonical field slots `synthetic("value", "{class}:field:{member}")` (`flow::field_slot_id`, the same function the TypeScript extractor mints them with). `class` correlates through a definition fact like any symbol. Evidence `compiler`, construct and semantics from the fact, tier `Compiler`. A member whose slot is not in the graph is counted `unknown_slot` (no node is fabricated), each `unresolved` read is counted `unresolved_read`, and a consumer that is its own producer is `self_flow`. The site may be a template file the graph does not index (an Angular `templateUrl`); it is location only. The TypeScript base plane gives every property and get/set accessor of a **decorated** class (`@Component`, `@ng.Component`, a renamed import — including `abstract` classes) its field slot — a slot, no flow — so bindings have endpoints; undecorated classes gain none. |
+| **Template events** | `event_binding {fact_id, site, construct, output: {class, member} \| null, event, handlers?, payload?, unresolved?}`. **Event delivery is not a call:** each `handlers` method (a producer symbol, correlated by a definition fact) gets an `event-listens` edge (`edge_tags::EVENT_LISTENS`) to the output's field slot, which is defined as the event's **payload producer** (the emitted value, not the `EventEmitter`). Each `payload` target — `{slot: "field", class, member, semantics}` (a host member, `n = $event`) or `{slot: "param", method, param, semantics}` (a handler parameter, `onPick($event)`, slot `flow::param_slot_id`) — receives `flows_to` from that slot, stored consumer → producer, `compiler` evidence; bare `$event` is `value_preserving`, a derived value `may_influence`. The two-way output half `[(x)]` writes the host member from the child's model: the reverse key of the input half, which is never duplicated or reversed. `output: null` is a **confirmed DOM event** (no directive on the node declares the output): counted `dom_event`, nothing projected — no DOM-event node exists and none is fabricated. No `Calls` edge is ever emitted from a template. |
 | **What never projects** | everything else is counted in the `EvidenceReport` by reason — `document_not_in_graph`, `unmapped_definition`, `ambiguous_definition`, `ambiguous_source`, `unknown_target` (external, local, unmapped), `ambiguous_target`, `dynamic_target`, `self_reference`, `malformed_range` (also a site that cannot exist in the document's known text), and the adapter's `generated`, `forward_definition`, `module_symbol`. The report also counts `edges_projected`, the distinct public edges the projected facts support (several sites can support one edge). No node or target is fabricated. |
 | **Ownership and replacement** | accepted facts are §3.4 support facts owned by `(producer.name, snapshot)` and written with one `replace_edge_supports`: complete replacement, producer isolation, last-support restoration, endpoint erasure — unchanged. `snapshot` must be unique within one graph (include the repository for a multi-repo graph). The generation is the envelope's own when it has one (stale/equal rules unchanged), else the owner's stored generation + 1 (1 for a new owner) — which orders ingestion, not source freshness. An empty envelope retracts everything the owner held. |
 | **SCIP adapter** | profile `{name: tool_info.name or "scip", version: tool_info.version or "unknown", class: index, capabilities: [definitions, references]}` — **never `calls`**: SCIP's `SymbolRole` has no call role, so `f()` and `const g = f` are the same role-less occurrence. Typed ranges (SCIP 0.9+) win over the deprecated `repeated int32 range`. `Generated` occurrences, bare `ForwardDefinition`s and module symbols (trailing `/`) are dropped and counted; a malformed range is counted, never clamped to a zero span. A definition is named after the symbol's last descriptor; `local N` symbols are qualified by their document (they are document-scoped in SCIP) and named by the document's `display_name` when there is one. Snapshot: `<repo label or .>:<index path relative to the root, or its file name>`. |
@@ -545,7 +548,7 @@ engine the same versioned `SemanticEvidence` document, and the engine alone deci
 |---|---|---|---|---|
 | scip-typescript 0.4.0 | **real**: pinned sample index (`wicked-estate-resolve/tests/fixtures/scip-typescript-0.4.0`), ingested end to end | yes | yes | **no** (no call role) |
 | any other SCIP indexer (scip-java 0.13.1 Java/Kotlin, scip-dotnet 0.2.14 C#/VB, scip-clang 0.4.0 C/C++, rust-analyzer, scip-go, scip-python, …) | same adapter, **no pinned sample** in this repo | yes | yes | **no** |
-| Angular compiler 22.2.2 (`adapters/angular-evidence`, companion Node adapter) | **real**: compiler-derived fixtures re-derived in CI; input bindings (TS-S3), outputs and template events (TS-S4) | yes (classes, handler methods) | — | — (event delivery is `event-listens`, never `Calls`) |
+| Angular compiler 22.2.2 (`adapters/angular-evidence`, companion Node adapter) | **real**: compiler-derived fixtures re-derived in CI; input bindings, outputs and template events | yes (classes, handler methods) | — | — (event delivery is `event-listens`, never `Calls`) |
 | COBOL, PL/SQL, ABAP, RPG | **contract fixtures only** (`wicked-estate/tests/fixtures/evidence/`) — no producer integration exists | fixture | fixture | PL/SQL fixture only (modelled on PL/Scope `USAGE = 'CALL'`) |
 
 A contract fixture proves that the envelope can carry a toolchain's identity shapes, not that the
@@ -553,7 +556,7 @@ language is supported, precise or taint-ready. None of this is data-flow or tain
 `References` or `Calls` edge says *what is used or invoked where*, nothing about values.
 
 **Migration.** Before 0.24.0 the `scip` command wrote `Calls`/`References` into the base plane
-(start-line correlation over all nodes, so since TS-S1 it could land on value slots). Those
+(start-line correlation over all nodes, so it could land on value slots). Those
 base edges are file-owned: the version bump's forced full re-extract on the next `index` retires
 them, and `scip` then writes support. No schema change.
 
@@ -589,7 +592,7 @@ residual dangling edges; they keep the old fate (pruned with a `GRAPH-CLEANUP` l
 next run WITH changes). The documented heal is a one-off `wicked-estate index <path> --force` full
 re-index.
 
-## 5. Rules engine node and edge kinds (W15)
+## 5. Rules engine node and edge kinds
 
 Rules engine entities use first-class `NodeKind` and `EdgeKind` variants:
 
@@ -612,12 +615,21 @@ Edge direction follows the standard invariant: `source` = dependent, `target` = 
 - `InvokedBy`: the call site (source) depends on the RuleSet (target).
 - `Governs`: the Rule (source) governs the code symbol (target) — blast-radius of the symbol surfaces the Rule as a dependent.
 
-## 6. Wire contracts (stubs — filled in their waves)
+## 6. Integration boundaries
 
-- **MCP tools** (W4.3): the agent surface is `SearchEntity` / `TraverseGraph` / `RetrieveEntity`
-  (+ `blast_radius`), each a `RetrievalTool`. Tools return `RetrievalResult { content, diagnostics }`
-  where `diagnostics` carries staleness / coverage / `GRAPH-FALLBACK:` markers.
-- **SCIP ingestion** (W1.4): SCIP indexer output is normalized into our `Symbol` scheme on ingest;
-  merged edges get `provenance = Scip, confidence = 1.0`.
-- **Extractor plugin ABI** (W6.1): drop-in extractors in `.wicked-estate-extractors/` emit nodes/edges
-  with `provenance = Extractor(name)` and idempotent ids.
+- **MCP.** [The graph tool list](../crates/wicked-estate-mcp/src/lib.rs#L73-L90)
+  includes `SearchEntity`, `TraverseGraph`, `RetrieveEntity` and `BlastRadius`.
+  The server can also expose memory, knowledge, proposals and semantic search.
+  Use `tools/list` on the connected server to discover the available set.
+  [The integration guide](mcp-integration.md) covers read-only mode and setup.
+- **SCIP.** [The translator](../crates/wicked-estate-resolve/src/scip.rs#L100-L119)
+  reads a protobuf index. [Ingestion](../crates/wicked-estate/src/lib.rs#L5497-L5520)
+  correlates it with the selected repository and reports skipped facts. Inspect
+  the report before attributing a relationship to compiler evidence.
+- **Extra relationships.** [The rule loader](../crates/wicked-estate/src/lib.rs#L2227-L2268)
+  reads TOML files directly inside `.wicked-estate-extractors/` at the indexed root.
+  Use [the extractor SDK](extractor-sdk.md) for those configuration rules.
+- **Runtime grammars.** [The plugin loader](../crates/wicked-estate-extract/src/plugin.rs#L161)
+  uses `WICKED_ESTATE_PLUGINS` or `~/.wicked-estate/plugins`. A grammar can load
+  native code into the process. Review the [plugin instructions](../PLUGIN.md)
+  and the library before enabling it.

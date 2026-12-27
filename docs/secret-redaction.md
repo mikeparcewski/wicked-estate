@@ -4,13 +4,15 @@
 code, and it builds node signatures and a full-text index from that text. Before 0.33.0, a secret
 value in a committed file (a compose `environment` password, a Helm `values.yaml` password, a
 Kubernetes `Secret`, a string literal in code) was stored in all three places
-([estate#405](https://github.com/mikeparcewski/wicked-estate/issues/405)). From 0.33.0 it is not.
+([estate#405](https://github.com/mikeparcewski/wicked-estate/issues/405)). From 0.33.0,
+Estate applies masking rules to recognized values. **Keep the index as private as the source.**
+An unfamiliar credential format, an unexpected field name or a value in a comment can escape detection.
 
 ## What is stored
 
-**The index stores keys, references, and values from structurally trusted fields only.** Every
-file's text is redacted *before* it is parsed, so the stored text, node signatures, the full-text
-index and unresolved-reference names all come from the redacted text. Masking keeps the same byte
+The [source redactor](../crates/wicked-estate-extract/src/redact.rs#L404) applies different
+rules by format. The indexing path uses the filtered text for stored source, node signatures,
+full-text search and unresolved-reference names. Masking keeps the same byte
 length and line breaks (`password: REDACTEDREDA`), so spans and line numbers stay valid.
 
 | What | Rule |

@@ -1,6 +1,6 @@
 {
   "name": "wicked-estate",
-  "description": "Registers the wicked-estate MCP server: a code + infrastructure estate graph for agents — definitions, who-calls-X, blast-radius, scoped context, across 100+ languages plus mainframe/IaC estate.",
+  "description": "Connects agents to wicked-estate-mcp to trace callers in indexed code. With the relevant stores open, agents can recall notes, search documents and submit proposals for review. See tools/list for tools and availability notices.",
   "version": "0.40.1",
   "author": {
     "name": "Michael Parcewski",
