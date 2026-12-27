@@ -17,8 +17,11 @@ hard-delete.
    exactly one target. An empty `scope_prefix` needs `confirm_erase_all: true`. A forgotten document
    takes its derived chunks and owned links with it. Live-source structure is refused by id and
    otherwise skipped and counted; refresh it with `knowledge.replace_source` (live data sources only).
-4. For a refreshed document or topic, use `knowledge.ingest` with a non-empty citation `source` and
-   `replace_source: true`; for an emptied topic, use `knowledge.forget {source}`.
+4. To refresh a document with `knowledge.ingest` and `replace_source: true`, supply its non-empty
+   `source` and the intended non-empty `scope`. Replacement covers that scope and its descendants.
+   An omitted or empty scope covers every scope.
+5. To remove one document, verify its ID and use `knowledge.forget {id}`. Use
+   `knowledge.forget {source}` only when you intend to remove matching knowledge across **all scopes**.
 
 ## Anti-patterns (falsifiers)
 
