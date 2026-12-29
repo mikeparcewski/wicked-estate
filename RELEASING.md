@@ -1,73 +1,57 @@
 # Releasing wicked-estate to crates.io
 
-`cargo install wicked-estate` works only after the workspace is published to crates.io. This is a
-multi-crate workspace, so the crates must be published **in dependency order** (a crate can't be
-published until the crates it depends on already exist on crates.io at the pinned version).
-
-> ⚠️ **crates.io publishes are irreversible.** A published version can be *yanked* (hidden from new
-> resolution) but **never deleted**. Double-check before you run this. Bump the version first.
+`cargo install wicked-estate` gets the CLI from crates.io. `wicked-installer`
+uses the prebuilt download in the latest public GitHub release. The two
+channels can show different versions while the GitHub release is a draft.
 
 ## Prerequisites
 
-> CI releases (tag push → `.github/workflows/publish.yml`) authenticate via crates.io
-> **Trusted Publishing (OIDC)** — a short-lived token is minted per run and revoked after; no
-> long-lived API token secret is involved. The token prerequisites below apply to manual local
-> publishes only.
+Work in a clean checkout. Record the commit, version, planned tag, packages
+and expected downloads. Get release approval before pushing a tag, running a
+release workflow or publishing manually. Treat a published crate version as
+permanent. A yank can keep a version out of new resolutions.
 
-1. A crates.io account + an API token with publish scope: <https://crates.io/settings/tokens>
-2. `cargo login <token>` (once per machine).
-3. All crate names are claimed/available under the `wicked-estate` / `wicked-estate-*` namespace
-   (verified: `wicked-estate` and every `wicked-estate-*` lib are free; the short `we-core` name was
-   already taken on crates.io, which is why the libs are namespaced under the brand).
+CI uses crates.io trusted publishing (OIDC). For an approved manual release,
+check permissions for each package and use `cargo login` at its prompt.
+Manage credentials at <https://crates.io/settings/tokens>. Keep tokens out
+of commands, logs and release records.
 
 ## 1. Bump the version
 
-All crates share one version via `[workspace.package]` in the root `Cargo.toml`:
+Set `[workspace.package].version` in the root `Cargo.toml`. Check internal
+path dependencies in both the root and member manifests. Cargo uses version
+requirements when resolving those dependencies from the registry. A stale
+requirement can stop publication after earlier packages are already public.
 
-```toml
-[workspace.package]
-version = "0.0.1"   # bump this (semver) before every release
-```
-
-Internal deps are pinned to this version (`{ path = "...", version = "0.0.1" }`), so cargo rewrites
-them to plain `version` deps on publish. Keep them in sync with the workspace version.
-
-> ⚠️ `.github/workflows/release.yml` does **not** sync the per-crate pins in
-> `crates/*/Cargo.toml` — its bump step (`scripts/bump_workspace_version.py`) rewrites only the root `Cargo.toml`, and there only `[workspace.package]` and the `wicked-estate-*` pins. Do not dispatch it for a
-> minor bump unless its `version_pins` guard step is present and green; bump the pins manually on a
-> branch first. Drifted pins fail publish **mid-sequence** (caret semantics: `^0.14.2` excludes
-> `0.15.0`), after leaf crates are already irreversibly published. The guard test is
-> `crates/wicked-estate/tests/version_pins.rs`.
+The helper `scripts/bump_workspace_version.py` changes the workspace version
+and internal path dependency requirements in the root manifest. Review the
+member manifests separately. Vendored grammars have their own versions.
 
 ### 1b. Sync the Claude-plugin manifest
 
-`plugins/wicked-estate/.claude-plugin/plugin.json` carries its **own** `"version"` field, outside
-Cargo's reach — no cargo command bumps it, and it shipped `0.13.1` across the 0.14.x/0.15.0
-releases because this step didn't exist. Set it to the same version as `[workspace.package]` in
-the same change:
+Match both entries to the workspace version.
 
-```jsonc
-// plugins/wicked-estate/.claude-plugin/plugin.json
-"version": "0.0.1"   // must equal the workspace version
+- `plugins/wicked-estate/.claude-plugin/plugin.json` supplies the installed plugin.
+- `.claude-plugin/marketplace.json` advertises the plugin in the catalog.
+
+Check them and the crate requirements from the full repository.
+
+```sh
+cargo test -p wicked-estate --test version_pins
+cargo test -p wicked-estate --test plugin_manifest_version
 ```
 
-Set the plugin's `"version"` in `.claude-plugin/marketplace.json` to the same value; `release.yml` does not bump it.
-
-Two mechanisms keep this from regressing:
-
-- `.github/workflows/release.yml` bumps the manifest alongside `Cargo.toml` and stages it into the
-  release commit.
-- The guard test `crates/wicked-estate/tests/plugin_manifest_version.rs` (same pattern as
-  `version_pins.rs`) fails `cargo test --workspace` — the CI gate on every PR — and the release
-  workflow's guard step whenever the manifest and the workspace version disagree.
-
-A manual/local release must bump the manifest by hand (this step); the guard makes forgetting it a
-red build, not a silent drift.
+The manual `.github/workflows/release.yml` workflow runs these guards.
+It updates the root manifest, lockfile and plugin manifest. Prepare any
+marketplace and member updates before relying on it. Its last step can push
+to `main` and push the version tag. Check that the separate publication
+workflow ran on the intended tag before counting anything as published.
 
 ## 2. Validate the leaf crate (optional)
 
-`cargo publish --dry-run` only fully works for the dependency-free leaf, because dependent crates
-can't verify against not-yet-published deps:
+Check the first workspace library before publishing. It has external
+dependencies. A dry run for a later library can fail until the new versions
+of its internal dependencies are available.
 
 ```sh
 cargo publish -p wicked-estate-core --dry-run
@@ -75,38 +59,43 @@ cargo publish -p wicked-estate-core --dry-run
 
 ## 3. Publish (dependency order)
 
-Use the script — it publishes in topological order and waits for index propagation between crates:
+The [publish script](scripts/publish.sh) defines the order, checks Cargo metadata for
+packages excluded from publication and reads the vendored grammar versions from
+their own manifests. For an inventory without uploading, run the following from
+the workspace root.
 
 ```sh
-./scripts/publish.sh             # real publish
-./scripts/publish.sh --dry-run   # validates the leaf; dependents only validate at real publish (their deps must be on crates.io first)
+bash scripts/publish.sh --list
+bash scripts/publish.sh --list-versions
 ```
 
-The order (deps before dependents):
+Check the list at the intended tag. It includes grammar packages, shared types,
+memory and knowledge components, graph libraries and the two programs. The bench
+package stays out. The [publish workflow](.github/workflows/publish.yml) uses
+the version list to check registry availability.
 
-```
-wicked-estate-tree-sitter-rpg   # vendored RPG grammar (dep of -extract)
-wicked-estate-core
-wicked-estate-store
-wicked-estate-extract
-wicked-estate-rank
-wicked-estate-resolve
-wicked-estate-retrieve
-wicked-estate          # the CLI binary crate (this is what `cargo install wicked-estate` fetches)
-wicked-estate-mcp
-```
-(`wicked-estate-bench` is internal tooling — marked `publish = false`, not published.)
+`bash scripts/publish.sh --dry-run` calls Cargo with `--dry-run --no-verify`.
+It can need registry access and can continue after a package command fails.
+Read each diagnostic. A successful script exit alone cannot establish that
+dependent crates resolve or that the distributed code builds.
 
-### Alternative: cargo-workspaces
-
-[`cargo-workspaces`](https://crates.io/crates/cargo-workspaces) automates ordered workspace publishing:
-
-```sh
-cargo install cargo-workspaces
-cargo workspaces publish --from-git    # resolves order + version bumps for you
-```
+**Running the script without an option publishes packages.** It permits a dirty
+working tree and handles already uploaded versions. Use the approved release
+checkout and review the exact contents before any publication. Check the tag
+and registry state before retrying a partial publish.
 
 ## 4. After publishing
+
+The registry job gets a `name=version` pair for each publishable package
+from `--list-versions`. Only the CLI's version is compared directly with
+the tag after removing the leading `v`. The job checks the sparse index for
+each listed version with `yanked == false`. It waits 30 seconds between
+unsuccessful passes and has a 15-minute limit. Check the named packages if
+this step fails. Some uploads may already be public.
+
+Once the registry has the versions you need, try a clean install and check
+the version each command reports. For a specific release, add
+`--version "=X.Y.Z"` with its actual number to each install command.
 
 ```sh
 cargo install wicked-estate                      # CLI
@@ -116,72 +105,75 @@ cargo install wicked-estate-mcp                  # MCP server (separate binary)
 
 ## 5. Prebuilt binaries (GitHub Release assets)
 
-A `v*` tag also produces prebuilt binaries (wicked-estate#360). `publish.yml` calls
-`.github/workflows/binaries.yml` in parallel with the crates.io publish:
+On a `v*` tag, `publish.yml` calls `.github/workflows/binaries.yml`
+in parallel with publication to crates.io.
 
-- **Five targets.** `aarch64-apple-darwin` (macos-latest, arm64; `MACOSX_DEPLOYMENT_TARGET=11.0`, so the C code and
-  the binary both target macOS 11 whatever SDK the image ships), `x86_64-apple-darwin` (macos-15-intel),
+- **Five targets.** `aarch64-apple-darwin` (macos-latest) and
+  `x86_64-apple-darwin` (macos-15-intel) target macOS 11.0. The other three are
   `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (built inside `manylinux_2_28`, so
   the glibc floor is 2.28), and `x86_64-pc-windows-msvc` (static CRT, checked with
   `dumpbin /dependents`).
 - **Each leg** builds `wicked-estate` and `wicked-estate-mcp` with the default features plus
-  the Postgres backend (`--release --locked --features wicked-estate/postgres,wicked-estate-mcp/postgres`,
-  estate#703; `gate-os` builds the same). It packages them with `scripts/package-binary.py` into
-  `wicked-estate-<version>-<target>.tar.gz` (`.zip` on Windows, with `LICENSE`, `NOTICE` and
-  `README.md`), extracts that archive into a fresh directory, and runs
-  `scripts/smoke-binary.py` against the extracted copy before uploading. The smoke test checks four things: `--version` is exact; `index` +
-  `stats --json` on `scripts/smoke-fixture` (Rust, TypeScript, Python, and VBScript from a
-  vendored C grammar) gives nodes and `calls` edges; `blast-radius` finds the known dependent;
-  and `wicked-estate-mcp` answers `initialize` + `tools/list` with the tool count `AGENTS.md`
-  states. It also checks that `stats --db postgres://…` on a closed port fails to connect rather
-  than refusing the scheme (the Postgres backend is built in). A leg that fails uploads nothing.
+  the Postgres backend (`--release --locked --features wicked-estate/postgres,wicked-estate-mcp/postgres`).
+  The workflow uses `scripts/package-binary.py` to put both programs in
+  `wicked-estate-<version>-<target>.tar.gz` (`.zip` on Windows) with the
+  license, notice and README. It extracts the archive into a fresh directory
+  and runs `scripts/smoke-binary.py` there. Before upload the test checks the
+  version, indexes the multilingual fixture and checks the graph and a
+  known dependent. It compares the MCP tool count with `AGENTS.md`, checks
+  both programs for a test-only fixture marker and verifies that a Postgres
+  connection attempt reaches the driver. The closed-port test can show that
+  the driver is present. The clean Linux runs below also use a live server.
 - **The Linux archives** are smoke-tested again inside clean `rockylinux:8`, `rockylinux:9` and
   `debian:12` containers with no Rust toolchain (the `clean-linux` job). There the smoke also
   runs `index`, `stats`, the grammar reads and `blast-radius` against a throwaway `postgres:16`
   that accepts TCP only over TLS (`hostssl`), through a `sslmode=require` URL, and fails if the
   URL's password reaches any output.
-- **`registry`** runs after `publish`. It uses `scripts/publish.sh --list` to get every
-  publishable crate in dependency order, then polls crates.io's sparse index every 30 seconds
-  for the tag's version with `yanked == false`. It fails after 15 minutes if any crate is
-  still unavailable. Re-run failed jobs or dispatch the tag; `publish.sh` skips published crates.
+- **`registry`** checks every manifest version after `publish` as described
+  above. A successful binary build alone cannot open a GitHub release.
 - **`github-release`** needs `registry` *and* every binaries leg. It fails unless all five
   archives are present, writes `SHA256SUMS`, records a build-provenance attestation per archive,
-  and creates a **draft** Release with notes from CHANGELOG. An existing Release, draft or
-  published, keeps its state and notes. Assets are always uploaded with `--clobber`.
+  and creates a **draft** GitHub release. It uses the changelog entry
+  when available. An existing release keeps its state and notes.
 
-**After JOURNEY CERTIFIED**, the operator/coord publishes the draft and sets Latest through
-the local, hook-guarded `gh` path:
+**Review the draft.** Check the tag, release notes, five archives, checksums
+and provenance against the approved build. The following read-only command
+expects `TAG` to contain the reviewed version tag, including its leading `v`.
 
 ```sh
-gh release edit <tag> --repo mikeparcewski/wicked-estate --draft=false --latest
+gh release view "${TAG:?set TAG to the reviewed tag}" --repo mikeparcewski/wicked-estate --json tagName,isDraft,assets
 ```
 
-CI never publishes the draft or sets Latest. Between the tag push and this command,
-`releases/latest` keeps serving the previous certified release to `wicked-installer`.
-The new draft carries all five archives and `SHA256SUMS`; its assets are not public until
-the draft is published.
+CI leaves a new GitHub release in draft. The installer keeps using the
+previous public download. Only an authorized maintainer may publish the
+draft and set it as Latest after the required tests, package verification
+and approvals. Confirm the installer can see the intended files afterwards.
 
-**Recovery.** A `workflow_dispatch` of `publish.yml` with an existing tag rebuilds the binaries
-and re-uploads any missing asset idempotently. `publish.sh` skips crates already on crates.io,
-so a dispatch never republishes. Run the dispatch **from the tag itself** ("Use workflow from:
-<tag>"). The provenance attestation names the ref the run started from, so `github-release`
-refuses a dispatch started on `main`. A crates-only recovery from `main` still works. Runs for
-one tag are serialized (`concurrency`, never cancelled), so overlapping dispatches cannot mix
-archives and `SHA256SUMS`. Each leg smoke-tests the archive extracted into a fresh directory,
-which is exactly what ships.
-Recovery after publication still replaces assets with `--clobber` (the existing #360 behavior).
+**Recovery.** First identify which outputs already exist. Check registry
+versions, download names and hashes before deciding which step to repeat.
 
-**Dry run.** A pull request that changes `binaries.yml`, `publish.yml` or the packaging scripts
-runs the whole `binaries.yml` matrix, including the clean-container smoke, without releasing
-anything. Every PR also runs `gate-os` (`ci.yml`), which builds release binaries on macOS and
-Windows and smoke-tests them. Its macOS leg (check name `gate-os (macos-latest)`) builds
-`x86_64-apple-darwin` on `macos-15-intel` for a pull request, and `aarch64-apple-darwin` on
-`macos-latest` for the push to `main`, so an arm64-only regression shows up on main after the merge.
+- If only registry visibility timed out, recheck the index and the failed
+  job first. The publish script recognizes already-uploaded versions.
+- A full manual dispatch of `publish.yml` rebuilds the archives. For release
+  assets both the workflow ref and the `ref` input must identify the same
+  existing tag. Running from `main` can still publish crates before the
+  GitHub release step refuses a mismatched ref.
+- The upload uses `--clobber` for **all five archives and `SHA256SUMS`**.
+  This can replace existing files even on a public release. Stop for
+  review before any replacement. Recheck the complete set and its
+  provenance afterwards. Serialization per tag prevents overlapping runs,
+  but a partial upload can still leave a mixed set.
+
+**Review before release.** Pull requests that change `binaries.yml`,
+`publish.yml`, the packaging or smoke script, or the smoke fixture exercise
+this matrix without publishing. In `ci.yml`, check the actual target of
+`gate-os` before counting platform coverage. The macOS job tests Intel on
+pull requests and Apple silicon on pushes to `main`.
 
 ## Notes
 
-- The `fastembed` / `model2vec` features pull heavy optional deps (ONNX runtime, model downloads) and
-  are **off by default**, so the published default build stays slim.
-- The vendored RPG grammar (`crates/wicked-estate-extract/vendor/tree-sitter-rpg`) is a path dependency
-  excluded from the workspace; confirm it packages correctly (`cargo publish -p wicked-estate-extract
-  --dry-run` after core is live) — vendored grammar source is committed, its `target/` is gitignored.
+- The `fastembed` and `model2vec` features are off by default. Allow for
+  extra dependencies and model downloads when enabling them.
+- The RPG grammar in `crates/wicked-estate-extract/vendor/tree-sitter-rpg` has
+  its own registry version. Check its availability along with the other
+  grammar packages before validating `wicked-estate-extract`.

@@ -1,25 +1,17 @@
-# Extractor SDK — Adding Languages and Non-Code Edges
+# Extend Estate’s extractors
 
-**W6.1 / W6.3 / W8.4** — this document covers two extension points:
-
-1. **Adding a language** — a `languages.toml` row + a `<name>.scm` query file + a `LangEntry`
-   in `treesitter.rs` + a smoke test. Zero changes to core crates (`wicked-estate-core`, `wicked-estate-store`, etc.).
-
-2. **Drop-in non-code edges** — the `ExtraEdgeExtractor` (`crates/wicked-estate-extract/src/extra_edge.rs`)
-   injects event-bus, command-dispatch, framework-hook, and other domain edges into the graph
-   from a plain TOML rule file. Also zero core changes.
-
----
+Choose a built-in reader for a source format or a TOML rule for an additional
+relationship in existing files. For a native grammar loaded at runtime, see
+[the plugin guide](../PLUGIN.md). For a Rust example using a registered reader,
+see [the extraction crate](../crates/wicked-estate-extract/README.md).
 
 ## Part 1 — Adding a Language
 
-The rules-as-data architecture is the lesson from the archived a major per-language parser project, which
-required compiled-in dispatch for every language and was eventually abandoned. In wicked-estate,
-**a new language is a new grammar crate + a `.scm` query file + a data row**. The extractor
-pipeline is generic over that data.
+A built-in grammar needs an extraction query and a reader table entry.
+The language manifest describes the format. Verify a real source file reaches
+the registered reader and emits the expected symbols.
 
-See `docs/add-lang.md` for the full step-by-step workflow and ABI compatibility checklist. This
-section provides the conceptual model and a reference for the capture convention.
+Follow [Add a language](add-lang.md) for a complete Kotlin registration example.
 
 ### The three data artefacts
 
@@ -29,49 +21,29 @@ section provides the conceptual model and a reference for the capture convention
 | `<name>.scm` | `crates/wicked-estate-extract/src/queries/<name>.scm` | Tree-sitter query that maps parse-tree nodes to wicked-estate captures. |
 | `LangEntry` | `static LANG_TABLE` in `crates/wicked-estate-extract/src/treesitter.rs` | Wires the grammar crate + compiled query into the runtime dispatch table. Also holds the `ext` field used for extension-to-extractor routing. |
 
-The `registry()` function in `crates/wicked-estate-extract/src/lib.rs` parses the manifest
-(`languages.toml` is embedded at build time via `include_str!`) and exposes it to the pipeline;
-`LANG_TABLE` is the runtime dispatch table for the wired grammars. The `covers_language_parity`
-test asserts `registry().len() >= 73` — this is the regression gate that prevents silent drops.
+The [manifest](../crates/wicked-estate-extract/languages.toml) has 115 rows.
+The built-in [tree-sitter table](../crates/wicked-estate-extract/src/treesitter.rs#L641)
+has 104 entries. A format can have a dedicated reader outside this table.
+Use the [coverage matrix](language-coverage-matrix.md) to locate candidates,
+then verify actual extension dispatch and symbols.
+The [parity test](../crates/wicked-estate-extract/src/lib.rs#L240-L247)
+checks a lower bound of 73 rows.
 
-### Language count as of this writing
+### Grammar compatibility
 
-**115 languages** in `languages.toml` (the canonical count — the manifest is the source of
-truth), of which **104 are wired in `LANG_TABLE`** (verified by counting `LangEntry` items);
-the remaining rows are document-tier or aspirational (manifest row, extractor pending). The
-generated `docs/language-coverage-matrix.md` carries the per-language breakdown.
-
-### Grammar families: official crates + arborium (ABI 13–15)
-
-The workspace runs the **tree-sitter 0.25 runtime**, which accepts grammar ABI 13–15.
-
-Many community grammars ship at ABI 15 (the tree-sitter 0.25 grammar API). The
-`arborium` family of crates repackages these ABI-15 grammars behind a uniform `language()`
-API — they coexist in the same Cargo workspace as the older ABI-13/14 official
-`tree-sitter-*` crates.
-
-**Rule of thumb:**
-
-- Grammar available on crates.io as an official `tree-sitter-*` crate → use it directly
-  (e.g. `tree-sitter-rust`, `tree-sitter-python`).
-- Grammar only available at ABI 15, or with an inconsistent crate API → use the
-  `arborium-<name>` crate (e.g. `arborium-cobol`, `arborium-hcl`, `arborium-ada`, and dozens
-  of others already in use).
-- Grammar crate causes an ABI link error → the pinned version is out of the 13–15 window;
-  bump it or switch to the arborium variant.
-
-COBOL is wired via `arborium-cobol` (ABI 15), making it a concrete example of the arborium
-path. The `treesitter.rs` comment block on each `lang_*` function documents the exact ABI.
-
-Upgrading a language from an ABI-13/14 crate to a newer grammar touches `Cargo.toml` and the
-`lang_*` functions, not the `.scm` files or `languages.toml`.
+The [extraction crate](../crates/wicked-estate-extract/Cargo.toml#L21)
+uses tree-sitter 0.25. The [runtime loader](../crates/wicked-estate-extract/src/plugin.rs#L60-L61)
+allows grammar ABIs 13 through 15. Choose a matching grammar crate, check
+its Rust API, then compile its query against the actual parse-tree node names.
+The table includes both `tree-sitter-*` and `arborium-*` grammars. When
+upgrading one, recheck the query and manifest as well as the constructor.
 
 ### The `.scm` capture convention
 
-All query files use the `@code_<kind>.def / .name` convention shared with prior art. The
-extractor is generic — it does not know about individual languages; it reads the captures.
-
-**Capture families:**
+Read a query as a mapping from syntax to graph facts. For example,
+the [Kotlin query](../crates/wicked-estate-extract/src/queries/kotlin.scm)
+pairs `@code_function.def` on a declaration with `@code_function.name`
+on its identifier.
 
 | Capture | Produces |
 |---------|----------|
@@ -104,59 +76,20 @@ provide this default-export evidence; the default guarantees apply to the built-
 `constant`, `variable`, `field`, `property`, `type_alias`, `type`, `enum_member`, `macro`.
 Any other string becomes `NodeKind::Other(string)`.
 
-**Minimal example — Kotlin:**
+### Verify the reader
 
-```scheme
-; Kotlin extraction queries — @code_* convention.
-(class_declaration
-  name: (simple_identifier) @code_class.name
-) @code_class.def
-
-(function_declaration
-  name: (simple_identifier) @code_function.name
-) @code_function.def
-
-(call_expression
-  (navigation_expression
-    (simple_identifier) @call.method))
-
-(import_header
-  identifier: (identifier) @import.source
-) @import
-```
-
-### Smoke test requirement
-
-Every wired language needs a smoke test in `crates/wicked-estate-extract/src/treesitter.rs`:
-
-```rust
-#[test]
-fn smoke_kotlin() {
-    let code = r#"
-class Greeter(val name: String) {
-    fun greet(): String = hello(name)
-}
-import kotlin.io.println
-"#;
-    let ex = TreeSitterExtractor::for_language("kotlin")
-        .expect("kotlin grammar must compile")
-        .extract(&sf("Greeter.kt", "kotlin", code))
-        .unwrap();
-
-    let defs = ex.nodes.iter().filter(|n| !matches!(n.kind, NodeKind::File)).count();
-    assert!(defs >= 1, "expected >=1 definition, got {defs}");
-}
-```
-
-`TreeSitterExtractor::for_language` returns `None` if the grammar or query fails to compile.
-The test asserts `Some` and checks extraction produces at least the expected node/edge counts.
+Use the [extension test example](add-lang.md#step-4--add-a-characterization-test)
+to require both `kt` and `kts` to produce the `add` symbol. Check the
+actual references for each additional capability you declare. The
+[shared integration check](../crates/wicked-estate-extract/tests/language_integration.rs#L440-L472)
+skips a snippet if dispatch returns no reader.
 
 ### Quick checklist
 
 ```
 [ ] [[language]] row in crates/wicked-estate-extract/languages.toml
 [ ] crates/wicked-estate-extract/src/queries/<name>.scm  (captures per convention above)
-[ ] Grammar crate in crates/wicked-estate-extract/Cargo.toml  (ABI-14 crate or arborium-* for ABI-15)
+[ ] Grammar crate in crates/wicked-estate-extract/Cargo.toml  (compatible API and ABI)
 [ ] lang_<name>() fn in treesitter.rs
 [ ] <NAME>_QUERY constant (include_str!)
 [ ] LangEntry in LANG_TABLE
@@ -186,20 +119,20 @@ Use cases:
 
 ### How it works
 
-Rules are declared in a TOML file (typically `.wicked-estate-extractors/<name>.toml` in your repo,
-or passed directly via API). **`wicked-estate index <path>` auto-discovers every
-`.wicked-estate-extractors/*.toml` under the indexed root** and runs the rules as part of the
-pipeline — no separate step. Three discovery behaviors worth knowing:
+Place TOML files directly in `.wicked-estate-extractors/` at the indexed
+root. [The loader](../crates/wicked-estate/src/lib.rs#L2227-L2275)
+considers files with the `toml` extension that resolve inside the repository.
+It skips unreadable files with a diagnostic. A parse or compilation error in the
+combined set disables extra rules for that run. Read `EXTRA-EDGE` diagnostics
+before interpreting an empty result.
 
-- **Hidden files are admitted for rules.** The main walk skips dotfiles, but a file matched by a
-  rule's `file_glob` (e.g. `.claude-plugin/archetypes.json`) is indexed anyway — it gets a File
-  node plus the rule-injected nodes/edges (no language extraction unless its extension is
-  supported).
-- **Editing the rules forces a full re-extract** (tracked via the `extra_rules_digest` store meta
-  key), so edges injected by an old rule set never linger on unchanged files.
-- **Dangling injected edges are pruned.** An edge whose target (e.g. a `target_kind = "file"`
-  path that doesn't exist in the graph) or synthetic source is missing is removed by the
-  indexer's dangling-edge prune — a declared-but-missing target never fabricates a relationship.
+- [The matching walk](../crates/wicked-estate/src/lib.rs#L2284-L2302)
+  can include hidden paths that match a rule. Ignore and build-directory
+  filters still apply.
+- A change in the digest of the loaded files triggers re-extraction. Reindex
+  after editing rules and verify both added and removed relationships.
+- A missing file target or missing synthetic source can cause a dangling edge
+  to be pruned. Check that both endpoints exist in the indexed graph.
 
 Each `[[rule]]` block specifies:
 
@@ -273,15 +206,18 @@ target_id_template = "topic:{topic}"
 target_node_scheme = "event-bus-topic"
 ```
 
-With these rules applied, `blast-radius orders.created` returns every file that emits or
-consumes the `orders.created` topic — the graph now sees through the event bus.
+After indexing, use `wicked-estate blast-radius orders.created` to inspect
+matching files. These expressions recognize a narrow spelling of calls in
+JavaScript text. They can miss computed names or different spacing and can
+match comments. Check the source before treating a match as a real event.
 
 ### Catalog → file example (source/target overrides)
 
 A JSON catalog wires names to files by *convention* (no symbol reference). Two rules over the
 same catalog: rule 1 emits a synthetic node per catalog key (+ a `contains` edge from the catalog
 file); rule 2 emits an edge FROM that synthetic node TO the **literal file node** the convention
-names. This is the wicked-garden archetype→playbook shape (ADR 0005 there):
+names. This example assumes four spaces before the JSON key and a playbook under
+`skills/archetype/refs/`. Adapt both conventions to your own project.
 
 ```toml
 # .wicked-estate-extractors/archetype.toml
@@ -334,43 +270,52 @@ contribute to the same logical node pool.
 
 ### Running ExtraEdgeExtractor
 
+Save the [event rules](#event-bus-example) in the location shown above.
+In a Rust program with `wicked-estate-core` and `wicked-estate-extract`
+available, run this example from the directory containing the rule folder.
+
 ```rust
-use wicked_estate_extract::extra_edge::ExtraEdgeExtractor;
-use wicked_estate_core::SourceFile;
+use wicked_estate_core::{Language, SourceFile, Symbol};
+use wicked_estate_extract::ExtraEdgeExtractor;
 
-let toml_src = std::fs::read_to_string(".wicked-estate-extractors/event-bus.toml")?;
-let extractor = ExtraEdgeExtractor::from_toml(&toml_src)?;
+fn main() -> Result<(), String> {
+    let rules = std::fs::read_to_string(".wicked-estate-extractors/event-bus.toml")
+        .map_err(|err| err.to_string())?;
+    let reader = ExtraEdgeExtractor::from_toml(&rules)?;
+    let mut file = SourceFile {
+        path: "src/orders.js".into(),
+        language: Language::new("javascript"),
+        text: r#"bus.emit("orders.created", payload);"#.into(),
+    };
+    let result = reader.extract_extra(&file);
+    assert_eq!(result.nodes.len(), 1);
+    assert_eq!(result.edges.len(), 1);
+    assert_eq!(result.nodes[0].name, "orders.created");
+    assert_eq!(result.edges[0].source, Symbol::file("src/orders.js").id());
+    assert_eq!(result.edges[0].target, result.nodes[0].symbol);
 
-let file = SourceFile { path: "src/orders.js".into(), language: Language::new("javascript"), text: src };
-let extra = extractor.extract_extra(&file);
-// extra.nodes — synthetic topic nodes
-// extra.edges — emits/consumes edges (from file node to topic node)
-
-// Merge into your Extraction or apply directly to the store.
+    file.path = "src/orders.py".into();
+    assert!(reader.extract_extra(&file).edges.is_empty());
+    Ok(())
+}
 ```
 
-The returned `ExtraExtraction` contains `nodes` (synthetic) and `edges` (domain). These can be
-merged into an `Extraction` struct or written directly to the `GraphStore` via `upsert_node` /
-`upsert_edge`. The `GraphStore` deduplication by `symbol` PK (nodes) and `dedup_key` (edges)
-makes repeated runs idempotent.
-
-### Idempotency guarantee
-
-`ExtraEdgeExtractor::extract_extra` is deterministic: same input → same synthetic `SymbolId`s
-and edges. The `GraphStore` deduplication layer (ON CONFLICT REPLACE with higher-confidence-wins
-for edges) makes the result idempotent across re-runs.
-
----
+This program exercises the [reader](../crates/wicked-estate-extract/src/extra_edge.rs#L292-L352)
+without writing a graph. [The inline tests](../crates/wicked-estate-extract/src/extra_edge.rs#L655-L699)
+check the same file-to-topic direction and a nonmatching extension.
+The returned [extra facts](../crates/wicked-estate-extract/src/extra_edge.rs#L405-L413)
+include nodes, edges and unresolved references. If your program owns persistence,
+also handle file identity, updates, deletions and missing endpoints. Estate’s
+indexing path manages that lifecycle for the CLI.
 
 ## References
 
 - `crates/wicked-estate-extract/src/extra_edge.rs` — `ExtraEdgeExtractor` source + inline doc
 - `crates/wicked-estate-extract/src/treesitter.rs` — `LANG_TABLE`, `LangEntry`, language fns
 - `crates/wicked-estate-extract/languages.toml` — language manifest (115 rows; 104 wired as of this writing)
-- `docs/add-lang.md` — full add-language checklist + ABI constraint table
+- `docs/add-lang.md` — language checklist and grammar compatibility
 - `docs/language-coverage-matrix.md` — auto-generated matrix
-- the design notes — rules-as-data rationale
-- `docs/plan/WAVE-PLAN.md` W2.1, W6.1, W6.3 — language fan-out + extractor SDK tasks
+- [Design notes](DESIGN-NOTES.md) for the rationale behind data-driven rules
 
 ### Plain-default compatibility evidence
 

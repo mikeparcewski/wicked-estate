@@ -1,61 +1,44 @@
 # wicked-estate-retrieve
 
-Agent-facing retrieval tools: the `RetrievalTool` impls that LLM agents call to query the code graph, plus RRF hybrid fusion, token-budgeted context rendering, and optional semantic search.
+Query an Estate graph from Rust without starting an MCP server. A retrieval
+tool accepts a `GraphRead` and JSON input. Inspect the returned diagnostics
+alongside the content.
 
-## What it does
+## Look up a symbol
 
-- Implements seven named tools consumed by `wicked-estate-mcp` and directly callable via `RetrievalTool::invoke`.
-- Enforces agent-behavior rules on every response: R1 (never `isError: true`), R4 (output capped by `limit`/`max_nodes`/`token_budget`), R5 (staleness notes), R7 (low-confidence edges flagged as `R7-CONFIDENCE:`).
-- `BlastRadius` includes a compact summary (by-kind counts, top files, PageRank-ranked dependents) and reports unresolved caller count for coverage transparency.
-- `render_context` / `ContextPack`: gathers seed neighbourhood, ranks by personalised PageRank, renders elided stubs (`kind name sig + first doc line + file:line`), packs within a token budget.
-- `reciprocal_rank_fusion`: fuses multiple ranked `SymbolId` lists (graph traversal + name search) with `k=60` into one combined ranking.
-- `Embedder` trait with `HashEmbedder` (deterministic, zero deps) default; real semantic quality via feature-gated `FastEmbedder` (ONNX/BGE) or `Model2VecEmbedder` (static distilled).
-
-## Key types / traits
-
-| Item | Description |
-|---|---|
-| `SearchEntity` | Find symbols by exact or substring name; two-pass exact-then-FTS merge. |
-| `RetrieveEntity` | Full detail for one symbol id; optional source inlining, typed annotations. |
-| `TraverseGraph` | Bounded multi-hop walk; edge endpoints denormalized with `{confidence, provenance, resolved_by}`. |
-| `BlastRadius` | Transitive dependents (reverse-reachability on Calls); summary + unresolved-caller count. |
-| `Lineage` | Transitive dependencies (forward-reachability on Calls+Imports); directional complement of `BlastRadius`. |
-| `FetchContent` | Return the exact source slice for a symbol by byte span. |
-| `ContextBundle` | One-shot seed + ranked neighbours + budgeted stubs (W12). |
-| `ContextPack` | Token-budgeted ranked elided-stub context; accepts seeds array or a name query. |
-| `RulesInventory` | Lists all rules-engine nodes (RuleSet, Rule) in the graph + the code files that invoke them via `InvokedBy` edges. Rules engine discovery for LLM agents. |
-| `SemanticSearch` | ANN search via cosine similarity over stored embeddings; requires a `VectorStore`. |
-| `Embedder` | Trait: `embed(text) -> Vec<f32>` + `dim() -> usize`. |
-| `HashEmbedder` | Deterministic bag-of-words FNV-1a embedder; zero deps, proves wiring, no semantic quality. |
-| `reciprocal_rank_fusion(lists, k)` | RRF over multiple ranked `SymbolId` lists; `k=60.0` default. |
-| `render_context(store, seeds, budget)` | Token-budgeted elided-stub string for LLM prompts. |
-
-For rules queries: use `edge_kinds=["invoked_by"]` with `TraverseGraph` to trace code→rules connections, `["governs"]` for ruleset→rule structure, `["evaluates"]` / `["produces"]` for rule internals.
-
-## Usage
+Add `wicked-estate-core`, `wicked-estate-retrieve` and `serde_json` to your
+project. Supply an indexed graph from the same Estate version.
 
 ```rust
+use wicked_estate_core::{GraphRead, Result, RetrievalResult, RetrievalTool};
 use wicked_estate_retrieve::SearchEntity;
-use wicked_estate_core::RetrievalTool;
-use serde_json::json;
 
-let result = SearchEntity.invoke(&store, &json!({ "name": "parse_request", "limit": 10 }))?;
-// result.content: { "matches": [...], "total": N }
-// result.diagnostics: staleness + coverage notes
+fn find_parser(graph: &dyn GraphRead) -> Result<RetrievalResult> {
+    SearchEntity.invoke(graph, &serde_json::json!({
+        "name": "parse_request",
+        "limit": 10
+    }))
+}
 ```
 
-## Crate features
+`SearchEntity` tries an exact name, then the graph store’s text search. Inspect
+`result.content["matches"]` for the intended file and definition. Missing or
+empty names can return an empty list with a diagnostic. An empty list alone
+is insufficient to conclude that the symbol is absent.
 
-| Feature | Effect |
-|---|---|
-| `fastembed` | Enables `FastEmbedder` (ONNX/BGE-small-en-v1.5, 384-dim). Downloads model from HuggingFace on first use. |
-| `model2vec` | Enables `Model2VecEmbedder` (static distilled, no ONNX runtime, ~30MB model). |
+## Choose the next question
 
-Both are off by default. The default build uses `HashEmbedder` (deterministic, dependency-free, not semantically meaningful).
+- Use `RetrieveEntity` or `FetchContent` to inspect the definition and source.
+- Use `TraverseGraph`, `Path`, `BlastRadius` or `Lineage` to follow relationships.
+  Inspect depth and node limits before treating any traversal as complete.
+- Use `ContextBundle` or `ExportScope` to limit returned context, and
+  `RankHotspots` or `Communities` to explore the graph.
+- `RulesInventory` inspects extracted structural rules. `RulesRecall` looks up
+  separately supplied guidance.
 
-Part of **[wicked-estate](https://github.com/mikeparcewski/wicked-estate)** — a code + infrastructure
-estate graph for LLM agents (definitions, who-calls-X, blast-radius, scoped context). Local-first,
-tree-sitter + SQLite, single static binary. See the umbrella [`wicked-estate`](https://crates.io/crates/wicked-estate)
-crate to use the whole thing.
+`SemanticSearch` needs a compatible vector index and embedder. The optional
+`model2vec` and `fastembed` features enable different backends. A lexical
+hash fallback provides a different kind of match. Check the mode in the
+[client guide](https://github.com/mikeparcewski/wicked-estate/blob/main/docs/mcp-integration.md).
 
-MIT licensed.
+Part of [Wicked Estate](https://github.com/mikeparcewski/wicked-estate). MIT licensed.

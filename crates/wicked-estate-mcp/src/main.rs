@@ -8,7 +8,7 @@
 //! ```sh
 //! wicked-estate-mcp --db /path/to/graph.db
 //! wicked-estate-mcp                       # defaults to .wicked-estate/graph.db
-//! wicked-estate-mcp --db graph.db --readonly  # read/query tools only; writes omitted + refused
+//! wicked-estate-mcp --db graph.db --readonly  # pending proposals can still reach existing local memory
 //! WICKED_ESTATE_DB=:memory: wicked-estate-mcp
 //! ```
 
@@ -65,11 +65,8 @@ fn resolve_db_path() -> Result<(String, Option<String>)> {
 
 /// Detect the `--readonly` CLI flag (DES-GROUNDING-001 §3.0 safety keystone).
 ///
-/// When set, the MCP server advertises and dispatches ONLY read/query tools; the write/destructive
-/// domain tools are omitted from `tools/list` and hard-rejected in `tools/call`. This is what makes
-/// allow-listing the whole estate MCP for a governed worker safe — the server itself refuses to
-/// mutate the operator's memory/knowledge stores. Mirrors the plain `std::env::args()` scan
-/// `resolve_db_path` uses for `--db`.
+/// Read-only mode omits and refuses the tools selected by `is_write_tool`.
+/// It can still queue a pending proposal in an existing local memory store.
 fn resolve_read_only() -> bool {
     std::env::args().skip(1).any(|arg| arg == "--readonly")
 }

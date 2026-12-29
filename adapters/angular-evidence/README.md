@@ -1,16 +1,46 @@
-# wicked-estate Angular evidence adapter (TS-S3)
+# Import Angular template bindings into Estate
 
-This adapter drives the Angular compiler and writes the compiler-resolved template **input bindings, outputs and template events** as one `SemanticEvidence` v1 document. wicked-estate then ingests that document into its support plane. The contract is in `docs/ENGINE-CONTRACT.md` §3.5, and the decision record is `docs/adr/ADR-013-angular-compiler-adapter.md`.
+Use the Angular compiler to connect a template binding to a class member in an
+indexed project. The adapter writes a `SemanticEvidence` v1 file. A separate Estate
+command imports it into an existing graph.
 
-```
+## Try the included project
+
+Use a complete source checkout. Install the Estate CLI and choose a Node version
+accepted by the locked Angular packages, such as Node 24.15 or a later 24.x.
+Run these commands from `adapters/angular-evidence` in a POSIX shell.
+
+```sh
 npm ci
-node extract.mjs --project path/to/tsconfig.json --root path/to/repo [--snapshot <id>] > evidence.json
+scratch="$(mktemp -d)" || exit 1
+root="$PWD/fixtures/bindings"
+wicked-estate index "$root" --db "$scratch/graph.db"
+node extract.mjs --project "$root/tsconfig.json" --root "$root" --snapshot fixtures/bindings --out "$scratch/bindings.json"
+wicked-estate evidence "$scratch/bindings.json" --root "$root" --db "$scratch/graph.db" --json
 ```
 
-- It is validated against **Angular 22.2.2** only, pinned exactly. Any other Angular major, or a malformed version, exits **2** and writes no envelope.
-- Document paths are relative to `--root`, which should be the same root you `wicked-estate index`.
-- Columns are UTF-16, the compiler's unit; the engine converts them to UTF-8 bytes against the source.
-- Reads the compiler could not tie to a class member are listed under `unresolved`, never guessed. These are template locals, pipes, calls, and inputs from libraries without source.
-- `fixtures/` holds real Angular projects together with the envelopes this adapter generated from them. CI runs `npm run fixtures:check` to prove those envelopes are the compiler's output.
+Inspect the envelope’s `documents` and unresolved entries. Look for the
+`angular-compiler-adapter` producer. The extractor sends statistics to stderr.
+Without `--out` it writes the envelope on stdout. Stop on an error and use only
+a newly generated envelope for import.
 
-It covers input bindings (TS-S3) and outputs and template events (TS-S4). It does **not** handle host bindings or host listeners, or `EventEmitter.emit` inside component code. It is not taint analysis.
+To compare the supplied fixtures with freshly generated compiler output, use
+`npm run fixtures:check`. The Rust [binding tests](../../crates/wicked-estate/tests/angular_bindings.rs)
+show how the engine resolves field slots.
+
+## Use your project
+
+- Give the extractor your actual `tsconfig.json`. Set `--root` to the directory
+  you indexed and use the same root during import. If the graph uses labelled
+  repositories, include `--repo` with the existing label on the import.
+- The adapter pins Angular 22.2.2 and checks major version 22 for both the
+  compiler and the project’s `@angular/core`. An unreadable, malformed or
+  unsupported version gives exit 2. Other errors give exit 1.
+- Paths in the envelope are relative to the root. Columns use UTF-16. Estate
+  consults the source for conversion to byte positions. Keep the source revision
+  consistent through indexing, extraction and import.
+
+The adapter handles template inputs, outputs and template events. A binding
+can remain unresolved. Host bindings, host listeners and an `EventEmitter.emit`
+inside component code fall outside the example. See the
+[engine contract](../../docs/ENGINE-CONTRACT.md) for the evidence format.

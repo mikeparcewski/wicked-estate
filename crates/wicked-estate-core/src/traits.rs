@@ -580,8 +580,7 @@ pub trait Ranker: Send + Sync {
     fn rank(&self, store: &dyn GraphRead, seeds: &[SymbolId]) -> Result<HashMap<SymbolId, f32>>;
 }
 
-/// The agent-facing query surface. The 3-tool API (`SearchEntity` / `TraverseGraph` /
-/// `RetrieveEntity`) and `blast_radius` are each a `RetrievalTool` (Wave 4.3).
+/// A graph query such as `SearchEntity`, `TraverseGraph`, `RetrieveEntity` or `BlastRadius`.
 pub trait RetrievalTool: Send + Sync {
     fn name(&self) -> &str;
     fn description(&self) -> &str;

@@ -1,12 +1,19 @@
 # wicked-estate-core
 
-The spine of [wicked-estate](https://github.com/mikeparcewski/wicked-estate): shared graph types + the five traits every wicked_estate crate implements.
+Use these shared types to build a reader, resolver, graph store or retrieval
+tool. Choose the narrowest interface your component needs.
 
-Defines the core data model — `Node`, `Edge`, `NodeKind`, `EdgeKind`, `SymbolId`, `Span` — and the two-phase extraction staging types (`UnresolvedRef`, `Extraction`), plus the `Extractor`, `GraphStore`, `Resolver`, `Ranker`, and retrieval traits the rest of the workspace builds on. No I/O, no parsers — just the contracts.
+| Interface | Contract |
+|---|---|
+| `Extractor` | Accept a `SourceFile` with a path, language and text. Return an `Extraction` with nodes, local edges and unresolved references. |
+| `Resolver` | Match references against a `SymbolIndex` and return edges. Preserve source locations so a caller can inspect the connection. |
+| `GraphRead` and `GraphWrite` | Separate graph queries from changes. `GraphStore` combines both. `AsyncGraphStore` defines the asynchronous interface. |
+| `Ranker` | Score symbols using a readable graph and a slice of seed IDs. |
+| `RetrievalTool` | Accept a readable graph and a JSON request. Return content and diagnostics together. |
 
-Part of **[wicked-estate](https://github.com/mikeparcewski/wicked-estate)** — a code + infrastructure
-estate graph for LLM agents (definitions, who-calls-X, blast-radius, scoped context). Local-first,
-tree-sitter + SQLite, single static binary. See the umbrella [`wicked-estate`](https://crates.io/crates/wicked-estate)
-crate to use the whole thing.
+For an integration that only queries stored data, accept `&dyn GraphRead`.
+Use a `SymbolId` obtained from the index. A display name can refer to multiple
+definitions. The [engine contract](https://github.com/mikeparcewski/wicked-estate/blob/main/docs/ENGINE-CONTRACT.md)
+describes identity, resolution and completeness requirements.
 
-MIT licensed.
+Part of [Wicked Estate](https://github.com/mikeparcewski/wicked-estate). MIT licensed.

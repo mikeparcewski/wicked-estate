@@ -1,4 +1,4 @@
-//! `wicked-estate-retrieve` — RetrievalTool impls: 4-tool agent API + RRF hybrid (Wave 4.3, 5.3).
+//! `wicked-estate-retrieve` implements graph retrieval tools and hybrid ranking.
 //!
 //! # Tools
 //!

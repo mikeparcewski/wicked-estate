@@ -1,46 +1,40 @@
-# nginx — example wicked-estate language plugin
+# Read nginx blocks with a runtime plugin
 
-A worked example of a **runtime language plugin**: a tree-sitter grammar that wicked-estate loads at
-startup from a plugins directory, **without being compiled into the core**. Adding a language this
-way needs no rebuild of wicked-estate, and the grammar's license never touches the (MIT) core — this
-example is intentionally **Apache-2.0** to make that point (a GPL grammar would work identically).
+This example adds a tree-sitter grammar to Estate at startup. The [query](nginx.scm)
+turns block names into module symbols. It does not model an nginx deployment.
+A plugin loads native code with the privileges of the Estate process. Inspect
+the grammar, library and [manifest](plugin.toml) before loading it.
 
-## What a plugin is
+## Try it in a temporary directory
 
-Just three things in a directory — a compiled grammar, a query, and a manifest:
-
-```
-nginx/
-  plugin.toml      # manifest (name, extensions, library, symbol, query, abi, license)
-  libnginx.dylib   # the compiled tree-sitter grammar (.so on Linux, .dll on Windows)
-  nginx.scm        # the @code_* extraction query
-```
-
-(`grammar.js` + `src/` here are the grammar source and the generated parser used to build the
-library; only the three files above need to ship in the installed plugin.)
-
-## Build & install
+Use a complete Estate checkout on macOS or Linux with Bash, a C compiler and
+`wicked-estate` on your path. From `examples/plugins/nginx` run the following.
+The build script compiles the included parser into this directory.
 
 ```sh
-./build.sh                       # produces libnginx.<dylib|so> in this dir
-# install into the plugins folder ($WICKED_ESTATE_PLUGINS, default ~/.wicked-estate/plugins):
-cp -r . "${WICKED_ESTATE_PLUGINS:-$HOME/.wicked-estate/plugins}/nginx"
+bash build.sh
+scratch="$(mktemp -d)" || exit 1
+mkdir -p "$scratch/plugins/nginx" "$scratch/input"
+cp plugin.toml nginx.scm libnginx.* "$scratch/plugins/nginx/"
+printf '%s\n' 'http { server { listen 80; location /api { proxy_pass http://backend; } } }' > "$scratch/input/shop.nginxconf"
+WICKED_ESTATE_PLUGINS="$scratch/plugins" wicked-estate plugins list
+WICKED_ESTATE_PLUGINS="$scratch/plugins" wicked-estate index "$scratch/input" --db "$scratch/graph.db"
+WICKED_ESTATE_PLUGINS="$scratch/plugins" wicked-estate query location --json --db "$scratch/graph.db"
 ```
 
-That's it — wicked-estate now recognises nginx:
+Confirm `nginx` appears in the plugin listing. Look for a module named `location`
+from `shop.nginxconf`. If the search is empty, check loader diagnostics, the shared
+library’s platform and the extension declared in `plugin.toml`. No nginx service
+or configuration change is required.
 
-```sh
-wicked-estate index ./my-nginx-config --db graph.db   # .nginxconf / .conf files
-```
+## Layout
 
-The loader consults built-in languages first, then additive plugins like this one — overriding a
-built-in takes explicit override fields in the manifest (see PLUGIN.md, "Overriding a built-in
-language"). Incompatible or unloadable plugins are skipped with a warning rather than aborting.
+Point `WICKED_ESTATE_PLUGINS` at the **parent** of the `nginx` directory.
+The usual location is `~/.wicked-estate/plugins`. The plugin needs its manifest,
+`nginx.scm` and `libnginx.dylib` on macOS or `libnginx.so` on Linux.
+The manifest requests `tree_sitter_nginx` and claims `nginxconf` and `conf`.
+Prefer the distinctive extension for this exercise.
 
-## Authoring your own
-
-See [`PLUGIN.md`](../../../PLUGIN.md) in the repo root for the full guide (manifest fields, the ABI
-requirement, the `@code_*` query convention, and the license model).
-
-This grammar is deliberately minimal (blocks + directives) — enough to demonstrate the mechanism,
-not a complete nginx grammar.
+See the [loader test](../../../crates/wicked-estate-extract/tests/plugin_loader.rs)
+for expected block names, [the plugin guide](../../../PLUGIN.md) for override rules
+and [the example license](LICENSE) for distribution terms.

@@ -1,12 +1,26 @@
 # wicked-estate-store
 
-Graph storage backends for [wicked-estate](https://github.com/mikeparcewski/wicked-estate).
+Choose where the graph lives. A new application can start with SQLite in
+memory and move to a file when the index must survive the process.
 
-Implements the `GraphStore` trait: an in-memory reference store (`MemStore`) and the durable SQLite backend (FTS5 full-text + `sqlite-vec` vector search) that powers local-first indexing and retrieval. One file, no server.
+| Need | Entry point |
+|---|---|
+| A reference implementation for graph behavior | `MemStore` |
+| Disposable SQLite | `SqliteStore::in_memory()` |
+| Durable local index | `SqliteStore::open(path)` |
+| Select a backend at runtime for indexing | `open_store_ext(spec)` returns a boxed `GraphStoreMutExt`. |
+| Request read-only access | `open_store_readonly(spec)` for a supported existing store. |
 
-Part of **[wicked-estate](https://github.com/mikeparcewski/wicked-estate)** — a code + infrastructure
-estate graph for LLM agents (definitions, who-calls-X, blast-radius, scoped context). Local-first,
-tree-sitter + SQLite, single static binary. See the umbrella [`wicked-estate`](https://crates.io/crates/wicked-estate)
-crate to use the whole thing.
+`open_store_ext(":memory:")` uses SQLite. The in-memory reference implementation
+has different search behavior. Test full-text queries on the backend you intend to run.
 
-MIT licensed.
+For a Postgres graph enable the `postgres` feature. Keep the database location
+out of logs. The CLI applies store selection before opening the graph. An explicit
+`--db` or `WICKED_ESTATE_DB` can override a team choice. Memory, knowledge and
+cross-store links have their own settings. See the
+[team runtime guide](https://github.com/mikeparcewski/wicked-estate/blob/main/docs/team-runtime.md).
+
+An index can contain source text. Restrict access to the database, journal files
+and backups. Inspect stored data before sharing it.
+
+Part of [Wicked Estate](https://github.com/mikeparcewski/wicked-estate). MIT licensed.

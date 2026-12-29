@@ -1,70 +1,50 @@
-# Benchmark suite — capability receipts
+# Measure an Estate index
 
-`wicked-estate-bench` measures what the engine delivers on real repos **without an LLM in the loop**.
-These numbers are the inputs a future agent A/B will consume; they prove must-have value
-independently of model choice or prompt design.
+The workspace benchmark measures the repositories and machine used for a run.
+It does not evaluate a model, estimate a customer’s bill or promise a response
+time on another repository.
 
 ## How to run
 
-```bash
-# Against the workspace root (useful as a smoke test during development):
-cargo run -p wicked-estate-bench --bin wicked-estate-bench
+From a complete checkout with a Rust toolchain, start with one repository you
+can inspect. This example suppresses the two Markdown report writes.
 
-# Against explicit repos — pass as many as you like:
-cargo run -p wicked-estate-bench --bin wicked-estate-bench -- /path/to/repo1 /path/to/repo2
-
-# Write the Markdown report to docs/benchmarks/capability-report.md:
-# (the binary always writes the report; pass --no-report to suppress — see src/main.rs)
-cargo run -p wicked-estate-bench --bin wicked-estate-bench -- /path/to/repo1
+```sh
+cargo run -p wicked-estate-bench --bin wicked-estate-bench -- --no-report ./crates
 ```
 
-The report is written to `docs/benchmarks/capability-report.md`.
-JSON is printed to stdout for machine consumption.
+Omit the path to use the workspace. Omitting `--no-report` rewrites
+`capability-report.md` and `coverage-matrix.md` under `docs/benchmarks/`.
+The command prints a summary table and then JSON to stdout. A caller cannot
+parse the entire stream as a single JSON value. Inspect the exit code as well.
+A partial report can print before exit 1 if a requested repository failed.
 
 ## What each receipt proves
 
-| Receipt field | How it is measured | Must-have value it proves |
-|---|---|---|
-| `index_ms` | Wall-clock of `wicked_estate::index_path` | The engine indexes in milliseconds, not minutes |
-| `node_count` / `edge_count` | `GraphStats` from the store after indexing | The extractor actually parsed the repo |
-| `db_bytes` | Sum of `.db` + `.db-wal` + `.db-shm` after on-disk index | Storage overhead is bounded (regression gate) |
-| `bytes_per_node` | `db_bytes / node_count` | Per-symbol cost; gate: `< 12_000 bytes/node` |
-| `who_calls_count` | Depth-3 blast-radius via `blast_radius_by_name` | The engine knows exactly who depends on a symbol |
-| `direct_refs_resolved` / `direct_refs_unresolved` / `direct_ref_resolution_pct` | Distinct direct `(dependent, relation)` pairs naming the top symbol: resolved = direct incoming edges from the name-binding resolvers (name, scoped-name, import-map, infra), unresolved = distinct `(from, kind)` in `unresolved_refs_for_name`; pct = resolved / (resolved + unresolved), `null` if the unresolved read failed or there are no references | A matched-population resolver diagnostic (unresolved refs per ENGINE-CONTRACT §2.1 are counted, not hidden). Transitive dependents are not mixed in, so downstream fan-out cannot inflate it. Not recall against labelled truth (BENCH-01) |
-| `context_pack_est_tokens` | `top-15 symbol stubs (UTF-8 bytes / 4)` — a payload proxy, not tokenizer billing | One retrieval costs ~N tokens, not whole-file reads |
-| `languages` | Node count per `Language` tag | Polyglot repos are indexed; coverage is verifiable |
-| `edges_by_kind_vec` | Edge count per `EdgeKind`, sorted by count | Call, import, and type edges are all present |
-| `search_latency_us` | `wicked_estate::search` wall-clock (µs) | Symbol lookup is sub-millisecond |
-| `blast_radius_latency_us` | `blast_radius_by_name` depth-3 wall-clock (µs) | Blast-radius traversal is sub-millisecond |
+| Field | Interpretation |
+|---|---|
+| `index_ms` | Elapsed indexing time for this input and machine. |
+| `node_count`, `edge_count` and `languages` | What reached the graph. Compare with expected files and symbols. |
+| `db_bytes` and `bytes_per_node` | On-disk footprint and its per-node ratio. Fixed costs matter for small inputs. |
+| `search_latency_us` and `blast_radius_latency_us` | One lookup and depth-three traversal for the highest-ranked symbol. A missing probe may report zero. |
+| `blast_radius_node_count` | Dependents returned by that bounded traversal. |
+| `direct_refs_resolved`, `direct_refs_unresolved` and `direct_ref_resolution_pct` | Resolution of distinct direct references for the selected target. |
+| `context_pack_est_tokens` | Approximation from UTF-8 bytes divided by four for up to 15 symbol summaries. |
 
 ## Regression gates
 
-The test `footprint_and_speed_within_ceilings` in
-`crates/wicked-estate-bench/tests/integration_bench.rs` asserts two hard ceilings on the fixture repo
-every `cargo test` run:
-
-| Gate | Ceiling | Rationale |
-|---|---|---|
-| `bytes_per_node` | `< 12_000.0` | ≈6.7 KB/node measured on prior art; 2× headroom to avoid CI flakes |
-| `nodes_per_second` | `> 20.0` | Very conservative floor; real repos see 1 000 + nodes/s |
-
-**Tighten these as optimisations land.** The ceilings are intentionally loose regression-catchers
-today — once sqlite-vec compression or page-size tuning ships, halve the bytes/node ceiling and
-raise the throughput floor to match the new baseline.
+[The fixture check](../../crates/wicked-estate-bench/tests/integration_bench.rs#L256)
+uses 64 generated files. It requires nonempty output, positive disk use,
+less than 12,000 bytes per node and more than 20 nodes per second for that
+fixture. Compare results on matching inputs and builds.
 
 ## Interpreting direct reference resolution
 
-A `direct_ref_resolution_pct` below 100 % does **not** mean the engine is wrong — it means the
-resolver could not bind some call-sites to a node.  Common causes:
-
-- Cross-language calls (TypeScript calling a Python service — not in scope for tree-sitter)
-- Dynamic dispatch / reflection
-- Incremental resolution not yet at the SCIP/LSP tier for this language
-
-The engine always surfaces unresolved refs rather than silently under-reporting (soundness
-contract, `docs/agent-behavior-rules.md` R7; the definition — one row per unresolved reference —
-is `docs/ENGINE-CONTRACT.md` §2.1).  A consuming agent sees the coverage percentage and
-can weight its confidence accordingly.
+Check the denominator and inspect unresolved sites. A missing call can reflect
+dynamic dispatch, an unsupported construct or an external target. Resolution
+of observed references cannot count references the reader never extracted.
+See the [measurement code](../../crates/wicked-estate-bench/src/capability.rs)
+and [engine contract](../ENGINE-CONTRACT.md).
 
 ## 2026-08 — symbol-id scheme 3 re-baseline note
 

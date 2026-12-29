@@ -1,38 +1,101 @@
-# Team store — estate on a shared Postgres
+# Share an Estate store on Postgres
 
-Estate keeps its stores in local SQLite by default, with zero infrastructure. A
-team shares one self-hosted Postgres (decision #3) instead, named by one
-environment variable:
+Estate uses local SQLite by default. You can share a code graph, notes, knowledge
+or the links between them on a Postgres server your team runs. Choose each store
+separately. A shared store has no per-person private area. Grant database access
+only to people who can read everything in the selected store. Review the data
+before moving it. See [source masking](secret-redaction.md).
 
-| Env | Meaning |
-|---|---|
-| `WICKED_STORE_URL` unset | Zero-infra local stores (SQLite) — **the default**. |
-| `WICKED_STORE_URL` set to anything that is not a Postgres URL | The local stores, with a warning that the variable is ignored. |
-| `WICKED_STORE_URL=postgres://…?schema=<name>` (or `postgresql://`) | The team store: the shared Postgres code graph. |
+Sharing an Estate store does not join independent Crew job histories. For a team
+working on the same jobs, connect the browsers to the same Crew service. See
+[Crew’s access guide](https://github.com/mikeparcewski/wicked-crew/blob/main/docs/auth.md)
+and [Estate’s test coverage](whats-tested.md).
 
-Estate reads no runtime profile. `WICKED_RUNTIME` is wicked-crew's
-authentication setting (operator ruling D-6, 2026-12-10); estate ignores it,
-whatever it holds, so a crew seat's `WICKED_RUNTIME=team` never changes which
-store estate opens. A `WICKED_STORE_URL` that does not name Postgres (a
-`postgress://` typo, another scheme, a path) is not a team store, the same way
-wicked-crew and wicked-garden classify it. It is never ignored silently: the
-local store is served with the warning `WICKED_STORE_URL is set but is not a
-postgres:// URL; it is ignored and the local store is used`, on the same
-surfaces as the warning below.
+## Set up one repository
+
+1. Use the same Estate release on each machine. The [release archives](../README.md#install)
+   include Postgres support. [Source builds](getting-started.md#18-postgresql-backend)
+   need the `postgres` feature for both programs.
+2. Ask the database administrator for a connection URL and an unused graph schema
+   for this repository. Check the [grants](#database-setup) before the first write.
+   Keep connection details in the team’s approved secret store. Keep them out of git,
+   command arguments, logs and agent configuration files.
+3. Set only the stores you want to share in the environment of the process that
+   launches Estate. Restart existing clients after changing their environment.
+
+| Variable | Shared data | Local default |
+|---|---|---|
+| `WICKED_STORE_URL` | Graph for one repository | `.wicked-estate/graph.db` |
+| `WICKED_MEMORY_DB` | Notes and the suggestion queue | `~/.wicked/memory.db` |
+| `WICKED_KNOWLEDGE_DB` | Indexed documents and curated material | `~/.wicked/knowledge.db` |
+| `WICKED_XEDGE_DB` | Links between stores | `~/.wicked/xedge.db` |
+
+The table assumes `HOME` is set. For the last three stores, the MCP server first
+looks for the directory named by `WICKED_HOME`. If that variable is unset, it uses
+`$HOME/.wicked`. If both are unset, it uses `.wicked` relative to the server’s
+working directory. An explicit store setting takes precedence.
+
+The following Mac or Linux shell example assumes you already have a trusted
+`TEAM_DB` value with **no query string**. Replace `estate_graph_shop` with the
+agreed schema for this repository. If your base URL already includes connection
+options, have the administrator supply the complete URLs, each with a single
+`schema` parameter that preserves those options.
+
+```sh
+unset WICKED_ESTATE_DB
+export WICKED_STORE_URL="${TEAM_DB:?Set TEAM_DB first}?schema=estate_graph_shop"
+export WICKED_MEMORY_DB="${TEAM_DB}?schema=estate_memory"
+export WICKED_KNOWLEDGE_DB="${TEAM_DB}?schema=estate_knowledge"
+export WICKED_XEDGE_DB="${TEAM_DB}?schema=estate_xedge"
+```
+
+### First writable session
+
+In the repository, the person maintaining the graph runs the following commands.
+
+```sh
+wicked-estate index .
+wicked-estate stats
+wicked-estate query yourFunction
+```
+
+Use a real function name. Check the reported repository and revision before
+continuing. If sharing the other stores, have a trusted client start
+`wicked-estate-mcp` once **without** `--db` or `--readonly` so it can create
+the tables. For Claude Code, register `claude mcp add wicked-estate -- wicked-estate-mcp`,
+then open the project from that shell. If a local entry already exists, replace it
+in the client before adding the team entry.
+
+### Other team members
+
+Launch the agent with the same schema settings. For read-only access use
+`claude mcp add wicked-estate -- wicked-estate-mcp --readonly`, or the equivalent
+[client configuration](mcp-integration.md). Remove any local `--db` and
+`WICKED_ESTATE_DB` pin. The bundled plugin supplies a local path.
+
+Check the client’s server notices and ask it for the same function. If the first
+session saved a test note or indexed a sample document, ask for that item too.
+A successful code lookup verifies only the graph. Keep existing local data until
+[the migration](#moving-local-stores-into-the-team-store-wicked-estate-migrate)
+has been verified independently. To return to local storage, remove the team
+settings from the client’s environment and restore its local graph path.
 
 ## Selection rules (estate)
 
-One seam selects the store spec for both binaries, the `wicked-estate` CLI and
-the `wicked-estate-mcp` server: `wicked_estate_store::resolve_store_spec` (pure
-logic in `resolve_store_spec_from`, unit-tested). It returns the spec plus a
-warning. Priority — narrow-explicit beats broad-shared beats the default:
+The CLI and agent server use the same [graph selection rules](../crates/wicked-estate-store/src/lib.rs#L1713).
+The first applicable setting wins. `WICKED_RUNTIME` does not select a store.
 
 1. **Explicit spec** (`--db <spec>`): the operator named the exact store. A
    crew-style repo-scoped code-graph store stays repo-scoped.
 2. **`WICKED_ESTATE_DB`**: estate's own graph pin (trimmed of surrounding
    whitespace).
 3. **The team store**, `WICKED_STORE_URL` naming Postgres (trimmed).
-4. The caller's default (`.wicked-estate/graph.db`).
+4. The caller’s default (`.wicked-estate/graph.db`).
+
+If `WICKED_STORE_URL` contains a path, another scheme or a spelling such as
+`postgress://`, Estate warns and uses the local graph when there is no other pin.
+Check the warning before you write. A recognized Postgres URL with an invalid
+schema is refused. The memory, knowledge and link settings remain independent.
 
 A store chosen by rule 1 or 2 is never silent about the team store it
 outranks: when `WICKED_STORE_URL` names a team store and the chosen store is
@@ -82,35 +145,18 @@ the spec in it is shown by the same rule. If the error still holds a credential,
 or the text after the scheme, its whole detail is replaced by
 `<error detail not shown: …>`.
 
-### Reaching the shared store: no local pin
+## Database setup
 
-`--db` and `WICKED_ESTATE_DB` outrank the team store, and the bundled plugin
-and the recipes in `docs/mcp-integration.md` pass `--db`. Those launches serve
-the local graph and warn. A run that should use the shared store names no
-local graph:
+A [Compose example](../deploy/docker-compose.team.yml) defines Postgres 16.
+For a disposable test machine, provide `WICKED_PG_PASSWORD` through the
+environment and review the published port before starting the service.
 
-```bash
-export WICKED_STORE_URL='postgres://…?schema=<name>'
-wicked-estate stats                                      # the shared store
-WICKED_ESTATE_DB="$PWD/.wicked-estate/graph.db" wicked-estate stats   # local, with a warning
+```sh
+docker compose -f deploy/docker-compose.team.yml up -d
 ```
 
-For the MCP server, a launch with no local pin serves the shared graph (see
-the matrix below). With a local (non-Postgres) `--db` or `WICKED_ESTATE_DB`, it
-warns and serves that local store. A Postgres pin, including crew/garden's
-identical `WICKED_STORE_URL` + `WICKED_ESTATE_DB` pair, is served from
-Postgres without a warning.
-
-## Bring-up: the shared Postgres
-
-```bash
-WICKED_PG_PASSWORD=change-me docker compose -f deploy/docker-compose.team.yml up -d
-
-export WICKED_STORE_URL="postgres://wicked:$WICKED_PG_PASSWORD@<host>:5432/wicked_estate?schema=estate_graph__<repo>_<hash>"
-```
-
-One team database holds one Postgres schema per store kind (graph, memory,
-knowledge, xedge) and per repo. Every Postgres store spec names its schema as a
+Give each repository its own graph schema. Use distinct schemas for memory,
+knowledge and cross-store links, which can be shared across several repositories. Every Postgres store spec names its schema as a
 `schema` query parameter, and a spec without one is refused (no schema is ever
 assumed, and nothing falls back to `public`). The naming rule is `PgSchema::for_store` in the store crate:
 
@@ -173,20 +219,25 @@ reader's.
 
 ## Moving local stores into the team store (`wicked-estate migrate`)
 
-Memory and knowledge cannot be rebuilt from source: memories were witnessed or
-told, and knowledge notes and approved proposals were written by hand. One
-command copies each local store into its team schema, with nothing lost. Code
-graphs are not migrated: index each repo into its team schema instead.
+Back up the local stores and pause writers before migrating. Index each repository
+into its team graph separately. `migrate` handles local memory, knowledge and
+cross-store links only. Use the verified store URLs from [setup](#set-up-one-repository).
+The commands below change `WICKED_STORE_URL` for one process at a time, keeping
+the graph setting intact for the next CLI command.
 
-```bash
-export WICKED_STORE_URL="postgres://…/wicked_estate?schema=estate_memory"
-wicked-estate migrate memory    --from ~/.wicked/memory.db    --to-env --dry-run
-wicked-estate migrate memory    --from ~/.wicked/memory.db    --to-env
-export WICKED_STORE_URL="postgres://…/wicked_estate?schema=estate_knowledge"
-wicked-estate migrate knowledge --from ~/.wicked/knowledge.db --to-env
-export WICKED_STORE_URL="postgres://…/wicked_estate?schema=estate_xedge"
-wicked-estate migrate xedge     --from ~/.wicked/xedge.db     --to-env
+Run the dry runs first. Replace any non-default local paths. A missing variable
+stops that command before it can select the wrong target.
+
+```sh
+WICKED_STORE_URL="${WICKED_MEMORY_DB:?Set the memory URL}" wicked-estate migrate memory --from ~/.wicked/memory.db --to-env --dry-run
+WICKED_STORE_URL="${WICKED_KNOWLEDGE_DB:?Set the knowledge URL}" wicked-estate migrate knowledge --from ~/.wicked/knowledge.db --to-env --dry-run
+WICKED_STORE_URL="${WICKED_XEDGE_DB:?Set the links URL}" wicked-estate migrate xedge --from ~/.wicked/xedge.db --to-env --dry-run
 ```
+
+Inspect the target schema, row counts and any conflicts in each result. When the
+plan matches, repeat each command without `--dry-run`. Finish and verify memory
+first, knowledge second and links last. Stop on an error. Only then restart team
+writers and check results from another session.
 
 - **Target.** Only `WICKED_STORE_URL`, which must be a `postgres://` URL with
   `?schema=`. Point it at the schema the team MCP server opens for that store
@@ -255,42 +306,51 @@ wicked-estate migrate xedge     --from ~/.wicked/xedge.db     --to-env
   are created in it. Point `WICKED_STORE_URL` at the schema the team MCP server
   opens as `WICKED_XEDGE_DB`.
 
-## What team mode covers today (honest matrix)
+## Which commands can use a team graph
 
-| Surface | Team mode | Notes |
-|---|---|---|
-| `wicked-estate` CLI (index / query / blast-radius / …) | ✅ release binaries; a source build needs `--features postgres` | The `open_store`/`open_store_ext` factory has the PostgresStore arm (ADR-003). The release binaries are built with it (estate#703), and their smoke test opens a live Postgres over TLS. A source build without the feature keeps sqlx out; a resolved `postgres://` spec then errors with "requires the 'postgres' feature". |
-| Graph store layer (`GraphStore` contract) | ✅ | Full conformance suite passes against the team-resolved Postgres (`tests/team_runtime.rs`, run by the CI postgres job). Batches are one `READ COMMITTED` transaction — concurrent readers never see a torn batch (locked decision #8, PR #104). |
-| `wicked-estate-mcp` server: code graph | ✅ release binaries; a source build needs `--features postgres` | A `postgres://…?schema=<name>` graph spec (from the team store `WICKED_STORE_URL`, `WICKED_ESTATE_DB` or `--db`) is served: every graph handle opens through the store factory, the response cache lives in the graph schema's `cache` table, and `ExportScope` reads one `REPEATABLE READ, READ ONLY` snapshot. `--readonly` opens with `PostgresStore::open_readonly`: no DDL, no schema, no write (the response cache included). A graph spec that does not open (no `?schema=`, a missing schema or a store not at this build's DDL under `--readonly`, a connect failure) is never served empty: every graph tool is refused with the reason, in the `initialize` instructions and the `tools/list` `_meta` too. A team store URL that cannot be used (no `?schema=`, an uppercase scheme) stops the server at startup, before any connection. A local `--db` (the bundled plugin always passes one) or `WICKED_ESTATE_DB` outranks the team store: the server serves that local store and warns on stderr, in the `initialize` instructions and in the `tools/list` `_meta`; so does a set `WICKED_STORE_URL` that does not name Postgres. Known limits on a Postgres graph: `SemanticSearch` is not served (the store keeps embeddings but reports no vector search, and the MCP has no Postgres vector path yet; `tools/list` `_meta` `wicked-estate/semantic` and the refused call say so), and symbol-name misses are not logged (no `search_misses` table on Postgres; `wicked-estate misses` reads a SQLite graph only). |
-| `wicked-estate-mcp` server: memory | ✅ release binaries; a source build needs `--features postgres` | A `WICKED_MEMORY_DB=postgres://…?schema=estate_memory` spec opens the memory engine on that schema: no local file and no `.memext` sidecar (consolidation reads the shared store), and every host sees every host's memories. Memory writes that read then write (capture, erase, reinforce, approve, reflect, pack application) are serialized across hosts. `--readonly` opens with `PostgresStore::open_readonly`: no DDL, no schema, no write, so a read-only server cannot take `proposal.submit`. A memory store that does not open refuses the memory and proposal tools with the reason (`initialize` instructions and `tools/list` `_meta` `wicked-estate/memory`); the knowledge tools stay served. With memory on Postgres and knowledge local, a knowledge proposal approval is refused (it would exist on one host only): set `WICKED_KNOWLEDGE_DB` to the team Postgres URL too. |
-| `wicked-estate-mcp` server: knowledge, xedge | ✅ release binaries; a source build needs `--features postgres` | `WICKED_KNOWLEDGE_DB` and `WICKED_XEDGE_DB` take `postgres://…?schema=<name>` specs (the team-wide schemas `estate_knowledge` and `estate_xedge`): knowledge opens a `PostgresStore` in its schema, and cross-edges a `PgXedgeStore`. `--readonly` opens both read-only (no DDL; every write refused). A store that does not open (no `?schema=`, a connect failure, a read-only open of a schema with no store) is reported in the `tools/list` `_meta`, the `initialize` instructions and every refused knowledge call, with the password scrubbed, and is never replaced by a local file. While either is down, memory is not served either (`domains_unavailable`). A build without the feature refuses a `postgres://` spec and names the feature. |
-| wicked-vault | ❌ fails loud (CLI, pre-I/O) | Only store driver is `store_mode: 'in-repo'` (git-native — itself team-shareable through git). **Follow-up: a server-backed driver behind the `store_mode` seam.** |
-| wicked-ledger | ❌ fails loud (`createDomainStore`) | JSON + better-sqlite3, no shared-store driver. **Follow-up: a Postgres driver behind `createDomainStore()`.** |
-| wicked-bus | stays local | The product is single-host. A PostgresBus cross-host transport is a future idea, closed until a multi-host team runtime is planned (wicked-bus#68; the go/no-go spike was wicked-bus#58). |
+A `--db` option by itself does not imply Postgres support. Use a separate local
+graph when you need a SQLite operation. Avoid passing a team URL to a command
+that expects a file.
+
+| Operation | Store to use |
+|---|---|
+| Regular `index`, `stats`, `query`, `path` and `blast-radius` | SQLite or Postgres. CLI reads may open Postgres for writing. Use a read-only agent server when the connection must stay read only. |
+| `index --history`, `--embeddings` or `--force` | [Local SQLite](../crates/wicked-estate/src/main.rs#L1095). |
+| `annotate`, `write-batch`, `compact`, `misses`, `fingerprint` and `changed-since` | Local SQLite. See [the command implementations](../crates/wicked-estate/src/main.rs#L3300). |
+| `entrypoints`, `leaves`, `dead-code`, `nodes`, `correspond` and `import-telemetry` | Local SQLite. |
+| Package links across repositories | Use [`link` on a local project database](cross-repo-links.md). |
+| `semantic`, `clusters --weight semantic` and the optional MCP `SemanticSearch` | Local SQLite with compatible vectors. Postgres has no MCP vector search here. |
+| `team provision --extensions pg_trgm` | Postgres. Ask the administrator to review permission to install `pg_trgm` first. `stats` reports the resulting search mode. |
+
+## What read-only mode means
+
+- A read-only Postgres connection runs no schema upgrades and writes no reply cache.
+  Missing or out-of-date schemas need a writable session first. Plan that session
+  with the database owner before rolling out a new version.
+- A read-only Postgres memory store refuses `proposal.submit`. A read-only agent
+  can submit a pending suggestion to an existing local memory store.
+  Neither can approve or reject it through the read-only server.
+- A failed memory connection leaves the knowledge tools available. A failed
+  knowledge or cross-store connection can disable all three domains.
+  Check `initialize` and the `_meta` returned by `tools/list` for the affected store.
+- If memory uses Postgres and knowledge stays local, a knowledge proposal cannot
+  be approved on that server. Point both stores at the team database to share
+  approved knowledge. See [the approval test](../crates/wicked-estate-mcp/tests/postgres_memory_mcp.rs#L439).
 
 ## Verifying team mode
 
-The functional gate: the same estate operations that define the local
-contract pass against a real Postgres through the selection seam.
+Use a disposable Postgres database and a test role. Supply `TEST_POSTGRES_URL`
+through the environment. These commands exercise store selection, graph access,
+shared memory, read-only behavior and migration. Some tests return early when
+the URL is missing. The shell check prevents an accidental empty run.
 
-```bash
-# spin up any Postgres (the compose file above, or CI's service container)
-TEST_POSTGRES_URL=postgres://<user>:<password>@localhost:5432/estate_test \
-  cargo test -p wicked-estate-store --features postgres
+```sh
+: "${TEST_POSTGRES_URL:?Set a disposable test database URL}"
+export TEST_POSTGRES_URL
+cargo test -p wicked-estate-store --features postgres --test team_runtime
+cargo test -p wicked-estate-mcp --features postgres --test postgres_mcp --test postgres_memory_mcp
+cargo test -p wicked-estate --features postgres --test migrate_pg_cli
 ```
 
-This runs the PG conformance suite, the torn-read concurrency regression, and
-`team_runtime.rs` (store selection → factory → full conformance). The MCP
-server's binary tests against a live Postgres (a database of their own):
-
-```bash
-TEST_POSTGRES_URL=postgres://<user>:<password>@localhost:5432/estate_mcp \
-  cargo test -p wicked-estate-mcp --features postgres --test postgres_mcp
-```
-
-## Identity note
-
-The team store shares state across engineers; the actor/identity contract
-(OAuth/OIDC for humans + workload tokens for agents, decision #6) is the
-other half of Phase 8 and is enforced at the crew API + foundation writes —
-not by this seam.
+Check the [test inventory](whats-tested.md) for the covered behavior and gaps.
+A passing local SQLite test alone tells you nothing about shared database permissions.

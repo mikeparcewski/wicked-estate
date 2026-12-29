@@ -1,17 +1,25 @@
 # Cross-repo links
 
-A project database holds several repos, each indexed with its own label
+Use a new local SQLite project database. It can hold several repositories, each indexed with its own label
 (`wicked-estate index <repo> --db project.db --repo <label>`). Each repo's edges resolve inside that
 repo only. `wicked-estate link` adds the links between repos, and `blast-radius` reports them as
 **crossings**, each with its evidence.
 
 ```sh
+wicked-estate index ../api --db project.db --repo api
+wicked-estate index ../studio --db project.db --repo studio
+wicked-estate index ../core --db project.db --repo core
 wicked-estate link --db project.db --project web --labels api,studio,core   # link the members
 wicked-estate link --db project.db --project web --status                   # generation + staleness
 wicked-estate blast-radius api/packages/api-types/index.d.ts --db project.db --json
 ```
 
-## What links today (slice X1)
+Replace the sample checkout paths and provider file with your own. Keep each label
+consistent when you index again. Run `link` after indexing a changed member and
+read the `--status` output before trusting the result. The [integration test](../crates/wicked-estate/tests/xrepo_link.rs#L193)
+shows how a package link changes when the evidence changes.
+
+## What links today
 
 File-level **package imports**: a file in one repo imports a package that another member repo
 provides. The link goes from the importing file to the provider's entry file. Supported:
@@ -24,9 +32,15 @@ provides. The link goes from the importing file to the provider's entry file. Su
 
 Go waits for a later slice.
 
-## Links come from identity, never from names
+This is a file-level import relationship. It cannot tell you that an HTTP client,
+message consumer or shared table depends on a particular function. Check those
+relationships separately. A version difference is a text comparison after removing
+a leading `^`, `~` or `=`. Inspect the declared range and installed version yourself.
+See [the comparison](../crates/wicked-estate-resolve/src/link.rs#L2234).
 
-A dependency is linked only when the provider is proven. Every link names the rule that proved it
+## Evidence for a provider
+
+A link needs evidence for the provider. Every link names the matching rule
 (`link.identity`):
 
 1. **path**: `file:` or `link:` specs (the lockfile, when it links the dependency, must agree), a
@@ -67,7 +81,7 @@ lists them under `possible`, and text mode prints them.
 
 ## In answers
 
-`blast-radius --json` (CLI and MCP) carries:
+Run `wicked-estate blast-radius <symbol> --db project.db --json` or call the MCP tool `BlastRadius`. Look for these fields in the answer.
 
 - `crossings`: the traversed links between two repos, shallowest first, at most 20
   (`crossings_total` counts all, `crossings_truncated` says when some are not listed), each with
@@ -85,7 +99,7 @@ lists them under `possible`, and text mode prints them.
 - `via_crossing` on each dependent reached through one (from the walk that reached it at its
   smallest depth), and `via_crossing_omitted` when that crossing is past the listed cap.
 
-`path --json` (CLI and MCP) carries `crossings` for the route's hops that cross repos.
+The CLI command `wicked-estate path <from> <to> --db project.db --json` and the MCP tool `Path` return `crossings` for hops between repositories.
 
 CLI `blast-radius --json` and `path --json`, and MCP `BlastRadius` and `Path`, also carry `link`:
 per project, its `generation`, whether it is
@@ -113,7 +127,7 @@ A link edge's own confidence is its identity rule's (`path`, `git-source`, `regi
 
 ## Writers
 
-Every estate write command (`index`, `watch` for each index pass, `scip`, `evidence`, `tfstate`,
+On a local graph, each of these write commands (`index`, `watch` for each index pass, `scip`, `evidence`, `tfstate`,
 `import-telemetry`, `annotate`, `supports retract`, `compact`, `link`, `redact-store`) takes
 `<db>.writer.lock`, named after the database's canonical path, so two spellings of one file share
 it. A second writer waits, by default up to 120 s (`WICKED_ESTATE_WRITER_WAIT_SECS`), and then
@@ -127,5 +141,4 @@ One project per database: `link` refuses a second project id in a database alrea
 another one. A store backend that cannot list parked imports (Postgres today) refuses `link`
 instead of publishing an empty generation.
 
-`cross-graph` (name matching across separate databases) is deprecated in favour of this. It keeps
-working until the governed read fences drop it.
+`cross-graph` is deprecated. It compares names across separate databases and cannot establish package identity.
